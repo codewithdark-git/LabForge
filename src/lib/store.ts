@@ -1,0 +1,53 @@
+import { create } from "zustand";
+import { api, type Project } from "./api";
+
+export type View = "onboarding" | "home" | "chat" | "runs" | "literature" | "settings";
+export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents";
+
+interface AppStore {
+  view: View;
+  settingsTab: SettingsTab;
+  projects: Project[];
+  projectId: string | null;
+  chatId: string | null;
+  runId: string | null;
+  setView: (v: View) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  selectProject: (id: string | null) => void;
+  openChat: (chatId: string) => void;
+  openRun: (runId: string | null) => void;
+  refreshProjects: () => Promise<Project[]>;
+}
+
+export const useApp = create<AppStore>((set, get) => ({
+  view: "home",
+  settingsTab: "general",
+  projects: [],
+  projectId: null,
+  chatId: null,
+  runId: null,
+  setView: (view) => set({ view }),
+  openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
+  selectProject: (id) => {
+    set({ projectId: id, chatId: null, runId: null, view: id ? "chat" : "home" });
+    try { if (id) localStorage.setItem("lf.project", id); } catch { /* ignore */ }
+  },
+  openChat: (chatId) => set({ chatId, view: "chat" }),
+  openRun: (runId) => set({ runId, view: "runs" }),
+  refreshProjects: async () => {
+    const projects = await api.listProjects();
+    let { projectId } = get();
+    if (!projectId || !projects.some((p) => p.id === projectId)) {
+      let saved: string | null = null;
+      try { saved = localStorage.getItem("lf.project"); } catch { /* ignore */ }
+      projectId = projects.find((p) => p.id === saved)?.id ?? projects[0]?.id ?? null;
+    }
+    set({ projects, projectId });
+    return projects;
+  },
+}));
+
+export const currentProject = () => {
+  const { projects, projectId } = useApp.getState();
+  return projects.find((p) => p.id === projectId) ?? null;
+};

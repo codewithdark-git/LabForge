@@ -1,0 +1,199 @@
+// Typed bridge to the Rust core. Every Rust command is wrapped here; pages import only from this file.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+// ---------- types (mirror Rust serde camelCase) ----------
+
+export type AgentId = "builtin" | "claude" | "codex" | "pi" | "opencode";
+export type ExternalAgentId = Exclude<AgentId, "builtin">;
+export type Backend = "local" | "kaggle" | "colab";
+export type RunStatus =
+  | "submitting" | "waiting_user" | "queued" | "running"
+  | "succeeded" | "failed" | "cancelled" | "lost";
+
+export interface Project {
+  id: string; name: string; path: string; runCommand: string;
+  defaultBackend: Backend; createdAt: number;
+}
+
+export interface Chat {
+  id: string; projectId: string; title: string; agent: AgentId;
+  providerId?: string | null; model?: string | null; nativeSessionId?: string | null;
+  permissionMode: string; createdAt: number; updatedAt: number;
+}
+
+export type ToolStatus = "pending_approval" | "running" | "done" | "error" | "denied";
+export type Part =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus }
+  | { type: "error"; text: string };
+
+export interface Message {
+  id: string; chatId: string; role: "user" | "assistant"; parts: Part[]; createdAt: number;
+}
+
+export interface Run {
+  id: string; projectId: string; chatId?: string | null; backend: Backend; command: string;
+  status: RunStatus; exitCode?: number | null; externalUrl?: string | null;
+  handle: Record<string, unknown>; metrics: Record<string, number>; note?: string | null;
+  gpu: boolean; createdAt: number; startedAt?: number | null; endedAt?: number | null;
+}
+export interface MetricPoint { step: number; key: string; value: number; t: number }
+export interface LogChunk { text: string; offset: number; size: number }
+
+export interface Gpu { name: string; memoryMb?: number | null; driver?: string | null; cuda: boolean }
+export interface CheckItem { found: boolean; version?: string | null; path?: string | null; detail?: string | null }
+export interface SystemReport {
+  os: string;
+  gpus: Gpu[];
+  python: CheckItem & { torch?: string | null; torchCuda?: boolean | null };
+  git: CheckItem;
+  node: CheckItem;
+  kaggleCli: CheckItem;
+}
+
+export interface AgentInfo {
+  id: ExternalAgentId; name: string; installed: boolean; path?: string | null; version?: string | null;
+  enabled: boolean; model?: string | null; extraArgs?: string | null;
+  env: Record<string, string>; providerId?: string | null; permissionMode: string;
+  installHint: string; docsUrl: string;
+}
+export interface AgentConfigInput {
+  enabled: boolean; model?: string | null; extraArgs?: string | null;
+  env?: Record<string, string>; providerId?: string | null; permissionMode?: string;
+}
+
+export type ProviderPreset = "nim" | "openrouter" | "groq" | "together" | "ollama" | "lmstudio" | "openai" | "custom";
+export interface Provider {
+  id: string; name: string; preset: ProviderPreset; baseUrl: string;
+  defaultModel?: string | null; models: string[]; hasKey: boolean; enabled: boolean;
+}
+export interface ProviderInput {
+  id?: string; name: string; preset: ProviderPreset; baseUrl: string;
+  apiKey?: string; defaultModel?: string | null; enabled?: boolean;
+}
+export interface ProviderTest { ok: boolean; models: string[]; error?: string | null }
+
+export interface GoogleStatus {
+  signedIn: boolean; email?: string | null; name?: string | null; picture?: string | null;
+  clientConfigured: boolean; clientId?: string | null;
+}
+export interface KaggleStatus { configured: boolean; username?: string | null; cliInstalled: boolean; cliVersion?: string | null }
+
+export interface Paper {
+  id: string; title: string; authors: string[]; summary: string; published: string;
+  url: string; pdfUrl?: string | null; source: "arxiv";
+}
+
+export interface LaunchInput {
+  projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean; note?: string;
+}
+
+// ---------- commands ----------
+
+export const api = {
+  // settings
+  getSettings: () => invoke<Record<string, unknown>>("get_settings"),
+  setSetting: (key: string, value: unknown) => invoke<void>("set_setting", { key, value }),
+
+  // system
+  systemCheck: () => invoke<SystemReport>("system_check"),
+  /** pip install --user <pkg>; returns combined output */
+  installPythonPackage: (pkg: string) => invoke<string>("install_python_package", { pkg }),
+
+  // google
+  googleStatus: () => invoke<GoogleStatus>("google_status"),
+  googleSetClient: (clientId: string, clientSecret?: string) =>
+    invoke<GoogleStatus>("google_set_client", { clientId, clientSecret }),
+  /** Opens the system browser and resolves after the loopback redirect (5 min timeout). */
+  googleSignIn: () => invoke<GoogleStatus>("google_sign_in"),
+  googleSignOut: () => invoke<GoogleStatus>("google_sign_out"),
+
+  // kaggle
+  kaggleStatus: () => invoke<KaggleStatus>("kaggle_status"),
+  /** Verifies against the Kaggle API before saving. */
+  kaggleSave: (username: string, key: string) => invoke<KaggleStatus>("kaggle_save", { username, key }),
+  kaggleClear: () => invoke<KaggleStatus>("kaggle_clear"),
+
+  // providers
+  listProviders: () => invoke<Provider[]>("list_providers"),
+  saveProvider: (input: ProviderInput) => invoke<Provider>("save_provider", { input }),
+  deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
+  testProvider: (id: string) => invoke<ProviderTest>("test_provider", { id }),
+
+  // local agents
+  detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
+  saveAgentConfig: (id: ExternalAgentId, config: AgentConfigInput) =>
+    invoke<AgentInfo>("save_agent_config", { id, config }),
+  openAgentTerminal: (id: ExternalAgentId, projectId: string) =>
+    invoke<void>("open_agent_terminal", { id, projectId }),
+
+  // projects
+  listProjects: () => invoke<Project[]>("list_projects"),
+  saveProject: (input: { id?: string; name: string; path: string; runCommand?: string; defaultBackend?: Backend }) =>
+    invoke<Project>("save_project", { input }),
+  deleteProject: (id: string) => invoke<void>("delete_project", { id }),
+
+  // chats
+  listChats: (projectId: string) => invoke<Chat[]>("list_chats", { projectId }),
+  saveChat: (input: {
+    id?: string; projectId: string; agent: AgentId; providerId?: string | null;
+    model?: string | null; title?: string; permissionMode?: string;
+  }) => invoke<Chat>("save_chat", { input }),
+  deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
+  getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
+  sendMessage: (chatId: string, text: string) => invoke<string>("send_message", { chatId, text }),
+  stopTurn: (chatId: string) => invoke<void>("stop_turn", { chatId }),
+  approveTool: (chatId: string, callId: string, approved: boolean) =>
+    invoke<boolean>("approve_tool", { chatId, callId, approved }),
+  runningTurns: () => invoke<string[]>("running_turns"),
+
+  // runs
+  launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
+  listRuns: (projectId?: string) => invoke<Run[]>("list_runs", { projectId }),
+  getRun: (id: string) => invoke<Run>("get_run", { id }),
+  getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
+  getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
+  abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
+  deleteRun: (id: string) => invoke<void>("delete_run", { id }),
+  runDirPath: (id: string) => invoke<string>("run_dir_path", { id }),
+
+  // literature
+  searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+};
+
+// ---------- events ----------
+
+export const events = {
+  /** Whole-message replacement; fires for user and assistant messages. */
+  onChatUpdate: (cb: (m: Message) => void): Promise<UnlistenFn> =>
+    listen<Message>("chat://update", (e) => cb(e.payload)),
+  onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
+    listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
+  /** New log bytes are available for runId. */
+  onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
+};
+
+export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: string; keyUrl?: string; needsKey: boolean; hint?: string }> = {
+  nim: { label: "NVIDIA NIM", baseUrl: "https://integrate.api.nvidia.com/v1", keyUrl: "https://build.nvidia.com/", needsKey: true, hint: "e.g. meta/llama-3.3-70b-instruct, deepseek-ai/deepseek-r1, qwen/qwen3-coder-480b-a35b-instruct" },
+  openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", keyUrl: "https://openrouter.ai/keys", needsKey: true },
+  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1", keyUrl: "https://console.groq.com/keys", needsKey: true },
+  together: { label: "Together AI", baseUrl: "https://api.together.xyz/v1", keyUrl: "https://api.together.ai/settings/api-keys", needsKey: true },
+  openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1", keyUrl: "https://platform.openai.com/api-keys", needsKey: true },
+  ollama: { label: "Ollama (local)", baseUrl: "http://127.0.0.1:11434/v1", needsKey: false },
+  lmstudio: { label: "LM Studio (local)", baseUrl: "http://127.0.0.1:1234/v1", needsKey: false },
+  custom: { label: "Custom (OpenAI-compatible)", baseUrl: "", needsKey: false },
+};
+
+export const AGENT_LABELS: Record<AgentId, string> = {
+  builtin: "LabForge Agent", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
+};
+
+export function errText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object" && "message" in e) return String((e as { message: unknown }).message);
+  return JSON.stringify(e);
+}

@@ -1,0 +1,297 @@
+//! SQLite store. Schema is additive-only: never rename or retype a column.
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::path::Path;
+
+use crate::state::AppState;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let u = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &u[..12])
+}
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS providers(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, preset TEXT NOT NULL, base_url TEXT NOT NULL,
+  default_model TEXT, models_json TEXT DEFAULT '[]', enabled INTEGER DEFAULT 1, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS agent_configs(
+  id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, model TEXT, extra_args TEXT, env_json TEXT DEFAULT '{}',
+  provider_id TEXT, permission_mode TEXT DEFAULT 'default');
+CREATE TABLE IF NOT EXISTS projects(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, run_command TEXT DEFAULT '',
+  default_backend TEXT DEFAULT 'local', created_at INTEGER);
+CREATE TABLE IF NOT EXISTS chats(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT,
+  agent TEXT NOT NULL, provider_id TEXT, model TEXT, native_session_id TEXT,
+  permission_mode TEXT DEFAULT 'ask', created_at INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL,
+  parts_json TEXT NOT NULL, created_at INTEGER, updated_at INTEGER);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, created_at);
+CREATE TABLE IF NOT EXISTS runs(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, chat_id TEXT,
+  backend TEXT NOT NULL, command TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'submitting',
+  exit_code INTEGER, external_url TEXT, handle_json TEXT DEFAULT '{}', metrics_json TEXT DEFAULT '{}',
+  note TEXT, gpu INTEGER DEFAULT 1, created_at INTEGER, started_at INTEGER, ended_at INTEGER);
+CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
+"#;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let conn = Connection::open(path)?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+// ---------- settings (generic key/value JSON) ----------
+
+pub fn get_setting<T: DeserializeOwned>(st: &AppState, key: &str) -> Option<T> {
+    let db = st.db.lock().unwrap();
+    let v: Option<String> = db
+        .query_row("SELECT value_json FROM settings WHERE key=?1", [key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    v.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn set_setting<T: Serialize>(st: &AppState, key: &str, value: &T) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO settings(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        params![key, serde_json::to_string(value)?],
+    )?;
+    Ok(())
+}
+
+pub fn all_settings(st: &AppState) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare("SELECT key, value_json FROM settings")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut m = serde_json::Map::new();
+    for row in rows {
+        let (k, v) = row?;
+        m.insert(k, serde_json::from_str(&v).unwrap_or(serde_json::Value::Null));
+    }
+    Ok(m)
+}
+
+// ---------- projects ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub run_command: String,
+    pub default_backend: String,
+    pub created_at: i64,
+}
+
+fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        path: r.get(2)?,
+        run_command: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        default_backend: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "local".into()),
+        created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+    })
+}
+
+pub fn list_projects(st: &AppState) -> Result<Vec<Project>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(
+        "SELECT id,name,path,run_command,default_backend,created_at FROM projects ORDER BY created_at DESC",
+    )?;
+    let v = stmt.query_map([], row_project)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+pub fn get_project(st: &AppState, id: &str) -> Result<Project> {
+    let db = st.db.lock().unwrap();
+    Ok(db.query_row(
+        "SELECT id,name,path,run_command,default_backend,created_at FROM projects WHERE id=?1",
+        [id],
+        row_project,
+    )?)
+}
+
+pub fn upsert_project(st: &AppState, p: &Project) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO projects(id,name,path,run_command,default_backend,created_at) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, path=excluded.path, run_command=excluded.run_command,
+         default_backend=excluded.default_backend",
+        params![p.id, p.name, p.path, p.run_command, p.default_backend, p.created_at],
+    )?;
+    Ok(())
+}
+
+pub fn delete_project(st: &AppState, id: &str) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute("DELETE FROM projects WHERE id=?1", [id])?;
+    Ok(())
+}
+
+// ---------- chats ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chat {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    /// "builtin" | "claude" | "codex" | "pi" | "opencode"
+    pub agent: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub native_session_id: Option<String>,
+    /// builtin: "ask" | "auto"; external agents: passed to the adapter
+    pub permission_mode: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
+    Ok(Chat {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        agent: r.get(3)?,
+        provider_id: r.get(4)?,
+        model: r.get(5)?,
+        native_session_id: r.get(6)?,
+        permission_mode: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "ask".into()),
+        created_at: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+        updated_at: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+    })
+}
+
+const CHAT_COLS: &str =
+    "id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at";
+
+pub fn list_chats(st: &AppState, project_id: &str) -> Result<Vec<Chat>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(&format!(
+        "SELECT {CHAT_COLS} FROM chats WHERE project_id=?1 ORDER BY updated_at DESC"
+    ))?;
+    let v = stmt.query_map([project_id], row_chat)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+pub fn get_chat(st: &AppState, id: &str) -> Result<Chat> {
+    let db = st.db.lock().unwrap();
+    Ok(db.query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE id=?1"), [id], row_chat)?)
+}
+
+pub fn upsert_chat(st: &AppState, c: &Chat) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO chats(id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title, agent=excluded.agent, provider_id=excluded.provider_id,
+         model=excluded.model, native_session_id=excluded.native_session_id, permission_mode=excluded.permission_mode,
+         updated_at=excluded.updated_at",
+        params![
+            c.id, c.project_id, c.title, c.agent, c.provider_id, c.model, c.native_session_id,
+            c.permission_mode, c.created_at, c.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_chat(st: &AppState, id: &str) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute("DELETE FROM chats WHERE id=?1", [id])?;
+    Ok(())
+}
+
+// ---------- messages ----------
+
+/// A message part. Serialized with a `type` tag, camelCase fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Part {
+    Text { text: String },
+    Reasoning { text: String },
+    /// status: "pending_approval" | "running" | "done" | "error" | "denied"
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        status: String,
+    },
+    Error { text: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub chat_id: String,
+    /// "user" | "assistant"
+    pub role: String,
+    pub parts: Vec<Part>,
+    pub created_at: i64,
+}
+
+impl Message {
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+pub fn list_messages(st: &AppState, chat_id: &str) -> Result<Vec<Message>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(
+        "SELECT id,chat_id,role,parts_json,created_at FROM messages WHERE chat_id=?1 ORDER BY created_at, rowid",
+    )?;
+    let v = stmt
+        .query_map([chat_id], |r| {
+            let parts: String = r.get(3)?;
+            Ok(Message {
+                id: r.get(0)?,
+                chat_id: r.get(1)?,
+                role: r.get(2)?,
+                parts: serde_json::from_str(&parts).unwrap_or_default(),
+                created_at: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+pub fn save_message(st: &AppState, m: &Message) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO messages(id,chat_id,role,parts_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(id) DO UPDATE SET parts_json=excluded.parts_json, updated_at=excluded.updated_at",
+        params![m.id, m.chat_id, m.role, serde_json::to_string(&m.parts)?, m.created_at, now_ms()],
+    )?;
+    db.execute("UPDATE chats SET updated_at=?2 WHERE id=?1", params![m.chat_id, now_ms()])?;
+    Ok(())
+}

@@ -1,0 +1,96 @@
+//! LabForge: an open-source (MIT) Windows workspace for research agents.
+pub mod agents;
+pub mod auth_google;
+pub mod chats;
+pub mod commands;
+pub mod compute;
+pub mod db;
+pub mod kaggle_auth;
+pub mod lit;
+pub mod llm;
+pub mod proc;
+pub mod secrets;
+pub mod state;
+pub mod system;
+
+use std::sync::{Arc, Mutex};
+
+use tauri::Manager;
+
+use state::{AppState, SharedState};
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().expect("no app data dir");
+            std::fs::create_dir_all(&data_dir)?;
+            let conn = db::open(&data_dir.join("labforge.db"))?;
+            let http = reqwest::Client::builder()
+                .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .build()?;
+            let st: SharedState = Arc::new(AppState {
+                db: Mutex::new(conn),
+                data_dir,
+                http,
+                turns: Mutex::new(Default::default()),
+                run_watchers: Mutex::new(Default::default()),
+            });
+            app.manage(st.clone());
+            compute::resume_all(app.handle(), &st);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            // core
+            commands::get_settings,
+            commands::set_setting,
+            commands::list_projects,
+            commands::save_project,
+            commands::delete_project,
+            commands::list_chats,
+            commands::save_chat,
+            commands::delete_chat,
+            commands::get_messages,
+            commands::send_message,
+            commands::stop_turn,
+            commands::approve_tool,
+            commands::running_turns,
+            commands::launch_run,
+            commands::list_runs,
+            commands::get_run,
+            commands::get_run_log,
+            commands::get_run_metrics,
+            commands::cancel_run,
+            commands::abandon_run,
+            commands::delete_run,
+            commands::run_dir_path,
+            // system check
+            system::system_check,
+            system::install_python_package,
+            // google
+            auth_google::google_status,
+            auth_google::google_set_client,
+            auth_google::google_sign_in,
+            auth_google::google_sign_out,
+            // kaggle
+            kaggle_auth::kaggle_status,
+            kaggle_auth::kaggle_save,
+            kaggle_auth::kaggle_clear,
+            // llm providers
+            llm::list_providers,
+            llm::save_provider,
+            llm::delete_provider,
+            llm::test_provider,
+            // local agents
+            agents::external::detect_agents,
+            agents::external::save_agent_config,
+            agents::external::open_agent_terminal,
+            // literature
+            lit::search_papers,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LabForge");
+}

@@ -1,0 +1,478 @@
+//! Compute hub: run records, log + metric ingestion, snapshots, backend dispatch.
+//!
+//! Backend modules (local, kaggle, colab) expose the same free functions:
+//!   pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()>
+//!   pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()>
+//!   pub fn watch(app: AppHandle, st: SharedState, run: Run)   // spawn a poll loop (remote) / no-op (local)
+//! A backend reports progress only through `update_run` and `append_log`.
+//!
+//! Run files live in `<data>/runs/<run_id>/`: run.log, metrics.jsonl, snapshot.zip, remote/.
+//! Metric lines: `::lf:: {"step":10,"loss":1.2}` (also `::orx::`).
+pub mod colab;
+pub mod kaggle;
+pub mod local;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Result};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::db::{self, Project};
+use crate::state::SharedState;
+
+pub const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "lost"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub id: String,
+    pub project_id: String,
+    pub chat_id: Option<String>,
+    /// "local" | "kaggle" | "colab"
+    pub backend: String,
+    pub command: String,
+    /// submitting | waiting_user | queued | running | succeeded | failed | cancelled | lost
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub external_url: Option<String>,
+    /// Backend-private state (pid, kernel slug, drive folder id, …)
+    pub handle: serde_json::Value,
+    /// Latest value per metric key.
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    pub note: Option<String>,
+    pub gpu: bool,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+impl Run {
+    pub fn is_terminal(&self) -> bool {
+        TERMINAL.contains(&self.status.as_str())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RunPatch {
+    pub status: Option<String>,
+    pub exit_code: Option<i64>,
+    pub external_url: Option<String>,
+    pub handle: Option<serde_json::Value>,
+    pub note: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+const RUN_COLS: &str = "id,project_id,chat_id,backend,command,status,exit_code,external_url,handle_json,metrics_json,note,gpu,created_at,started_at,ended_at";
+
+fn row_run(r: &rusqlite::Row) -> rusqlite::Result<Run> {
+    let handle: Option<String> = r.get(8)?;
+    let metrics: Option<String> = r.get(9)?;
+    Ok(Run {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        chat_id: r.get(2)?,
+        backend: r.get(3)?,
+        command: r.get(4)?,
+        status: r.get(5)?,
+        exit_code: r.get(6)?,
+        external_url: r.get(7)?,
+        handle: handle.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({})),
+        metrics: metrics.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        note: r.get(10)?,
+        gpu: r.get::<_, Option<i64>>(11)?.unwrap_or(1) != 0,
+        created_at: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+        started_at: r.get(13)?,
+        ended_at: r.get(14)?,
+    })
+}
+
+pub fn get_run(st: &SharedState, id: &str) -> Result<Run> {
+    let db = st.db.lock().unwrap();
+    let r = db
+        .query_row(&format!("SELECT {RUN_COLS} FROM runs WHERE id=?1"), [id], row_run)
+        .optional()?;
+    r.ok_or_else(|| anyhow::anyhow!("run {id} not found"))
+}
+
+pub fn list_runs(st: &SharedState, project_id: Option<&str>) -> Result<Vec<Run>> {
+    let db = st.db.lock().unwrap();
+    let mut v = Vec::new();
+    if let Some(p) = project_id {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {RUN_COLS} FROM runs WHERE project_id=?1 ORDER BY created_at DESC LIMIT 500"
+        ))?;
+        for r in stmt.query_map([p], row_run)? {
+            v.push(r?);
+        }
+    } else {
+        let mut stmt = db.prepare(&format!("SELECT {RUN_COLS} FROM runs ORDER BY created_at DESC LIMIT 500"))?;
+        for r in stmt.query_map([], row_run)? {
+            v.push(r?);
+        }
+    }
+    Ok(v)
+}
+
+fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    db.execute(
+        &format!("INSERT INTO runs({RUN_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
+        params![
+            r.id, r.project_id, r.chat_id, r.backend, r.command, r.status, r.exit_code, r.external_url,
+            r.handle.to_string(), serde_json::Value::Object(r.metrics.clone()).to_string(), r.note,
+            r.gpu as i64, r.created_at, r.started_at, r.ended_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Apply a patch, persist, broadcast "run://update". Terminal status is sticky:
+/// a run that already ended is never moved back to a live state.
+pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) -> Result<Run> {
+    let mut r = get_run(st, id)?;
+    if let Some(s) = patch.status {
+        if !(r.is_terminal() && !TERMINAL.contains(&s.as_str())) {
+            if TERMINAL.contains(&s.as_str()) && r.ended_at.is_none() && patch.ended_at.is_none() {
+                r.ended_at = Some(db::now_ms());
+            }
+            if s == "running" && r.started_at.is_none() && patch.started_at.is_none() {
+                r.started_at = Some(db::now_ms());
+            }
+            r.status = s;
+        }
+    }
+    if patch.exit_code.is_some() {
+        r.exit_code = patch.exit_code;
+    }
+    if patch.external_url.is_some() {
+        r.external_url = patch.external_url;
+    }
+    if let Some(h) = patch.handle {
+        r.handle = h;
+    }
+    if patch.note.is_some() {
+        r.note = patch.note;
+    }
+    if patch.started_at.is_some() {
+        r.started_at = patch.started_at;
+    }
+    if patch.ended_at.is_some() {
+        r.ended_at = patch.ended_at;
+    }
+    {
+        let db = st.db.lock().unwrap();
+        db.execute(
+            "UPDATE runs SET status=?2, exit_code=?3, external_url=?4, handle_json=?5, note=?6, started_at=?7, ended_at=?8 WHERE id=?1",
+            params![r.id, r.status, r.exit_code, r.external_url, r.handle.to_string(), r.note, r.started_at, r.ended_at],
+        )?;
+    }
+    let _ = app.emit("run://update", &r);
+    Ok(r)
+}
+
+// ---------- logs + metrics ----------
+
+pub fn run_dir(st: &SharedState, id: &str) -> PathBuf {
+    let d = st.run_dir(id);
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn log_path(st: &SharedState, id: &str) -> PathBuf {
+    run_dir(st, id).join("run.log")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricPoint {
+    pub step: f64,
+    pub key: String,
+    pub value: f64,
+    pub t: i64,
+}
+
+/// Parse one log line for a `::lf::`/`::orx::` JSON payload.
+pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)> {
+    let idx = line.find("::lf::").map(|i| i + 6).or_else(|| line.find("::orx::").map(|i| i + 7))?;
+    let v: serde_json::Value = serde_json::from_str(line[idx..].trim()).ok()?;
+    let obj = v.as_object()?;
+    let step = obj.get("step").and_then(|s| s.as_f64());
+    let mut out = Vec::new();
+    // Upstream form: {"step","of","t","m":{...}}; flat form: {"step":1,"loss":2}
+    let src = obj.get("m").and_then(|m| m.as_object()).unwrap_or(obj);
+    for (k, val) in src {
+        if matches!(k.as_str(), "step" | "of" | "t" | "m") {
+            continue;
+        }
+        if let Some(f) = val.as_f64() {
+            if f.is_finite() {
+                out.push((k.clone(), f));
+            }
+        }
+    }
+    Some((step, out))
+}
+
+/// Append raw text to the run log, ingesting any metric lines. Use for local
+/// streaming and for remote logs fetched incrementally (pass only new bytes).
+pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path(st, run_id)) {
+        let _ = f.write_all(text.as_bytes());
+    }
+    let mut points = Vec::new();
+    for line in text.lines() {
+        if let Some((step, kv)) = parse_metric_line(line) {
+            let s = step.unwrap_or(f64::NAN);
+            for (k, v) in kv {
+                points.push(MetricPoint { step: s, key: k, value: v, t: db::now_ms() });
+            }
+        }
+    }
+    if points.is_empty() {
+        let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
+        return;
+    }
+    let mpath = run_dir(st, run_id).join("metrics.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&mpath) {
+        for p in &points {
+            let _ = writeln!(f, "{}", serde_json::to_string(p).unwrap_or_default());
+        }
+    }
+    if let Ok(mut r) = get_run(st, run_id) {
+        for p in &points {
+            r.metrics.insert(p.key.clone(), serde_json::json!(p.value));
+            if p.step.is_finite() {
+                r.metrics.insert("step".into(), serde_json::json!(p.step));
+            }
+        }
+        {
+            let db = st.db.lock().unwrap();
+            let _ = db.execute(
+                "UPDATE runs SET metrics_json=?2 WHERE id=?1",
+                params![run_id, serde_json::Value::Object(r.metrics.clone()).to_string()],
+            );
+        }
+        let _ = app.emit("run://update", &r);
+    }
+    let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
+}
+
+pub fn read_metrics(st: &SharedState, run_id: &str) -> Vec<MetricPoint> {
+    let p = run_dir(st, run_id).join("metrics.jsonl");
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Read log bytes from `offset`; returns (text, new_offset, total_size).
+pub fn read_log(st: &SharedState, run_id: &str, offset: u64, max: u64) -> (String, u64, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let p = log_path(st, run_id);
+    let Ok(mut f) = std::fs::File::open(&p) else { return (String::new(), 0, 0) };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = offset.min(size);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = f.take(max).read_to_end(&mut buf);
+    let end = start + buf.len() as u64;
+    (String::from_utf8_lossy(&buf).into_owned(), end, size)
+}
+
+pub fn log_tail(st: &SharedState, run_id: &str, max: u64) -> String {
+    let size = std::fs::metadata(log_path(st, run_id)).map(|m| m.len()).unwrap_or(0);
+    read_log(st, run_id, size.saturating_sub(max), max).0
+}
+
+// ---------- snapshots ----------
+
+const SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ipynb_checkpoints", ".labforge", "wandb", ".idea", ".vscode", "target",
+];
+const MAX_FILE: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL: u64 = 400 * 1024 * 1024;
+
+/// Zip the project folder (code snapshot) into `dest`. Returns (files, bytes).
+pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
+    use zip::write::SimpleFileOptions;
+    if !project_dir.is_dir() {
+        bail!("project folder {} does not exist", project_dir.display());
+    }
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let file = std::fs::File::create(dest)?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let (mut n, mut total) = (0usize, 0u64);
+    let walker = walkdir::WalkDir::new(project_dir).into_iter().filter_entry(|e| {
+        !(e.file_type().is_dir() && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+    });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > MAX_FILE {
+            continue;
+        }
+        total += len;
+        if total > MAX_TOTAL {
+            bail!("project is larger than {} MB; move data out of the project folder", MAX_TOTAL / 1024 / 1024);
+        }
+        let rel = entry.path().strip_prefix(project_dir)?.to_string_lossy().replace('\\', "/");
+        zw.start_file(rel, opts)?;
+        let mut f = std::fs::File::open(entry.path())?;
+        std::io::copy(&mut f, &mut zw)?;
+        n += 1;
+    }
+    zw.finish()?;
+    Ok((n, total))
+}
+
+/// The shared remote runner (Kaggle, Colab). See assets/lf_runner.py.
+pub const RUNNER_PY: &str = include_str!("../../assets/lf_runner.py");
+
+// ---------- launch / cancel / refresh ----------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchInput {
+    pub project_id: String,
+    pub backend: Option<String>,
+    pub command: Option<String>,
+    pub chat_id: Option<String>,
+    pub gpu: Option<bool>,
+    pub note: Option<String>,
+}
+
+pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> Result<Run> {
+    let project = db::get_project(&st, &input.project_id)?;
+    let backend = input.backend.clone().unwrap_or_else(|| project.default_backend.clone());
+    if !matches!(backend.as_str(), "local" | "kaggle" | "colab") {
+        bail!("unknown backend '{backend}' (use local, kaggle or colab)");
+    }
+    let command = input
+        .command
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| project.run_command.clone());
+    if command.trim().is_empty() {
+        bail!("no run command: set one on the project or pass a command");
+    }
+    let run = Run {
+        id: db::new_id("run"),
+        project_id: project.id.clone(),
+        chat_id: input.chat_id.clone(),
+        backend: backend.clone(),
+        command,
+        status: "submitting".into(),
+        exit_code: None,
+        external_url: None,
+        handle: serde_json::json!({}),
+        metrics: Default::default(),
+        note: input.note.clone(),
+        gpu: input.gpu.unwrap_or(true),
+        created_at: db::now_ms(),
+        started_at: None,
+        ended_at: None,
+    };
+    insert_run(&st, &run)?;
+    let _ = app.emit("run://update", &run);
+    let res = match backend.as_str() {
+        "local" => local::launch(app.clone(), st.clone(), run.clone(), project).await,
+        "kaggle" => kaggle::launch(app.clone(), st.clone(), run.clone(), project).await,
+        _ => colab::launch(app.clone(), st.clone(), run.clone(), project).await,
+    };
+    if let Err(e) = res {
+        append_log(&app, &st, &run.id, &format!("\n[labforge] launch failed: {e:#}\n"));
+        update_run(&app, &st, &run.id, RunPatch {
+            status: Some("failed".into()),
+            note: Some(format!("launch failed: {e}")),
+            ..Default::default()
+        })?;
+    }
+    get_run(&st, &run.id)
+}
+
+pub async fn cancel_run(app: AppHandle, st: SharedState, id: &str) -> Result<Run> {
+    let run = get_run(&st, id)?;
+    if run.is_terminal() {
+        return Ok(run);
+    }
+    match run.backend.as_str() {
+        "local" => local::cancel(app.clone(), st.clone(), run).await?,
+        "kaggle" => kaggle::cancel(app.clone(), st.clone(), run).await?,
+        _ => colab::cancel(app.clone(), st.clone(), run).await?,
+    }
+    get_run(&st, id)
+}
+
+/// Mark a live run as lost (user gave up on it).
+pub fn abandon_run(app: &AppHandle, st: &SharedState, id: &str) -> Result<Run> {
+    if let Some(tok) = st.run_watchers.lock().unwrap().remove(id) {
+        tok.cancel();
+    }
+    update_run(app, st, id, RunPatch { status: Some("lost".into()), note: Some("abandoned by user".into()), ..Default::default() })
+}
+
+/// At startup: resume pollers for remote runs, mark orphaned local runs lost.
+pub fn resume_all(app: &AppHandle, st: &SharedState) {
+    let Ok(runs) = list_runs(st, None) else { return };
+    for r in runs.into_iter().filter(|r| !r.is_terminal()) {
+        match r.backend.as_str() {
+            "local" => local::watch(app.clone(), st.clone(), r),
+            "kaggle" => kaggle::watch(app.clone(), st.clone(), r),
+            "colab" => colab::watch(app.clone(), st.clone(), r),
+            _ => {}
+        }
+    }
+}
+
+pub fn delete_run(st: &SharedState, id: &str) -> Result<()> {
+    if let Some(tok) = st.run_watchers.lock().unwrap().remove(id) {
+        tok.cancel();
+    }
+    {
+        let db = st.db.lock().unwrap();
+        db.execute("DELETE FROM runs WHERE id=?1", [id])?;
+    }
+    let _ = std::fs::remove_dir_all(st.run_dir(id));
+    Ok(())
+}
+
+/// Register a watcher token for a run (replaces any previous one).
+pub fn watcher_token(st: &SharedState, run_id: &str) -> tokio_util::sync::CancellationToken {
+    let tok = tokio_util::sync::CancellationToken::new();
+    if let Some(old) = st.run_watchers.lock().unwrap().insert(run_id.to_string(), tok.clone()) {
+        old.cancel();
+    }
+    tok
+}
+
+/// Short human summary for agents.
+pub fn describe(st: &SharedState, r: &Run) -> String {
+    let metrics = serde_json::Value::Object(r.metrics.clone());
+    let mut s = format!(
+        "run {} [{}] backend={} status={} exit={:?}\ncommand: {}\nmetrics: {}",
+        r.id, r.note.clone().unwrap_or_default(), r.backend, r.status, r.exit_code, r.command, metrics
+    );
+    if let Some(u) = &r.external_url {
+        s.push_str(&format!("\nurl: {u}"));
+    }
+    let tail = log_tail(st, &r.id, 3000);
+    if !tail.is_empty() {
+        s.push_str("\n--- log tail ---\n");
+        s.push_str(&tail);
+    }
+    s
+}

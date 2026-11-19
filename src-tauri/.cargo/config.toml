@@ -1,0 +1,8 @@
+[http]
+timeout = 300
+low-speed-limit = 1
+multiplexing = false
+
+[net]
+retry = 10
+git-fetch-with-cli = true
