@@ -6,6 +6,7 @@ import {
 import { api, errText, type AgentInfo, type GoogleStatus, type KaggleStatus, type Provider } from "../lib/api";
 import { useApp, type SettingsTab } from "../lib/store";
 import { Button, Card, StatusDot } from "../components/ui";
+import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 const LOOP: { icon: typeof Bot; title: string; text: string }[] = [
   { icon: MessagesSquare, title: "Chat with an agent", text: "Describe a research question. The agent can search arXiv and read your code." },
@@ -45,7 +46,7 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
 
   const load = async () => {
     setLoading(true);
-    const [p, a, g, k] = await Promise.allSettled([api.listProviders(), api.detectAgents(), api.googleStatus(), api.kaggleStatus()]);
+    const [p, a, g, k] = await Promise.allSettled([api.listProviders(), LOCAL_AGENTS_ENABLED ? api.detectAgents() : Promise.resolve([]), api.googleStatus(), api.kaggleStatus()]);
     const errs: string[] = [];
     if (p.status === "fulfilled") setProviders(p.value); else errs.push(`Providers: ${errText(p.reason)}`);
     if (a.status === "fulfilled") setAgents(a.value); else errs.push(`Agents: ${errText(a.reason)}`);
@@ -118,7 +119,7 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
         >
           {!loading && !anyAgent && (
             <div className="mb-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-fg">
-              No agent is usable yet. Add an LLM provider for the LabForge Agent, or install and enable a local agent CLI.
+              {LOCAL_AGENTS_ENABLED ? "No agent is usable yet. Add an LLM provider for the LabForge Agent, or install and enable a local agent CLI." : "No agent is usable yet. Add an LLM provider for the LabForge Agent."}
             </div>
           )}
           <div className="-mx-2">
@@ -129,13 +130,13 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
                 ? `${enabledProviders.length} enabled: ${enabledProviders.map((p) => p.name).join(", ")}`
                 : "None configured. Add NVIDIA NIM, OpenRouter, Groq, Ollama…"}
             />
-            <Row
+            {LOCAL_AGENTS_ENABLED && <Row
               tab="agents" icon={<Bot className="size-4" />} label="Local agents"
               tone={!agents ? "neutral" : usable.length ? "good" : installed.length ? "warn" : "neutral"}
               detail={!agents ? pending : installed.length
                 ? installed.map((a) => `${a.name}${a.version ? ` ${a.version}` : ""}${a.enabled ? "" : " (disabled)"}`).join(", ")
                 : "None detected (Claude Code, Codex, Pi, OpenCode)"}
-            />
+            />}
             <Row
               tab="google" icon={<Cloud className="size-4" />} label="Google / Colab"
               tone={!google ? "neutral" : google.signedIn ? "good" : "neutral"}
@@ -157,7 +158,7 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
           <div className="mt-3 flex flex-wrap gap-2 border-t border-border pt-3">
             <Button size="sm" variant="ghost" onClick={() => openSettings("general")}>General</Button>
             <Button size="sm" variant="ghost" onClick={() => openSettings("providers")}>Providers</Button>
-            <Button size="sm" variant="ghost" onClick={() => openSettings("agents")}>Agents</Button>
+            {LOCAL_AGENTS_ENABLED && <Button size="sm" variant="ghost" onClick={() => openSettings("agents")}>Agents</Button>}
             <Button size="sm" variant="ghost" onClick={() => openSettings("google")}>Google</Button>
             <Button size="sm" variant="ghost" onClick={() => openSettings("compute")}>Compute</Button>
           </div>

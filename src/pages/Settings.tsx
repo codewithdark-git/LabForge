@@ -5,14 +5,16 @@ import GoogleSetup from "../components/setup/GoogleSetup";
 import ComputeSetup from "../components/setup/ComputeSetup";
 import ProvidersSetup from "../components/setup/ProvidersSetup";
 import AgentsSetup from "../components/setup/AgentsSetup";
+import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 
-const TABS: { id: SettingsTab; label: string; subtitle: string }[] = [
+const ALL_TABS: { id: SettingsTab; label: string; subtitle: string }[] = [
   { id: "general", label: "General", subtitle: "Appearance, Python interpreter, system check and privacy." },
   { id: "google", label: "Google", subtitle: "Sign in with Google to run experiments on Colab through your Drive." },
   { id: "compute", label: "Compute", subtitle: "Where experiments run: this PC, Kaggle or Google Colab." },
   { id: "providers", label: "LLM providers", subtitle: "OpenAI-compatible endpoints for the built-in LabForge Agent." },
   { id: "agents", label: "Local agents", subtitle: "Claude Code, Codex, Pi and OpenCode installed on this PC." },
 ];
+const TABS = ALL_TABS.filter((t) => LOCAL_AGENTS_ENABLED || t.id !== "agents");
 
 export default function Settings() {
   const tab = useApp((s) => s.settingsTab);
@@ -32,7 +34,7 @@ export default function Settings() {
           {current.id === "google" && <GoogleSetup />}
           {current.id === "compute" && <ComputeSetup onGoToGoogle={() => openSettings("google")} />}
           {current.id === "providers" && <ProvidersSetup />}
-          {current.id === "agents" && <AgentsSetup />}
+          {LOCAL_AGENTS_ENABLED && current.id === "agents" && <AgentsSetup />}
         </div>
       </div>
     </div>

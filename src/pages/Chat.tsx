@@ -1,4 +1,5 @@
 import { confirmFullAccess } from "../components/setup/AgentsSetup";
+import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 // Chats: per-project conversation list, transcript and composer.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
@@ -109,9 +110,9 @@ function NewChatDialog({
       }
     >
       <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); create(); }}>
-        {loading && <div className="flex items-center gap-2 text-xs text-fg-subtle"><Loader2 className="size-3.5 animate-spin" /> Detecting agents and providers…</div>}
+        {loading && <div className="flex items-center gap-2 text-xs text-fg-subtle"><Loader2 className="size-3.5 animate-spin" /> {LOCAL_AGENTS_ENABLED ? "Detecting agents and providers…" : "Loading providers…"}</div>}
         <ErrorNote error={loadError} />
-        <Field
+        {LOCAL_AGENTS_ENABLED && <Field
           label="Agent"
           hint={usableAgents.length || loading ? undefined : (
             <>No local agent CLI is installed and enabled. <button type="button" className="text-accent hover:underline" onClick={() => goSettings("agents")}>Set up agents</button></>
@@ -120,7 +121,7 @@ function NewChatDialog({
           <Select value={agent} onChange={(e) => setAgent(e.target.value as AgentId)} autoFocus>
             {options.map((o) => <option key={o.id} value={o.id}>{o.label}{o.sub ? ` (${o.sub})` : ""}</option>)}
           </Select>
-        </Field>
+        </Field>}
         {agent === "builtin" && (usableProviders.length ? (
           <>
             <Field label="Provider">
@@ -276,7 +277,7 @@ export default function ChatPage() {
 
   const loadMeta = useCallback(async () => {
     setMetaLoading(true);
-    const [p, a] = await Promise.allSettled([api.listProviders(), api.detectAgents()]);
+    const [p, a] = await Promise.allSettled([api.listProviders(), LOCAL_AGENTS_ENABLED ? api.detectAgents() : Promise.resolve([])]);
     const errs: string[] = [];
     if (p.status === "fulfilled") setProviders(p.value); else errs.push(`Could not load providers: ${errText(p.reason)}`);
     if (a.status === "fulfilled") setAgents(a.value); else errs.push(`Could not detect local agents: ${errText(a.reason)}`);
@@ -523,8 +524,12 @@ export default function ChatPage() {
                 <div className="mx-auto max-w-3xl space-y-5 px-5 py-5">
                   {agentUnavailable && (
                     <div className="flex items-center gap-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-fg">
-                      <span className="flex-1">{AGENT_LABELS[chat.agent]} is not installed or is disabled. Messages will fail until it is available.</span>
-                      <Button size="sm" variant="ghost" onClick={() => useApp.getState().openSettings("agents")}><Settings2 className="size-3.5" /> Agents</Button>
+                      <span className="flex-1">
+                        {LOCAL_AGENTS_ENABLED
+                          ? `${AGENT_LABELS[chat.agent]} is not installed or is disabled. Messages will fail until it is available.`
+                          : `This chat uses ${AGENT_LABELS[chat.agent]}, and local agents are turned off for now. Start a new chat with the LabForge Agent.`}
+                      </span>
+                      {LOCAL_AGENTS_ENABLED && <Button size="sm" variant="ghost" onClick={() => useApp.getState().openSettings("agents")}><Settings2 className="size-3.5" /> Agents</Button>}
                     </div>
                   )}
                   {providerMissing && (

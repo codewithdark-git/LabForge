@@ -16,10 +16,11 @@ import AgentsSetup from "../components/setup/AgentsSetup";
 import {
   StatusIcon, agentUsable, agentsCache, gpuSummary, providerUsable, systemReportCache, type CheckState,
 } from "../components/setup/common";
+import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 type StepId = "welcome" | "system" | "google" | "compute" | "providers" | "agents" | "finish";
 
-const STEPS: { id: StepId; label: string; title: string; subtitle: string; optional?: boolean }[] = [
+const ALL_STEPS: { id: StepId; label: string; title: string; subtitle: string; optional?: boolean }[] = [
   { id: "welcome", label: "Welcome", title: "Welcome to LabForge", subtitle: "A local workspace for research agents." },
   { id: "system", label: "System check", title: "System check", subtitle: "What this PC has for running experiments and agents." },
   { id: "google", label: "Google", title: "Google sign-in", subtitle: "Optional. Needed only for Colab runs.", optional: true },
@@ -28,6 +29,7 @@ const STEPS: { id: StepId; label: string; title: string; subtitle: string; optio
   { id: "agents", label: "Local agents", title: "Local agents", subtitle: "Use Claude Code, Codex, Pi or OpenCode from LabForge." },
   { id: "finish", label: "Finish", title: "You’re set", subtitle: "Here is what’s ready. You can change anything later in Settings." },
 ];
+const STEPS = ALL_STEPS.filter((s) => LOCAL_AGENTS_ENABLED || s.id !== "agents");
 
 interface Snapshot {
   report: SystemReport | null;
@@ -55,7 +57,7 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
 
   useEffect(() => {
     systemReportCache.get().then((report) => patch({ report })).catch(() => {});
-    agentsCache.get().then((agents) => patch({ agents })).catch(() => {});
+    if (LOCAL_AGENTS_ENABLED) agentsCache.get().then((agents) => patch({ agents })).catch(() => {});
   }, [patch]);
   useEffect(() => { refreshLight(); }, [step, refreshLight]);
 
@@ -79,7 +81,7 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
   }, [step, go]);
 
   const status = stepStatus(snap, visited);
-  const anyAgent = !!(snap.providers?.some(providerUsable) || snap.agents?.some(agentUsable));
+  const anyAgent = !!(snap.providers?.some(providerUsable) || (LOCAL_AGENTS_ENABLED && snap.agents?.some(agentUsable)));
 
   const finish = async () => {
     setFinishing(true);
@@ -226,7 +228,7 @@ function RailMark({ index, state, active }: { index: number; state: RailState; a
 
 function Welcome() {
   const items: { icon: ReactNode; title: string; text: string }[] = [
-    { icon: <Bot className="size-4" />, title: "Chat with research agents", text: "The built-in LabForge Agent (any OpenAI-compatible model) or Claude Code, Codex, Pi and OpenCode, working in your project folder." },
+    { icon: <Bot className="size-4" />, title: "Chat with research agents", text: LOCAL_AGENTS_ENABLED ? "The built-in LabForge Agent (any OpenAI-compatible model) or Claude Code, Codex, Pi and OpenCode, working in your project folder." : "The built-in LabForge Agent, powered by any OpenAI-compatible model (NVIDIA NIM, OpenRouter, Groq, Ollama…), working in your project folder." },
     { icon: <FlaskConical className="size-4" />, title: "Run experiments as immutable runs", text: "Every run is a snapshot with its own log and metrics. Scripts print ::lf:: {\"loss\": 1.2} lines and LabForge charts them." },
     { icon: <Cpu className="size-4" />, title: "Compute where you have it", text: "Your local NVIDIA GPU, free Kaggle GPUs, or Google Colab through your own Drive." },
     { icon: <Server className="size-4" />, title: "Close the loop", text: "Results flow back to the agent, which plans the next experiment and grounds ideas in arXiv papers." },
@@ -270,7 +272,7 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
   const usableAgents = snap.agents?.filter(agentUsable) ?? [];
   const installedOff = snap.agents?.filter((a) => a.installed && !a.enabled) ?? [];
 
-  const rows: { icon: ReactNode; label: string; state: CheckState; text: ReactNode; step: StepId }[] = [
+  const allRows: { icon: ReactNode; label: string; state: CheckState; text: ReactNode; step: StepId }[] = [
     {
       icon: <Cpu className="size-4" />, label: "This PC", step: "system",
       state: !r ? "loading" : !r.python.found ? "bad" : gpu!.state,
@@ -305,6 +307,7 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
           : "None installed or enabled",
     },
   ];
+  const rows = allRows.filter((r) => LOCAL_AGENTS_ENABLED || r.step !== "agents");
 
   return (
     <div className="space-y-4">
@@ -314,12 +317,13 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
           <div className="space-y-2 text-xs text-fg-muted">
             <div className="text-sm font-medium text-fg">No agent is usable yet</div>
             <p>
-              You can open LabForge now, but chats need either an LLM provider for the built-in LabForge Agent or an installed and
-              enabled local agent CLI.
+              {LOCAL_AGENTS_ENABLED
+                ? "You can open LabForge now, but chats need either an LLM provider for the built-in LabForge Agent or an installed and enabled local agent CLI."
+                : "You can open LabForge now, but chats need an LLM provider for the built-in LabForge Agent."}
             </p>
             <div className="flex gap-2">
               <Button size="sm" onClick={() => onJump("providers")}>Add a provider</Button>
-              <Button size="sm" variant="ghost" onClick={() => onJump("agents")}>Enable a local agent</Button>
+              {LOCAL_AGENTS_ENABLED && <Button size="sm" variant="ghost" onClick={() => onJump("agents")}>Enable a local agent</Button>}
             </div>
           </div>
         </div>
