@@ -20,7 +20,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::db::{self, Project};
+use crate::db;
 use crate::state::SharedState;
 
 pub const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "lost"];

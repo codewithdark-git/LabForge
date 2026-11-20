@@ -6,3 +6,7 @@ multiplexing = false
 [net]
 retry = 10
 git-fetch-with-cli = true
+
+[build]
+# The workspace path is long; Windows MAX_PATH breaks linking under ./target.
+target-dir = "C:/Users/codew/.lf-target"
