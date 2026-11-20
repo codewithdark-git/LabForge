@@ -33,7 +33,8 @@ export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputEleme
     <input
       {...rest}
       className={clsx(
-        "h-9 w-full rounded-md border border-border bg-surface px-3 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus:ring-2 focus:ring-accent/40",
+        "h-9 rounded-md border border-border bg-surface px-3 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus:ring-2 focus:ring-accent/40",
+        !/(^|\s)w-/.test(className ?? "") && "w-full",
         className,
       )}
     />
@@ -57,7 +58,8 @@ export function Select({ className, children, ...rest }: SelectHTMLAttributes<HT
     <select
       {...rest}
       className={clsx(
-        "h-9 w-full rounded-md border border-border bg-surface px-2.5 text-sm text-fg focus:outline-none focus:ring-2 focus:ring-accent/40",
+        "h-9 rounded-md border border-border bg-surface px-2.5 text-sm text-fg focus:outline-none focus:ring-2 focus:ring-accent/40",
+        !/(^|\s)w-/.test(className ?? "") && "w-full",
         className,
       )}
     >
