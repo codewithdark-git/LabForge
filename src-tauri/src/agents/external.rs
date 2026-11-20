@@ -1026,9 +1026,8 @@ async fn execute(
         .stdin(if plan.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        .kill_on_drop(true);
+    proc::scrub_host_agent_env(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }

@@ -133,11 +133,24 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
           </div>
         </Card>
       ) : status.clientConfigured && !editing ? (
-        <Card title="Sign in" actions={<Button size="sm" variant="ghost" onClick={() => { setClientId(status.clientId ?? ""); setEditing(true); }} disabled={busy === "signin"}>Change OAuth client</Button>}>
+        <Card
+          title="Sign in"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => { setClientId(status.builtIn ? "" : status.clientId ?? ""); setEditing(true); }} disabled={busy === "signin"}>
+              {status.builtIn ? "Use my own OAuth client" : "Change OAuth client"}
+            </Button>
+          }
+        >
           <div className="space-y-3">
             <p className="text-xs text-fg-muted">
-              OAuth client <span className="font-mono text-fg">{shortId(status.clientId)}</span> is configured. Sign in opens your browser;
-              approve access there and come back.
+              {status.builtIn ? (
+                <>Sign in opens your browser; choose your Google account, approve access, and come back.</>
+              ) : (
+                <>
+                  OAuth client <span className="font-mono text-fg">{shortId(status.clientId)}</span> is configured. Sign in opens your browser;
+                  approve access there and come back.
+                </>
+              )}
             </p>
             {busy === "signin" ? (
               <div className="flex items-center gap-2 rounded-md border border-accent/30 bg-accent/5 px-3 py-2 text-sm text-fg" role="status">
@@ -148,11 +161,11 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
             ) : (
               <Button variant="primary" onClick={() => void signIn()}>Sign in with Google</Button>
             )}
-            <p className="text-[11px] text-fg-subtle">
+            {!status.builtIn && <p className="text-[11px] text-fg-subtle">
               Seeing “Google hasn’t verified this app”? That is expected for your own OAuth client in testing mode: choose Continue. If
               access is blocked, add your account as a test user on the{" "}
               <ExtLink href={CONSENT_URL}>OAuth consent screen</ExtLink>.
-            </p>
+            </p>}
           </div>
         </Card>
       ) : null}

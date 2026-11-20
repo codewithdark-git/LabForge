@@ -78,6 +78,8 @@ export interface ProviderTest { ok: boolean; models: string[]; error?: string | 
 export interface GoogleStatus {
   signedIn: boolean; email?: string | null; name?: string | null; picture?: string | null;
   clientConfigured: boolean; clientId?: string | null;
+  /** Sign-in uses the OAuth client built into this LabForge build; no user setup needed. */
+  builtIn: boolean;
 }
 export interface KaggleStatus { configured: boolean; username?: string | null; cliInstalled: boolean; cliVersion?: string | null }
 

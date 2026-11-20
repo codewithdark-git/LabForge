@@ -134,6 +134,27 @@ pub async fn capture(program: &Path, args: &[&str]) -> Option<String> {
     if out.status.success() || !e.is_empty() { Some(e) } else { None }
 }
 
+/// If LabForge was itself started from inside a Claude Code session (a terminal in
+/// Claude Code, or an agent launching it), that session's variables leak into every
+/// child and make a nested `claude` act as a sub-session of it (wrong auth, wrong
+/// base URL). Strip them so agent CLIs see the user's own configuration.
+pub fn scrub_host_agent_env(c: &mut tokio::process::Command) {
+    let nested = std::env::var_os("CLAUDECODE").is_some() || std::env::var_os("CLAUDE_CODE_SESSION_ID").is_some();
+    for (k, _) in std::env::vars_os() {
+        let Some(k) = k.to_str() else { continue };
+        let host_var = k == "CLAUDECODE"
+            || k == "CLAUDE_PID"
+            || k == "CLAUDE_EFFORT"
+            || k.starts_with("CLAUDE_CODE_")
+            || k.starts_with("CLAUDE_AGENT_SDK_")
+            || k.starts_with("CLAUDE_PREVIEW_");
+        // A base URL inherited from a host session points at that session's proxy.
+        if host_var || (nested && k == "ANTHROPIC_BASE_URL") {
+            c.env_remove(k);
+        }
+    }
+}
+
 /// Kill a process tree (Windows: taskkill /T /F).
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]

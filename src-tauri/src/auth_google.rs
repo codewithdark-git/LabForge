@@ -34,6 +34,8 @@ pub struct GoogleStatus {
     pub picture: Option<String>,
     pub client_configured: bool,
     pub client_id: Option<String>,
+    /// True when sign-in uses the client built into this LabForge build (no user setup).
+    pub built_in: bool,
 }
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -76,15 +78,28 @@ struct TokenResponse {
 
 // ---------- helpers ----------
 
-fn client_id(st: &AppState) -> Option<String> {
-    db::get_setting::<String>(st, KEY_CLIENT_ID)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| option_env!("LABFORGE_GOOGLE_CLIENT_ID").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+/// The OAuth client the maintainer built into this binary (see build.rs).
+fn builtin_client_id() -> Option<String> {
+    option_env!("LABFORGE_GOOGLE_CLIENT_ID").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn client_secret() -> Option<String> {
-    secrets::get(SECRET_CLIENT).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+/// A user-configured client (Settings → Google → "Use your own OAuth client").
+fn user_client_id(st: &AppState) -> Option<String> {
+    db::get_setting::<String>(st, KEY_CLIENT_ID).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn client_id(st: &AppState) -> Option<String> {
+    user_client_id(st).or_else(builtin_client_id)
+}
+
+/// The secret that belongs to the client in use: the user's own (Credential Manager)
+/// when they configured a client, otherwise the built-in one. Never mixes the two.
+fn client_secret(st: &AppState) -> Option<String> {
+    if user_client_id(st).is_some() {
+        secrets::get(SECRET_CLIENT).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    } else {
+        option_env!("LABFORGE_GOOGLE_CLIENT_SECRET").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
 }
 
 fn status(st: &AppState) -> GoogleStatus {
@@ -97,6 +112,7 @@ fn status(st: &AppState) -> GoogleStatus {
         picture: profile.picture,
         client_configured: cid.is_some(),
         client_id: cid,
+        built_in: user_client_id(st).is_none() && builtin_client_id().is_some(),
     }
 }
 
@@ -303,7 +319,7 @@ async fn sign_in(app: &AppHandle, st: &SharedState) -> anyhow::Result<()> {
     let cid = client_id(st).ok_or_else(|| {
         anyhow!("no Google OAuth client configured — add a Desktop-app client ID in Settings → Google")
     })?;
-    let secret = client_secret();
+    let secret = client_secret(st);
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("could not open a local port for the sign-in redirect")?;
     let port = listener.local_addr()?.port();
@@ -455,7 +471,7 @@ pub async fn access_token(st: &SharedState) -> anyhow::Result<String> {
         ("refresh_token", refresh),
         ("grant_type", "refresh_token".to_string()),
     ];
-    if let Some(s) = client_secret() {
+    if let Some(s) = client_secret(st) {
         form.push(("client_secret", s));
     }
     let (http, tok) = post_token(st, &form).await?;
