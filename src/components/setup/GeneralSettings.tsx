@@ -172,7 +172,7 @@ export default function GeneralSettings() {
         <SystemCheck key={checkKey} />
       </Section>
 
-      <Section title="Setup wizard" description="Walk through system check, Google, compute, providers and agents again. Nothing you configured is lost.">
+      <Section title="Setup wizard" description="Walk through the setup steps again. Nothing you configured is lost.">
         <div className="flex items-center gap-3">
           <Button onClick={() => void rerunWizard()} loading={wizardBusy}>
             {!wizardBusy && <RotateCcw className="size-3.5" />} Run setup wizard again

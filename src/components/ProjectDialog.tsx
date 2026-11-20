@@ -5,6 +5,7 @@ import { FolderOpen, Trash2, X } from "lucide-react";
 import { api, errText, type Backend, type Project } from "../lib/api";
 import { useApp } from "../lib/store";
 import { Button, ErrorNote, Field, Input, Select } from "./ui";
+import { GOOGLE_ENABLED } from "../lib/features";
 
 /** Minimal accessible modal shell: backdrop, Escape to close, initial focus inside. */
 export function Modal({
@@ -40,11 +41,12 @@ export function Modal({
   );
 }
 
-const BACKENDS: { id: Backend; label: string }[] = [
+const ALL_BACKENDS: { id: Backend; label: string }[] = [
   { id: "local", label: "Local (this machine)" },
   { id: "kaggle", label: "Kaggle notebook" },
   { id: "colab", label: "Google Colab (via Drive)" },
 ];
+const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
 
 function baseName(path: string) {
   const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);

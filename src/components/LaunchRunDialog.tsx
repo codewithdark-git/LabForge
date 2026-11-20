@@ -7,15 +7,17 @@ import {
 import { useApp } from "../lib/store";
 import { Button, ErrorNote, Field, Input, Toggle } from "./ui";
 import { Modal } from "./ProjectDialog";
+import { GOOGLE_ENABLED } from "../lib/features";
 
 type FixTab = "compute" | "google" | "general";
 type Hint = { tone: "good" | "warn" | "info"; text: string; fix?: { label: string; tab: FixTab } };
 
-const BACKENDS: { id: Backend; label: string; blurb: string }[] = [
+const ALL_BACKENDS: { id: Backend; label: string; blurb: string }[] = [
   { id: "local", label: "Local", blurb: "This machine" },
   { id: "kaggle", label: "Kaggle", blurb: "Private notebook, T4/P100" },
   { id: "colab", label: "Colab", blurb: "Your Drive + browser" },
 ];
+const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
 
 export default function LaunchRunDialog({
   project, onClose, onLaunched, chatId,
@@ -34,7 +36,7 @@ export default function LaunchRunDialog({
 
   useEffect(() => {
     let alive = true;
-    Promise.allSettled([api.systemCheck(), api.kaggleStatus(), api.googleStatus()]).then(([s, k, g]) => {
+    Promise.allSettled([api.systemCheck(), api.kaggleStatus(), GOOGLE_ENABLED ? api.googleStatus() : Promise.resolve(null)]).then(([s, k, g]) => {
       if (!alive) return;
       if (s.status === "fulfilled") setSys(s.value);
       if (k.status === "fulfilled") setKaggle(k.value);
@@ -56,7 +58,7 @@ export default function LaunchRunDialog({
             hints.push({ tone: "warn", text: `PyTorch ${sys.python.torch} is installed without CUDA; the run will fall back to CPU. Install a CUDA build of torch.` });
           }
         } else if (sys) {
-          hints.push({ tone: "warn", text: "No NVIDIA GPU detected. The run will use the CPU; use Kaggle or Colab for a GPU." });
+          hints.push({ tone: "warn", text: GOOGLE_ENABLED ? "No NVIDIA GPU detected. The run will use the CPU; use Kaggle or Colab for a GPU." : "No NVIDIA GPU detected. The run will use the CPU; use Kaggle for a GPU." });
         }
       }
     } else if (backend === "kaggle") {

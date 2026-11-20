@@ -22,8 +22,7 @@ How to work:
   LabForge parses these into charts. Print one line per step or eval.
 - Prefer small, fast runs first (smoke test), then scale.
 - Compute backends: "local" uses this machine (GPU if present, CUDA via the user's Python);
-  "kaggle" runs a private Kaggle notebook (T4/P100 GPU, logs arrive when the run ends);
-  "colab" uploads a notebook to the user's Google Drive and waits for the user to press Run all.
+  "kaggle" runs a private Kaggle notebook (T4/P100 GPU, logs arrive when the run ends).
 {backend_hint}
 - Never print, copy or commit API keys or credentials.
 "#,

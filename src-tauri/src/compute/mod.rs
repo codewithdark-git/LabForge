@@ -25,6 +25,15 @@ use crate::state::SharedState;
 
 pub const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "lost"];
 
+/// Colab syncs through Google sign-in, which is turned off for now (mirrors
+/// GOOGLE_ENABLED in src/lib/features.ts). The Colab code stays in place.
+pub const COLAB_ENABLED: bool = false;
+
+/// Backends that can be launched right now.
+pub fn enabled_backends() -> &'static [&'static str] {
+    if COLAB_ENABLED { &["local", "kaggle", "colab"] } else { &["local", "kaggle"] }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -364,8 +373,11 @@ pub struct LaunchInput {
 pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> Result<Run> {
     let project = db::get_project(&st, &input.project_id)?;
     let backend = input.backend.clone().unwrap_or_else(|| project.default_backend.clone());
-    if !matches!(backend.as_str(), "local" | "kaggle" | "colab") {
-        bail!("unknown backend '{backend}' (use local, kaggle or colab)");
+    if backend == "colab" && !COLAB_ENABLED {
+        bail!("the Colab backend is turned off in this version; use local or kaggle");
+    }
+    if !enabled_backends().contains(&backend.as_str()) {
+        bail!("unknown backend '{backend}' (use {})", enabled_backends().join(" or "));
     }
     let command = input
         .command

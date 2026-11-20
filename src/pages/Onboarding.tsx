@@ -16,7 +16,7 @@ import AgentsSetup from "../components/setup/AgentsSetup";
 import {
   StatusIcon, agentUsable, agentsCache, gpuSummary, providerUsable, systemReportCache, type CheckState,
 } from "../components/setup/common";
-import { LOCAL_AGENTS_ENABLED } from "../lib/features";
+import { GOOGLE_ENABLED, LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 type StepId = "welcome" | "system" | "google" | "compute" | "providers" | "agents" | "finish";
 
@@ -24,12 +24,12 @@ const ALL_STEPS: { id: StepId; label: string; title: string; subtitle: string; o
   { id: "welcome", label: "Welcome", title: "Welcome to LabForge", subtitle: "A local workspace for research agents." },
   { id: "system", label: "System check", title: "System check", subtitle: "What this PC has for running experiments and agents." },
   { id: "google", label: "Google", title: "Google sign-in", subtitle: "Optional. Needed only for Colab runs.", optional: true },
-  { id: "compute", label: "Compute", title: "Compute", subtitle: "Where experiments run: this PC, Kaggle, or Google Colab." },
+  { id: "compute", label: "Compute", title: "Compute", subtitle: GOOGLE_ENABLED ? "Where experiments run: this PC, Kaggle, or Google Colab." : "Where experiments run: this PC or Kaggle." },
   { id: "providers", label: "LLM providers", title: "LLM providers", subtitle: "Models for the built-in LabForge Agent." },
   { id: "agents", label: "Local agents", title: "Local agents", subtitle: "Use Claude Code, Codex, Pi or OpenCode from LabForge." },
   { id: "finish", label: "Finish", title: "You’re set", subtitle: "Here is what’s ready. You can change anything later in Settings." },
 ];
-const STEPS = ALL_STEPS.filter((s) => LOCAL_AGENTS_ENABLED || s.id !== "agents");
+const STEPS = ALL_STEPS.filter((s) => (LOCAL_AGENTS_ENABLED || s.id !== "agents") && (GOOGLE_ENABLED || s.id !== "google"));
 
 interface Snapshot {
   report: SystemReport | null;
@@ -50,7 +50,7 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
 
   // Light status calls on every step change; process-spawning checks come from shared caches.
   const refreshLight = useCallback(() => {
-    api.googleStatus().then((google) => patch({ google })).catch(() => {});
+    if (GOOGLE_ENABLED) api.googleStatus().then((google) => patch({ google })).catch(() => {});
     api.kaggleStatus().then((kaggle) => patch({ kaggle })).catch(() => {});
     api.listProviders().then((providers) => patch({ providers })).catch(() => {});
   }, [patch]);
@@ -230,7 +230,7 @@ function Welcome() {
   const items: { icon: ReactNode; title: string; text: string }[] = [
     { icon: <Bot className="size-4" />, title: "Chat with research agents", text: LOCAL_AGENTS_ENABLED ? "The built-in LabForge Agent (any OpenAI-compatible model) or Claude Code, Codex, Pi and OpenCode, working in your project folder." : "The built-in LabForge Agent, powered by any OpenAI-compatible model (NVIDIA NIM, OpenRouter, Groq, Ollama…), working in your project folder." },
     { icon: <FlaskConical className="size-4" />, title: "Run experiments as immutable runs", text: "Every run is a snapshot with its own log and metrics. Scripts print ::lf:: {\"loss\": 1.2} lines and LabForge charts them." },
-    { icon: <Cpu className="size-4" />, title: "Compute where you have it", text: "Your local NVIDIA GPU, free Kaggle GPUs, or Google Colab through your own Drive." },
+    { icon: <Cpu className="size-4" />, title: "Compute where you have it", text: GOOGLE_ENABLED ? "Your local NVIDIA GPU, free Kaggle GPUs, or Google Colab through your own Drive." : "Your local NVIDIA GPU or free Kaggle GPUs (T4/P100)." },
     { icon: <Server className="size-4" />, title: "Close the loop", text: "Results flow back to the agent, which plans the next experiment and grounds ideas in arXiv papers." },
   ];
   return (
@@ -254,8 +254,7 @@ function Welcome() {
           <div className="text-sm font-medium text-fg">Private by design</div>
           <p>
             There is no LabForge server or account and no telemetry. Projects, chats and runs stay in a local database; keys and tokens go to
-            Windows Credential Manager. Data leaves this PC only when you use a service you configure, such as your LLM provider, Kaggle or
-            your Google Drive.
+            Windows Credential Manager. Data leaves this PC only when you use a service you configure, such as your LLM provider or Kaggle.
           </p>
         </div>
       </div>
@@ -307,7 +306,7 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
           : "None installed or enabled",
     },
   ];
-  const rows = allRows.filter((r) => LOCAL_AGENTS_ENABLED || r.step !== "agents");
+  const rows = allRows.filter((r) => (LOCAL_AGENTS_ENABLED || r.step !== "agents") && (GOOGLE_ENABLED || r.step !== "google"));
 
   return (
     <div className="space-y-4">

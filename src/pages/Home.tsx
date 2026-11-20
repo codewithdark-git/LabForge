@@ -6,12 +6,12 @@ import {
 import { api, errText, type AgentInfo, type GoogleStatus, type KaggleStatus, type Provider } from "../lib/api";
 import { useApp, type SettingsTab } from "../lib/store";
 import { Button, Card, StatusDot } from "../components/ui";
-import { LOCAL_AGENTS_ENABLED } from "../lib/features";
+import { GOOGLE_ENABLED, LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 const LOOP: { icon: typeof Bot; title: string; text: string }[] = [
   { icon: MessagesSquare, title: "Chat with an agent", text: "Describe a research question. The agent can search arXiv and read your code." },
   { icon: FilePen, title: "It edits code", text: "Changes stay inside the project folder; risky tools ask for your approval." },
-  { icon: FlaskConical, title: "It launches runs", text: "Each run is an immutable snapshot on Local GPU, Kaggle or Colab." },
+  { icon: FlaskConical, title: "It launches runs", text: GOOGLE_ENABLED ? "Each run is an immutable snapshot on Local GPU, Kaggle or Colab." : "Each run is an immutable snapshot on your local GPU or Kaggle." },
   { icon: LineChart, title: "It reads metrics", text: "Lines like ::lf:: {\"loss\": 1.2} become charts the agent reasons over." },
 ];
 
@@ -46,7 +46,7 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
 
   const load = async () => {
     setLoading(true);
-    const [p, a, g, k] = await Promise.allSettled([api.listProviders(), LOCAL_AGENTS_ENABLED ? api.detectAgents() : Promise.resolve([]), api.googleStatus(), api.kaggleStatus()]);
+    const [p, a, g, k] = await Promise.allSettled([api.listProviders(), LOCAL_AGENTS_ENABLED ? api.detectAgents() : Promise.resolve([]), GOOGLE_ENABLED ? api.googleStatus() : Promise.resolve(null), api.kaggleStatus()]);
     const errs: string[] = [];
     if (p.status === "fulfilled") setProviders(p.value); else errs.push(`Providers: ${errText(p.reason)}`);
     if (a.status === "fulfilled") setAgents(a.value); else errs.push(`Agents: ${errText(a.reason)}`);
@@ -137,13 +137,13 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
                 ? installed.map((a) => `${a.name}${a.version ? ` ${a.version}` : ""}${a.enabled ? "" : " (disabled)"}`).join(", ")
                 : "None detected (Claude Code, Codex, Pi, OpenCode)"}
             />}
-            <Row
+            {GOOGLE_ENABLED && <Row
               tab="google" icon={<Cloud className="size-4" />} label="Google / Colab"
               tone={!google ? "neutral" : google.signedIn ? "good" : "neutral"}
               detail={!google ? pending : google.signedIn
                 ? `Signed in as ${google.email ?? google.name ?? "your account"}`
                 : google.clientConfigured ? "Not signed in (optional, needed for Colab runs)" : "OAuth client not set up (optional, needed for Colab runs)"}
-            />
+            />}
             <Row
               tab="compute" icon={<Cpu className="size-4" />} label="Kaggle"
               tone={!kaggle ? "neutral" : kaggle.configured && kaggle.cliInstalled ? "good" : kaggle.configured ? "warn" : "neutral"}
@@ -159,7 +159,7 @@ export default function Home({ onNewProject }: { onNewProject: () => void }) {
             <Button size="sm" variant="ghost" onClick={() => openSettings("general")}>General</Button>
             <Button size="sm" variant="ghost" onClick={() => openSettings("providers")}>Providers</Button>
             {LOCAL_AGENTS_ENABLED && <Button size="sm" variant="ghost" onClick={() => openSettings("agents")}>Agents</Button>}
-            <Button size="sm" variant="ghost" onClick={() => openSettings("google")}>Google</Button>
+            {GOOGLE_ENABLED && <Button size="sm" variant="ghost" onClick={() => openSettings("google")}>Google</Button>}
             <Button size="sm" variant="ghost" onClick={() => openSettings("compute")}>Compute</Button>
           </div>
         </Card>

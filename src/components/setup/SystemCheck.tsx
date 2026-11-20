@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { errText, type SystemReport } from "../../lib/api";
 import { Badge, Button, ErrorNote } from "../ui";
 import { CheckRow, CommandLine, ExtLink, formatMb, systemReportCache, type CheckState } from "./common";
+import { GOOGLE_ENABLED } from "../../lib/features";
 
 const TORCH_CUDA_CMD = "pip install torch --index-url https://download.pytorch.org/whl/cu124";
 const TORCH_CPU_CMD = "pip install torch";
@@ -84,7 +85,7 @@ function Rows({ r }: { r: SystemReport }) {
           {r.gpus.length
             ? "No NVIDIA CUDA GPU found, so local runs use the CPU. "
             : "No GPU found, so local runs use the CPU. "}
-          Kaggle and Colab give you free cloud GPUs instead (next steps). If you do have an NVIDIA card, install the latest{" "}
+          {GOOGLE_ENABLED ? "Kaggle and Colab give you free cloud GPUs instead (next steps)." : "Kaggle gives you free cloud GPUs instead (next step)."} If you do have an NVIDIA card, install the latest{" "}
           <ExtLink href="https://www.nvidia.com/Download/index.aspx">NVIDIA driver</ExtLink>.
         </p>
       )}

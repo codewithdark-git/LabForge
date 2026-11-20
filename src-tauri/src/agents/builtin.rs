@@ -48,7 +48,7 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - write_file creates or overwrites a whole file; edit_file replaces one exact, unique snippet (include enough context).
 - run_shell runs a Windows cmd.exe command in the project folder (use it for quick checks, pip installs, short scripts).
   Long training jobs belong in launch_run, not run_shell.
-- launch_run starts a tracked experiment run (immutable snapshot of the project) on local/kaggle/colab; run_status inspects it.
+- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - search_papers searches arXiv; fetch_url reads a web page as plain text.
 Some actions need the user's approval; if one is denied, adapt instead of retrying the same thing.
 Be concise. When you finish, summarize what you did, results, and the next step you recommend.
@@ -351,7 +351,7 @@ fn tool_schemas() -> Vec<Value> {
           json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]})),
         f("launch_run", "Launch a tracked experiment run from a snapshot of the project folder. Metrics printed as `::lf:: {json}` lines are charted.",
           json!({"type": "object", "properties": {
-              "backend": {"type": "string", "enum": ["local", "kaggle", "colab"], "description": "Compute backend (default: the project's default)"},
+              "backend": {"type": "string", "enum": crate::compute::enabled_backends(), "description": "Compute backend (default: the project's default)"},
               "command": {"type": "string", "description": "Command to run (default: the project's run command)"},
               "note": {"type": "string", "description": "Short description of what this run tests"},
               "gpu": {"type": "boolean", "description": "Request a GPU (default true)"}

@@ -3,6 +3,7 @@ import { Cloud, Cpu, Download, Loader2, RefreshCw, Server } from "lucide-react";
 import { api, errText, type GoogleStatus, type KaggleStatus, type SystemReport } from "../../lib/api";
 import { Badge, Button, Card, ErrorNote, Field, Input, Textarea } from "../ui";
 import { ExtLink, Note, StatusIcon, formatMb, gpuSummary, systemReportCache } from "./common";
+import { GOOGLE_ENABLED } from "../../lib/features";
 
 /** Compute backends: local GPU summary, Kaggle credentials + CLI, Colab (via Google Drive). */
 export default function ComputeSetup({
@@ -12,7 +13,7 @@ export default function ComputeSetup({
     <div className="space-y-4">
       <LocalCard />
       <KaggleCard onChange={onChange} />
-      <ColabCard onGoToGoogle={onGoToGoogle} />
+      {GOOGLE_ENABLED && <ColabCard onGoToGoogle={onGoToGoogle} />}
     </div>
   );
 }
