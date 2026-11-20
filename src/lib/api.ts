@@ -108,6 +108,8 @@ export const api = {
   googleStatus: () => invoke<GoogleStatus>("google_status"),
   googleSetClient: (clientId: string, clientSecret?: string) =>
     invoke<GoogleStatus>("google_set_client", { clientId, clientSecret }),
+  /** Import the client_secret_*.json downloaded from Google Cloud Console (Desktop app client). */
+  googleImportClient: (path: string) => invoke<GoogleStatus>("google_import_client", { path }),
   /** Opens the system browser and resolves after the loopback redirect (5 min timeout). */
   googleSignIn: () => invoke<GoogleStatus>("google_sign_in"),
   googleSignOut: () => invoke<GoogleStatus>("google_sign_out"),

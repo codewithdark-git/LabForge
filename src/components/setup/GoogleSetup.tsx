@@ -42,6 +42,30 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
   };
   useEffect(() => { void load(); }, []);
 
+  const importClientFile = async () => {
+    setError(null);
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: "Choose the client_secret_….json file from Google Cloud Console",
+      filters: [{ name: "Google OAuth client", extensions: ["json"] }],
+    });
+    if (typeof picked !== "string") return;
+    setBusy("save");
+    try {
+      const s = await api.googleImportClient(picked);
+      apply(s);
+      setEditing(false);
+      setClientId("");
+      setClientSecret("");
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      if (mounted.current) setBusy(null);
+    }
+  };
+
   const saveClient = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -175,6 +199,12 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
           <Guide open={guideOpen} onToggle={() => setGuideOpen((v) => !v)} />
           <Card title={editing ? "Change OAuth client" : "Your OAuth client"}>
             <form className="space-y-3" onSubmit={saveClient}>
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-2 px-3 py-2.5">
+                <Button type="button" variant="primary" onClick={() => void importClientFile()} loading={busy === "save"}>
+                  Import client_secret.json
+                </Button>
+                <span className="text-xs text-fg-muted">The file Google Cloud Console downloads for a Desktop-app client. Or enter the values below.</span>
+              </div>
               <Field label="Client ID" hint="Ends with .apps.googleusercontent.com">
                 <Input
                   value={clientId}

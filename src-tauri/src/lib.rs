@@ -73,6 +73,7 @@ pub fn run() {
             // google
             auth_google::google_status,
             auth_google::google_set_client,
+            auth_google::google_import_client,
             auth_google::google_sign_in,
             auth_google::google_sign_out,
             // kaggle

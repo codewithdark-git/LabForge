@@ -393,6 +393,28 @@ pub async fn google_status(state: State<'_, SharedState>) -> CmdResult<GoogleSta
     Ok(status(&state))
 }
 
+/// Import the `client_secret_*.json` file Google Cloud Console downloads for an
+/// OAuth client. Reads it locally; only the client id and secret are kept.
+#[tauri::command]
+pub async fn google_import_client(state: State<'_, SharedState>, path: String) -> CmdResult<GoogleStatus> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open that file: {e}"))?;
+    if meta.len() > 64 * 1024 {
+        return Err("That file is too large to be a Google OAuth client file".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read that file: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "That file is not JSON. Pick the client_secret_….json file from Google Cloud Console.".to_string())?;
+    if v.get("web").is_some() && v.get("installed").is_none() {
+        return Err("This is a \"Web application\" client. LabForge needs a \"Desktop app\" client: in Google Cloud Console → Credentials, create an OAuth client ID of type Desktop app and download its JSON.".into());
+    }
+    let c = v
+        .get("installed")
+        .ok_or_else(|| "This doesn't look like a Google OAuth client file (no \"installed\" section).".to_string())?;
+    let id = c.get("client_id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let secret = c.get("client_secret").and_then(|x| x.as_str()).map(str::to_string);
+    google_set_client(state, id, secret).await
+}
+
 #[tauri::command]
 pub async fn google_set_client(state: State<'_, SharedState>, client_id: String, client_secret: Option<String>) -> CmdResult<GoogleStatus> {
     let id = client_id.trim().to_string();
