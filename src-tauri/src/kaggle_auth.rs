@@ -14,7 +14,10 @@ use crate::{db, proc, secrets, system};
 
 const USERNAME_SETTING: &str = "kaggle.username";
 const KEY_SECRET: &str = "kaggle.key";
-const VERIFY_URL: &str = "https://www.kaggle.com/api/v1/kernels/list?mine=true&page_size=1";
+/// Kaggle's current API (the one CLI 2.x uses): POST https://api.kaggle.com/v1/<service>/<method>
+/// with a JSON body. It answers 401 for bad credentials before validating the body.
+/// (The legacy www.kaggle.com/api/v1/kernels/list endpoint now 400s on `mine` before checking auth.)
+const API_BASE: &str = "https://api.kaggle.com/v1";
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +47,8 @@ pub async fn kaggle_save(state: State<'_, SharedState>, username: String, key: S
     if username.len() > 100 || !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("That does not look like a Kaggle username (letters, digits, '-' and '_' only).".into());
     }
-    verify(st, &username, &key).await?;
+    // A new-style token knows its own account; prefer that username if Kaggle reports one.
+    let username = verify(st, &username, &key).await?.unwrap_or(username);
     secrets::set(KEY_SECRET, &key).map_err(|e| format!("Could not save the key to Windows Credential Manager: {e:#}"))?;
     db::set_setting(st, USERNAME_SETTING, &username).map_err(|e| format!("Could not save the Kaggle username: {e:#}"))?;
     Ok(status(st).await)
@@ -116,8 +120,15 @@ async fn status(st: &SharedState) -> KaggleStatus {
     KaggleStatus { configured, username: user, cli_installed: cli.is_some(), cli_version }
 }
 
-async fn verify(st: &SharedState, user: &str, key: &str) -> Result<(), String> {
-    let req = st.http.get(VERIFY_URL).timeout(Duration::from_secs(30));
+/// Check the credentials against Kaggle. Returns the account's username when Kaggle
+/// reports it (new-style access tokens), so a mistyped username is corrected.
+async fn verify(st: &SharedState, user: &str, key: &str) -> Result<Option<String>, String> {
+    let (url, body) = if is_access_token(key) {
+        (format!("{API_BASE}/security.OAuthService/IntrospectToken"), serde_json::json!({ "token": key }))
+    } else {
+        (format!("{API_BASE}/kernels.KernelsApiService/ListKernels"), serde_json::json!({ "pageSize": 1 }))
+    };
+    let req = st.http.post(&url).json(&body).timeout(Duration::from_secs(30));
     let req = if is_access_token(key) { req.bearer_auth(key) } else { req.basic_auth(user, Some(key)) };
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
@@ -128,12 +139,28 @@ async fn verify(st: &SharedState, user: &str, key: &str) -> Result<(), String> {
     })?;
     let code = resp.status();
     if code.as_u16() == 401 || code.as_u16() == 403 {
-        return Err("Kaggle rejected these credentials — create a new API token at kaggle.com/settings".into());
+        return Err(if is_access_token(key) {
+            "Kaggle rejected this API token. It may be expired or revoked — create a new one at kaggle.com/settings → API.".into()
+        } else {
+            "Kaggle rejected this username and key. Check the username matches the account, or create a new token at kaggle.com/settings → API.".into()
+        });
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if code.as_u16() == 400 && is_access_token(key) {
+        return Err("Kaggle says this is not a valid API token. Copy the whole token (it starts with KGAT_) from kaggle.com/settings → API.".into());
     }
     if !code.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let body: String = body.chars().take(300).collect();
+        let body: String = text.chars().take(300).collect();
         return Err(format!("Kaggle returned HTTP {code} while verifying the credentials. Try again later. {body}"));
     }
-    Ok(())
+    if is_access_token(key) {
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        // Kaggle omits `active` when it is false; the Kaggle CLI ignores such tokens, so we must too.
+        if v.get("active").and_then(|a| a.as_bool()) != Some(true) {
+            return Err("Kaggle says this API token is not active (expired or revoked), so the Kaggle CLI would refuse it. Create a new token at kaggle.com/settings → API and paste it here.".into());
+        }
+        let name = v.get("username").and_then(|u| u.as_str()).map(str::trim).filter(|u| !u.is_empty());
+        return Ok(name.map(str::to_string));
+    }
+    Ok(None)
 }

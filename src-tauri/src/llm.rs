@@ -94,6 +94,21 @@ fn load_row(st: &SharedState, id: &str) -> anyhow::Result<Option<Row>> {
         .optional()?)
 }
 
+/// True when the URL's host is loopback (127.0.0.0/8, ::1, localhost).
+pub fn is_loopback_host(u: &url::Url) -> bool {
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// True when a provider's base URL points at a local (loopback) endpoint.
+pub fn is_local_provider(p: &Provider) -> bool {
+    url::Url::parse(&p.base_url).map(|u| is_loopback_host(&u)).unwrap_or(false)
+}
+
 /// Validate and normalize a base URL: https anywhere, http only on loopback.
 pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/').to_string();
@@ -105,13 +120,7 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     match u.scheme() {
         "https" => {}
         "http" => {
-            let loopback = match u.host() {
-                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                None => false,
-            };
-            if !loopback {
+            if !is_loopback_host(&u) {
                 return Err(
                     "Plain http:// is only allowed for local endpoints (127.0.0.1, localhost, [::1]). Use https:// for remote providers."
                         .into(),
@@ -538,7 +547,7 @@ impl Accum {
 
     /// Apply one parsed chunk (stream delta or full non-stream body).
     fn apply_chunk(&mut self, v: &Value, on: &mut impl FnMut(StreamEvent)) -> anyhow::Result<()> {
-        if let Some(err) = v.get("error") {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let msg = err
                 .get("message")
                 .and_then(|m| m.as_str())
@@ -596,40 +605,10 @@ async fn read_completion(
     on: &mut impl FnMut(StreamEvent),
 ) -> anyhow::Result<Completion> {
     let mut stream = resp.bytes_stream();
-    let mut buf: Vec<u8> = Vec::new();
-    // Everything that wasn't an SSE line, in case the provider ignored stream:true.
-    let mut raw: Vec<u8> = Vec::new();
-    let mut sse = false;
-    let mut done = false;
+    let mut parser = SseParser::default();
     let mut acc = Accum::default();
 
-    let mut handle_line = |line: &[u8], acc: &mut Accum, sse: &mut bool, raw: &mut Vec<u8>, done: &mut bool| -> anyhow::Result<()> {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("data:") {
-            *sse = true;
-            let payload = rest.trim();
-            if payload.is_empty() {
-                return Ok(());
-            }
-            if payload == "[DONE]" {
-                *done = true;
-                return Ok(());
-            }
-            match serde_json::from_str::<Value>(payload) {
-                Ok(v) => acc.apply_chunk(&v, &mut *on)?,
-                Err(_) => { /* ignore keep-alives / malformed fragments */ }
-            }
-        } else if line.starts_with(':') || line.starts_with("event:") || line.starts_with("id:") || line.starts_with("retry:") {
-            // SSE comments and metadata
-        } else if !*sse {
-            raw.extend_from_slice(line.as_bytes());
-            raw.push(b'\n');
-        }
-        Ok(())
-    };
-
-    while !done {
+    while !parser.done {
         let next = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
             n = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => n,
@@ -640,29 +619,105 @@ async fn read_completion(
             Ok(Some(Err(e))) => bail!("The response stream broke: {e}"),
             Ok(Some(Ok(b))) => b,
         };
-        buf.extend_from_slice(&chunk);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
-            handle_line(&line[..line.len() - 1], &mut acc, &mut sse, &mut raw, &mut done)?;
-            if done {
-                break;
-            }
-        }
+        parser.feed(&chunk, &mut acc, on)?;
     }
-    if !done && !buf.is_empty() {
-        let rest = std::mem::take(&mut buf);
-        handle_line(&rest, &mut acc, &mut sse, &mut raw, &mut done)?;
-    }
-    if !sse {
-        let text = String::from_utf8_lossy(&raw).trim().to_string();
-        if text.is_empty() {
-            bail!("The provider returned an empty response.");
-        }
-        let v: Value = serde_json::from_str(&text)
-            .with_context(|| format!("Unexpected response from the provider: {}", short(&text, 300)))?;
-        acc.apply_chunk(&v, &mut *on)?;
-    }
+    parser.finish(&mut acc, on)?;
     Ok(acc.finish())
+}
+
+/// Incremental SSE reader. Lines may be split across network chunks, and one
+/// event's JSON may be split across several `data:` lines (joined with '\n'
+/// per the SSE spec). Falls back to a plain JSON body if no `data:` line is seen.
+#[derive(Default)]
+struct SseParser {
+    buf: Vec<u8>,
+    /// Data lines of the current event that did not parse as JSON yet.
+    pending: String,
+    /// Everything that wasn't an SSE line, in case the provider ignored stream:true.
+    raw: Vec<u8>,
+    sse: bool,
+    done: bool,
+}
+
+impl SseParser {
+    fn feed(&mut self, chunk: &[u8], acc: &mut Accum, on: &mut impl FnMut(StreamEvent)) -> anyhow::Result<()> {
+        self.buf.extend_from_slice(chunk);
+        while !self.done {
+            let Some(pos) = self.buf.iter().position(|&b| b == b'\n') else { break };
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.line(&line[..line.len() - 1], acc, on)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, acc: &mut Accum, on: &mut impl FnMut(StreamEvent), at_boundary: bool) -> anyhow::Result<()> {
+        let payload = self.pending.trim();
+        if payload.is_empty() {
+            self.pending.clear();
+            return Ok(());
+        }
+        if payload == "[DONE]" {
+            self.pending.clear();
+            self.done = true;
+            return Ok(());
+        }
+        match serde_json::from_str::<Value>(payload) {
+            Ok(v) => {
+                self.pending.clear();
+                acc.apply_chunk(&v, on)?;
+            }
+            // Incomplete JSON: keep waiting for more data lines, unless the event ended.
+            Err(_) if at_boundary => self.pending.clear(),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &[u8], acc: &mut Accum, on: &mut impl FnMut(StreamEvent)) -> anyhow::Result<()> {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            self.sse = true;
+            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+            if !self.pending.is_empty() {
+                self.pending.push('\n');
+            }
+            self.pending.push_str(rest);
+            self.dispatch(acc, on, false)
+        } else if line.is_empty() {
+            // Event boundary.
+            self.dispatch(acc, on, true)
+        } else if line.starts_with(':') || line.starts_with("event:") || line.starts_with("id:") || line.starts_with("retry:") {
+            // SSE comments and metadata
+            Ok(())
+        } else if !self.sse {
+            self.raw.extend_from_slice(line.as_bytes());
+            self.raw.push(b'\n');
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish(&mut self, acc: &mut Accum, on: &mut impl FnMut(StreamEvent)) -> anyhow::Result<()> {
+        if !self.done && !self.buf.is_empty() {
+            let rest = std::mem::take(&mut self.buf);
+            self.line(&rest, acc, on)?;
+        }
+        if !self.done {
+            self.dispatch(acc, on, true)?;
+        }
+        if !self.sse {
+            let text = String::from_utf8_lossy(&self.raw).trim().to_string();
+            if text.is_empty() {
+                bail!("The provider returned an empty response.");
+            }
+            let v: Value = serde_json::from_str(&text)
+                .with_context(|| format!("Unexpected response from the provider: {}", short(&text, 300)))?;
+            acc.apply_chunk(&v, on)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -678,6 +733,41 @@ mod tests {
         assert!(normalize_base_url("http://example.com/v1").is_err());
         assert!(normalize_base_url("ftp://example.com").is_err());
         assert!(normalize_base_url("").is_err());
+    }
+
+    #[test]
+    fn sse_split_across_chunks_and_lines() {
+        let mut p = SseParser::default();
+        let mut acc = Accum::default();
+        let mut text = String::new();
+        let mut on = |e: StreamEvent| {
+            if let StreamEvent::Text(t) = e {
+                text.push_str(&t)
+            }
+        };
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"Hé\"}}],\"error\":null}\r\n\r\n: ping\n\ndata: {\"choices\":\ndata: [{\"delta\":{\"content\":\"llo\"}}]}\n\ndata: [DONE]\n\n";
+        let bytes = stream.as_bytes();
+        // Feed in 3-byte chunks, splitting UTF-8 and lines.
+        for c in bytes.chunks(3) {
+            p.feed(c, &mut acc, &mut on).unwrap();
+        }
+        p.finish(&mut acc, &mut on).unwrap();
+        assert!(p.done);
+        drop(on);
+        assert_eq!(text, "Héllo");
+    }
+
+    #[test]
+    fn non_stream_json_fallback() {
+        let mut p = SseParser::default();
+        let mut acc = Accum::default();
+        let mut on = |_e: StreamEvent| {};
+        let body = "{\n  \"choices\": [{\"message\": {\"content\": null, \"tool_calls\": [{\"id\":\"x\",\"function\":{\"name\":\"list_files\",\"arguments\":{}}}]}, \"finish_reason\": \"tool_calls\"}]\n}";
+        p.feed(body.as_bytes(), &mut acc, &mut on).unwrap();
+        p.finish(&mut acc, &mut on).unwrap();
+        let c = acc.finish();
+        assert_eq!(c.tool_calls.len(), 1);
+        assert_eq!(c.tool_calls[0].arguments, "{}");
     }
 
     #[test]

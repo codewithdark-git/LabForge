@@ -237,10 +237,24 @@ async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
 }
 
 /// Accept connections until the OAuth redirect (code/error + state) arrives.
+/// Each connection's request head is read in its own task, so an idle speculative
+/// (preconnect) socket from the browser cannot delay the real redirect.
 async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> anyhow::Result<Callback> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(TcpStream, Option<String>)>(16);
     loop {
-        let (mut stream, _) = listener.accept().await.context("loopback listener failed")?;
-        let Some(target) = read_request_target(&mut stream).await else {
+        let (mut stream, target) = tokio::select! {
+            acc = listener.accept() => {
+                let (mut stream, _) = acc.context("loopback listener failed")?;
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let target = read_request_target(&mut stream).await;
+                    let _ = tx.send((stream, target)).await;
+                });
+                continue;
+            }
+            Some(item) = rx.recv() => item,
+        };
+        let Some(target) = target else {
             respond(&mut stream, "400 Bad Request", "").await;
             continue;
         };
@@ -347,7 +361,9 @@ async fn sign_in(app: &AppHandle, st: &SharedState) -> anyhow::Result<()> {
     match fetch_profile(st, &access).await {
         Ok(p) => db::set_setting(st, KEY_PROFILE, &p)?,
         Err(e) => {
-            // Signed in regardless; the profile is cosmetic.
+            // Signed in regardless; the profile is cosmetic. Drop any profile of a
+            // previously signed-in account so the UI never shows the wrong identity.
+            let _ = db::set_setting(st, KEY_PROFILE, &serde_json::Value::Null);
             eprintln!("[labforge] google profile fetch failed: {e:#}");
         }
     }
@@ -370,14 +386,19 @@ pub async fn google_set_client(state: State<'_, SharedState>, client_id: String,
     if !id.ends_with(".apps.googleusercontent.com") || id.contains(char::is_whitespace) {
         return Err("That doesn't look like a Google OAuth client ID — it should end with .apps.googleusercontent.com".into());
     }
-    let previous = db::get_setting::<String>(&state, KEY_CLIENT_ID);
+    // Compare against the effective client (setting or compiled-in default).
+    let previous = self::client_id(&state);
+    let changed = previous.as_deref().is_some_and(|p| p != id);
     db::set_setting(&state, KEY_CLIENT_ID, &id).map_err(|e| format!("Could not save the client ID: {e}"))?;
     match client_secret.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => secrets::set(SECRET_CLIENT, s).map_err(|e| format!("Could not save the client secret: {e:#}"))?,
+        // The UI never echoes the stored secret back, so re-saving the same client
+        // with an empty secret field must keep it (otherwise refreshes start failing).
+        _ if !changed && previous.is_some() => {}
         _ => secrets::delete(SECRET_CLIENT),
     }
     // Tokens are bound to the client that issued them.
-    if previous.as_deref().map(str::trim).is_some_and(|p| !p.is_empty() && p != id) {
+    if changed {
         secrets::delete(SECRET_REFRESH);
         let _ = db::set_setting(&state, KEY_PROFILE, &serde_json::Value::Null);
         clear_cache();

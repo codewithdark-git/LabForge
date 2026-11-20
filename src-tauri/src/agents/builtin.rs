@@ -89,7 +89,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     };
 
     // ---- workspace ----
-    let tools = match Tools::new(ctx.app.clone(), st.clone(), ctx.project.clone(), ctx.chat.id.clone()) {
+    let allow_local_fetch = llm::is_local_provider(&provider);
+    let tools = match Tools::new(ctx.app.clone(), st.clone(), ctx.project.clone(), ctx.chat.id.clone(), allow_local_fetch) {
         Ok(t) => t,
         Err(e) => {
             ctx.sink.error(&e);
@@ -106,6 +107,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     push_merged(&mut messages, "user", ctx.user_text.clone());
 
     let schemas = tool_schemas();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tools_enabled = true;
     let auto = ctx.chat.permission_mode == "auto";
 
@@ -156,15 +158,26 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             return Ok(TurnOutcome::default());
         }
 
-        // Record the assistant turn with its tool calls.
-        let calls_json: Vec<Value> = completion
-            .tool_calls
+        // Some providers reuse ids (e.g. "call_0") across steps or within one step; ids must be
+        // unique so tool results pair with the right call and UI parts don't overwrite each other.
+        let mut tool_calls = completion.tool_calls.clone();
+        for c in tool_calls.iter_mut() {
+            if c.id.trim().is_empty() || !seen_ids.insert(c.id.clone()) {
+                c.id = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                seen_ids.insert(c.id.clone());
+            }
+        }
+
+        // Record the assistant turn with its tool calls. Strict providers expect
+        // content null (not "") when the assistant only called tools.
+        let calls_json: Vec<Value> = tool_calls
             .iter()
             .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}))
             .collect();
-        messages.push(json!({"role": "assistant", "content": completion.content, "tool_calls": calls_json}));
+        let content = if completion.content.trim().is_empty() { Value::Null } else { Value::String(completion.content.clone()) };
+        messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls_json}));
 
-        for call in &completion.tool_calls {
+        for call in &tool_calls {
             if cancel.is_cancelled() {
                 return Ok(stopped(&mut ctx));
             }
@@ -357,8 +370,39 @@ struct Tools {
     st: SharedState,
     project: Project,
     chat_id: String,
-    /// Canonical project folder.
+    /// Canonical project folder (may carry a `\\?\` prefix on Windows).
     root: PathBuf,
+    /// `root` without the verbatim prefix: cmd.exe cannot use `\\?\` paths as its cwd.
+    root_plain: PathBuf,
+    /// fetch_url may reach loopback/private hosts only when the LLM itself is local.
+    allow_local_fetch: bool,
+}
+
+/// Strip a `\\?\` verbatim prefix when the path is an ordinary drive or UNC path.
+fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && rest.len() < 260 {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Kills the process tree on drop unless disarmed (the tool future can be dropped
+/// by the turn's cancel select, and kill_on_drop only kills cmd.exe itself).
+struct TreeGuard(Option<u32>);
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            crate::proc::kill_tree(pid);
+        }
+    }
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -382,14 +426,15 @@ fn require<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 impl Tools {
-    fn new(app: AppHandle, st: SharedState, project: Project, chat_id: String) -> Result<Self, String> {
+    fn new(app: AppHandle, st: SharedState, project: Project, chat_id: String, allow_local_fetch: bool) -> Result<Self, String> {
         let root = Path::new(&project.path).canonicalize().map_err(|_| {
             format!(
                 "The project folder \"{}\" does not exist or is not accessible. Fix the path in the project settings.",
                 project.path
             )
         })?;
-        Ok(Self { app, st, project, chat_id, root })
+        let root_plain = plain_path(&root);
+        Ok(Self { app, st, project, chat_id, root, root_plain, allow_local_fetch })
     }
 
     /// Resolve a user/model path to an absolute path inside the project folder.
@@ -399,6 +444,23 @@ impl Tools {
         let has_prefix = input.components().any(|c| matches!(c, Component::Prefix(_)));
         if !input.is_absolute() && (input.has_root() || has_prefix) {
             return Err(format!("Path \"{raw}\" is ambiguous; use a path relative to the project folder."));
+        }
+        // Never touch network shares or device paths (\\server\share, \\.\PhysicalDrive0):
+        // even an existence check on a UNC path can leak NTLM credentials to the server.
+        if let Some(Component::Prefix(p)) = input.components().next() {
+            use std::path::Prefix::*;
+            let root_is_unc = matches!(
+                self.root.components().next(),
+                Some(Component::Prefix(rp)) if matches!(rp.kind(), UNC(..) | VerbatimUNC(..))
+            );
+            let ok = match p.kind() {
+                Disk(_) | VerbatimDisk(_) => true,
+                UNC(..) | VerbatimUNC(..) => root_is_unc,
+                Verbatim(_) | DeviceNS(_) => false,
+            };
+            if !ok {
+                return Err(self.outside(raw));
+            }
         }
         let mut norm = if input.is_absolute() { PathBuf::new() } else { self.root.clone() };
         for c in input.components() {
@@ -413,10 +475,12 @@ impl Tools {
                 Component::Normal(s) => norm.push(s),
             }
         }
-        // Resolve symlinks/junctions via the deepest existing ancestor.
+        // Resolve symlinks/junctions via the deepest existing ancestor. symlink_metadata (not
+        // exists()) so a dangling link counts as existing: canonicalize then fails instead of
+        // a later write following the link outside the project.
         let mut existing = norm.clone();
         let mut rest = Vec::new();
-        while !existing.exists() {
+        while std::fs::symlink_metadata(&existing).is_err() {
             match existing.file_name() {
                 Some(n) => rest.push(n.to_os_string()),
                 None => return Err(self.outside(raw)),
@@ -621,7 +685,7 @@ impl Tools {
             c.args(["-c", &command]);
             c
         };
-        cmd.current_dir(&self.root)
+        cmd.current_dir(&self.root_plain)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -630,6 +694,7 @@ impl Tools {
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("Failed to start the shell: {e}"))?;
         let pid = child.id();
+        let mut guard = TreeGuard(pid);
 
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut readers = Vec::new();
@@ -654,8 +719,11 @@ impl Tools {
             _ = tokio::time::sleep(Duration::from_secs(timeout)) => End::TimedOut,
             _ = cancel.cancelled() => End::Cancelled,
         };
-        if !matches!(end, End::Exited(_)) {
-            if let Some(pid) = pid {
+        if matches!(end, End::Exited(_)) {
+            // The pid is gone and may be reused; don't kill it later.
+            guard.0 = None;
+        } else {
+            if let Some(pid) = guard.0.take() {
                 crate::proc::kill_tree(pid);
             }
             let _ = child.kill().await;
@@ -716,19 +784,31 @@ impl Tools {
 
     async fn fetch_url(&self, args: &Value) -> Result<String, String> {
         let raw = require(args, "url")?.trim();
-        let url = url::Url::parse(raw).map_err(|e| format!("Invalid URL \"{raw}\": {e}"))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("Only http:// and https:// URLs can be fetched.".into());
-        }
-        let resp = self
-            .st
-            .http
-            .get(url.clone())
-            .timeout(Duration::from_secs(30))
-            .header("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
-            .send()
-            .await
-            .map_err(|e| if e.is_timeout() { format!("Timed out fetching {url}") } else { format!("Could not fetch {url}: {e}") })?;
+        let mut url = url::Url::parse(raw).map_err(|e| format!("Invalid URL \"{raw}\": {e}"))?;
+        // Follow redirects by hand so every hop is re-checked (a public page must not
+        // redirect us into 127.0.0.1 or the LAN).
+        let mut hops = 0;
+        let resp = loop {
+            let client = self.fetch_client(&url).await?;
+            let resp = client
+                .get(url.clone())
+                .timeout(Duration::from_secs(30))
+                .header("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+                .send()
+                .await
+                .map_err(|e| if e.is_timeout() { format!("Timed out fetching {url}") } else { format!("Could not fetch {url}: {e}") })?;
+            if resp.status().is_redirection() {
+                if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                    hops += 1;
+                    if hops > 5 {
+                        return Err(format!("Too many redirects fetching {raw}"));
+                    }
+                    url = url.join(loc).map_err(|e| format!("Bad redirect from {url}: {e}"))?;
+                    continue;
+                }
+            }
+            break resp;
+        };
         let status = resp.status();
         let ctype = resp
             .headers()
@@ -774,6 +854,58 @@ impl Tools {
             text.push_str("\n\n… [download truncated at 3 MB]");
         }
         Ok(format!("URL: {final_url}\n\n{text}"))
+    }
+
+    /// Validate one fetch target and build a no-redirect client pinned to the checked
+    /// addresses (so DNS cannot change between the check and the connect).
+    async fn fetch_client(&self, url: &url::Url) -> Result<reqwest::Client, String> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Only http:// and https:// URLs can be fetched.".into());
+        }
+        let port = url.port_or_known_default().unwrap_or(80);
+        let blocked = || {
+            format!(
+                "Refusing to fetch {url}: it points to this computer or a private network. \
+                 fetch_url only reaches public web pages (local addresses are allowed only with a local LLM provider)."
+            )
+        };
+        let mut builder = reqwest::Client::builder()
+            .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none());
+        match url.host() {
+            None => return Err(format!("URL {url} has no host.")),
+            Some(url::Host::Ipv4(ip)) => {
+                if !self.allow_local_fetch && !is_public_ip(std::net::IpAddr::V4(ip)) {
+                    return Err(blocked());
+                }
+            }
+            Some(url::Host::Ipv6(ip)) => {
+                if !self.allow_local_fetch && !is_public_ip(std::net::IpAddr::V6(ip)) {
+                    return Err(blocked());
+                }
+            }
+            Some(url::Host::Domain(d)) => {
+                let lower = d.trim_end_matches('.').to_ascii_lowercase();
+                if !self.allow_local_fetch && (lower == "localhost" || lower.ends_with(".localhost")) {
+                    return Err(blocked());
+                }
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((d, port))
+                    .await
+                    .map_err(|e| format!("Could not resolve {d}: {e}"))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(format!("Could not resolve {d}."));
+                }
+                if !self.allow_local_fetch {
+                    if addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                        return Err(blocked());
+                    }
+                    builder = builder.resolve_to_addrs(d, &addrs);
+                }
+            }
+        }
+        builder.build().map_err(|e| format!("Could not create an HTTP client: {e}"))
     }
 
     async fn launch_run(&self, args: &Value) -> Result<String, String> {
@@ -843,6 +975,46 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<Vec<u8>>
                     b.extend_from_slice(&chunk[..n]);
                 }
             }
+        }
+    }
+}
+
+/// Globally routable unicast address (not loopback, private, link-local, CGNAT, etc.).
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xFE) == 18) // 198.18.0.0/15 benchmarking
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // NAT64 (64:ff9b::/96) embeds an IPv4 address.
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
+                let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)) // IPv4-compatible ::/96
         }
     }
 }
@@ -948,6 +1120,23 @@ mod tests {
         assert!(t.contains("Hello world"));
         assert!(t.contains("2 < 3"));
         assert!(!t.contains("x()"));
+    }
+
+    #[test]
+    fn public_ip_rules() {
+        let p = |s: &str| is_public_ip(s.parse().unwrap());
+        assert!(p("8.8.8.8"));
+        assert!(p("2606:4700::1111"));
+        for s in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a00:1"] {
+            assert!(!p(s), "{s} should be blocked");
+        }
+    }
+
+    #[test]
+    fn plain_path_strips_verbatim() {
+        assert_eq!(plain_path(Path::new(r"\\?\C:\proj")), PathBuf::from(r"C:\proj"));
+        assert_eq!(plain_path(Path::new(r"\\?\UNC\srv\share\p")), PathBuf::from(r"\\srv\share\p"));
+        assert_eq!(plain_path(Path::new(r"C:\proj")), PathBuf::from(r"C:\proj"));
     }
 
     #[test]

@@ -36,6 +36,12 @@ const CHUNK: usize = 8 * 1024 * 1024; // multiple of 256 KiB, as Drive requires
 const HEARTBEAT_STALE_SECS: f64 = 10.0 * 60.0;
 /// Polls to wait for the tail of run.log after exit.json appears.
 const MAX_EXIT_WAITS: u64 = 4;
+/// A run nobody started: poll slower after an hour, give up (lost) after 3 days.
+const WAIT_SLOW_MS: i64 = 60 * 60 * 1000;
+const WAIT_EXPIRE_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+const SLOW_POLL: Duration = Duration::from_secs(60);
+const STILL_WAITING_NOTE: &str =
+    "Still waiting for Run all in Colab — open the notebook from this run, or cancel it if you no longer need it";
 
 const WAITING_NOTE: &str = "Open the notebook in Colab, choose a GPU runtime, then Run all";
 const RUNNING_NOTE: &str = "Running on Colab";
@@ -421,8 +427,11 @@ def _mirror(final=False):
 
 if _size(os.path.join(RUN, 'exit.json')) > 0:
     print('[labforge] this run already finished; launch a new run from LabForge')
+elif os.path.exists(os.path.join(RUN, 'cancel.request')):
+    print('[labforge] this run was cancelled in LabForge; launch a new run from LabForge')
 else:
     shutil.copy(os.path.join(RUN, 'snapshot.zip'), '/content/snapshot.zip')
+    sys.dont_write_bytecode = True  # keep __pycache__ out of the Drive run folder
     sys.path.insert(0, RUN)
     from lf_runner import lf_run
     _stop = threading.Event()
@@ -576,8 +585,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
 
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
     let folder = h_str(&run.handle, "folderId");
-    let started = !matches!(run.status.as_str(), "submitting" | "waiting_user" | "queued");
-    if !started {
+    if !started(&run) {
         // Best effort: if the user pressed Run all since the last poll, the runner still stops.
         if let Some(folder) = &folder {
             if let Ok(drive) = Drive::new(&st).await {
@@ -637,7 +645,10 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
                     if done {
                         break;
                     }
-                    delay = POLL;
+                    delay = match compute::get_run(&st, &run_id) {
+                        Ok(r) if !started(&r) && db::now_ms() - r.created_at > WAIT_SLOW_MS => SLOW_POLL,
+                        _ => POLL,
+                    };
                 }
                 Err(e) => {
                     if !failing {
@@ -679,10 +690,24 @@ fn pick<'f>(files: &'f [DriveFile], handle: &Value, name: &str) -> Option<&'f Dr
         .or_else(|| files.iter().filter(|f| f.name == name).max_by_key(|f| f.size))
 }
 
+fn started(run: &Run) -> bool {
+    !matches!(run.status.as_str(), "submitting" | "waiting_user" | "queued")
+}
+
 /// One poll. Returns true when the run reached a terminal state.
 async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool> {
-    let folder = h_str(&run.handle, "folderId")
-        .ok_or_else(|| anyhow!("this Colab run has no Drive folder recorded; abandon it"))?;
+    let Some(folder) = h_str(&run.handle, "folderId") else {
+        if run.status == "submitting" {
+            // LabForge was closed while the launch was uploading; nothing will ever run.
+            compute::update_run(app, st, &run.id, RunPatch {
+                status: Some("lost".into()),
+                note: Some("LabForge closed before this run was uploaded to Google Drive — launch it again".into()),
+                ..Default::default()
+            })?;
+            return Ok(true);
+        }
+        bail!("this Colab run has no Drive folder recorded; abandon it");
+    };
     let drive = Drive::new(st).await?;
     let files = drive
         .list(&format!("'{folder}' in parents and trashed=false"))
@@ -694,6 +719,10 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
                 e
             }
         })?;
+    if files.is_empty() {
+        // LabForge always uploads snapshot.zip etc.; an empty listing means the folder was trashed.
+        bail!("the run folder in Google Drive is empty or was deleted — abandon the run if it is gone");
+    }
     let h = &run.handle;
     let mut run = run.clone();
 
@@ -763,6 +792,27 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
         return Ok(true);
     }
 
+    // never started: remind, and eventually give up so the poller does not run forever
+    if !started(&run) {
+        let age = db::now_ms() - run.created_at;
+        if age > WAIT_EXPIRE_MS {
+            // If the notebook is ever run later, the runner refuses to start.
+            let _ = drive.upload_multipart("cancel.request", &folder, "text/plain", Vec::new()).await;
+            compute::append_log(app, st, &run.id, "[labforge] the run was never started in Colab; giving up
+");
+            compute::update_run(app, st, &run.id, RunPatch {
+                status: Some("lost".into()),
+                note: Some("Never started in Colab (nobody pressed Run all within 3 days)".into()),
+                ..Default::default()
+            })?;
+            return Ok(true);
+        }
+        if age > WAIT_SLOW_MS && !run.handle.get("cancelRequested").and_then(|v| v.as_bool()).unwrap_or(false) {
+            set_note(app, st, &run, STILL_WAITING_NOTE);
+        }
+        return Ok(false);
+    }
+
     // heartbeat watchdog (never terminal on a timer)
     if run.status == "running" {
         if let Some(f) = pick(&files, &run.handle, "heartbeat").filter(|f| f.size > 0) {
@@ -822,6 +872,21 @@ mod tests {
         assert!(main.contains(r#"lf_run('/content/snapshot.zip', OUT, "python train.py --name 'it''s' \"q\"", "run_abc123", '/content/lf_work')"#));
         let cpu = build_notebook(&sample_run(false));
         assert!(cpu["metadata"].get("accelerator").is_none());
+    }
+
+    #[test]
+    fn notebook_paths_match_upload() {
+        let nb = build_notebook(&sample_run(true));
+        let text = serde_json::to_string(&nb).unwrap();
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, nb);
+        let cell = |i: usize| -> String {
+            nb["cells"][i]["source"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect()
+        };
+        // Same folder the launcher uploads into: MyDrive/<ROOT_FOLDER>/<run id>.
+        assert!(cell(2).contains(&format!("'/content/drive/MyDrive/{ROOT_FOLDER}/' + \"run_abc123\"")));
+        assert!(cell(3).contains("cancel.request')):
+    print("));
     }
 
     #[test]
