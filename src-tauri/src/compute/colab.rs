@@ -39,6 +39,7 @@ const MAX_EXIT_WAITS: u64 = 4;
 
 const WAITING_NOTE: &str = "Open the notebook in Colab, choose a GPU runtime, then Run all";
 const RUNNING_NOTE: &str = "Running on Colab";
+const CANCEL_NOTE: &str = "Cancel requested — waiting for the Colab runner to stop";
 const RECEIPTS: &[&str] = &["started", "heartbeat", "run.log", "exit.json"];
 
 // ---------- Drive client ----------
@@ -431,7 +432,8 @@ else:
                 _mirror()
             except Exception as e:
                 print('[labforge] Drive sync warning:', e)
-    threading.Thread(target=_sync_loop, daemon=True).start()
+    _syncer = threading.Thread(target=_sync_loop, daemon=True)
+    _syncer.start()
     try:
         lf_run('/content/snapshot.zip', OUT, {cmd}, {rid}, '/content/lf_work')
     except BaseException as e:
@@ -442,7 +444,14 @@ else:
                 json.dump({{'exit_code': -1, 'ended_at': time.time(), 'cancelled': isinstance(e, KeyboardInterrupt)}}, f)
     finally:
         _stop.set()
-        _mirror(final=True)
+        _syncer.join(timeout=120)  # never mirror concurrently (would duplicate log bytes)
+        for _i in range(5):
+            try:
+                _mirror(final=True)
+                break
+            except Exception as e:
+                print('[labforge] Drive sync warning (retrying):', e)
+                time.sleep(5)
         print('[labforge] done; syncing results to Google Drive')
 "#,
         cmd = py_str(&run.command),
@@ -503,7 +512,13 @@ fn set_note(app: &AppHandle, st: &SharedState, run: &Run, note: &str) {
 }
 
 fn phase_note(run: &Run) -> &'static str {
-    if run.status == "running" { RUNNING_NOTE } else { WAITING_NOTE }
+    if run.handle.get("cancelRequested").and_then(|v| v.as_bool()).unwrap_or(false) {
+        CANCEL_NOTE
+    } else if run.status == "running" {
+        RUNNING_NOTE
+    } else {
+        WAITING_NOTE
+    }
 }
 
 // ---------- backend API ----------
@@ -584,8 +599,8 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     let drive = Drive::new(&st).await?;
     drive.upload_multipart("cancel.request", &folder, "text/plain", Vec::new()).await?;
     compute::append_log(&app, &st, &run.id, "[labforge] cancel requested\n");
-    compute::update_run(&app, &st, &run.id, RunPatch {
-        note: Some("Cancel requested — waiting for the Colab runner to stop".into()),
+    patch_handle(&app, &st, &run.id, json!({ "cancelRequested": true }), RunPatch {
+        note: Some(CANCEL_NOTE.into()),
         ..Default::default()
     })?;
     Ok(())
@@ -696,9 +711,9 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
             run = compute::update_run(app, st, &run.id, RunPatch {
                 status: Some("running".into()),
                 started_at: started_ms.or(Some(db::now_ms())),
-                note: Some(RUNNING_NOTE.into()),
                 ..Default::default()
             })?;
+            set_note(app, st, &run, phase_note(&run));
         }
     }
 
@@ -764,7 +779,7 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
                         "No heartbeat from Colab for {mins} min — the runtime may have disconnected"
                     ));
                 } else if run.note.as_deref().is_some_and(|n| n.starts_with("No heartbeat")) {
-                    set_note(app, st, &run, RUNNING_NOTE);
+                    set_note(app, st, &run, phase_note(&run));
                 }
             }
         }

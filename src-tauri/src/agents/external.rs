@@ -159,9 +159,24 @@ fn norm_perm(s: &str) -> Option<&'static str> {
     }
 }
 
-/// Tools Claude Code may use without approval in "auto": file tools, search, and
-/// Python/pip/read-only git commands. Anything else is denied in headless mode.
-const CLAUDE_AUTO_TOOLS: &str = "Read,Edit,Write,MultiEdit,Glob,Grep,LS,TodoWrite,WebSearch,WebFetch,Bash(python:*),Bash(py:*),Bash(pip:*),Bash(uv:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(ls:*),Bash(dir:*),Bash(nvidia-smi:*)";
+/// Tools Claude Code may use without approval in "auto". This is an allowlist, not an
+/// OS sandbox: file edits are scoped to the project folder, and the only command it may
+/// run is the project's own run command (plus read-only inspection commands).
+/// Arbitrary interpreters, package managers and web fetches still need "full" mode.
+fn claude_auto_tools(run_command: &str) -> String {
+    let mut tools = vec![
+        "Read".to_string(), "Glob".into(), "Grep".into(), "LS".into(), "TodoWrite".into(), "WebSearch".into(),
+        "Edit(./**)".into(), "MultiEdit(./**)".into(), "Write(./**)".into(),
+        "Bash(git status:*)".into(), "Bash(git diff:*)".into(), "Bash(git log:*)".into(),
+        "Bash(ls:*)".into(), "Bash(dir:*)".into(), "Bash(nvidia-smi:*)".into(),
+    ];
+    let cmd = run_command.trim();
+    // Only a simple single command; anything with shell operators is not pre-approved.
+    if !cmd.is_empty() && !cmd.contains(['&', '|', ';', '>', '<', '`', '$', '\n', ')', '(']) {
+        tools.push(format!("Bash({cmd}:*)"));
+    }
+    tools.join(",")
+}
 
 fn load_config(st: &SharedState, id: &str) -> anyhow::Result<AgentConfig> {
     let db = st.db.lock().unwrap();
@@ -660,7 +675,7 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             };
             args.extend([s("--permission-mode"), s(mode)]);
             if i.perm == "auto" {
-                args.extend([s("--allowedTools"), s(CLAUDE_AUTO_TOOLS)]);
+                args.extend([s("--allowedTools"), claude_auto_tools(&i.project.run_command)]);
             }
             args.extend(i.extra.iter().cloned());
             if cmdline_len(&args) + i.text.len() > MAX_CMDLINE {
