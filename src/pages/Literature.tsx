@@ -17,7 +17,7 @@ function authorsLine(a: string[]) {
 }
 
 function open(url?: string | null) {
-  if (url) openUrl(url).catch(() => { /* ignore */ });
+  if (url && /^https?:\/\//i.test(url)) openUrl(url).catch(() => { /* ignore */ });
 }
 
 function PaperCard({ p }: { p: Paper }) {

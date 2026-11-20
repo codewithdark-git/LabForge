@@ -138,7 +138,9 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
     return <div className="flex items-center gap-2 py-8 text-xs text-fg-muted"><Loader2 className="size-4 animate-spin" /> Loading providers…</div>;
   }
 
-  const enabled = providers.filter((p) => p.enabled);
+  // Mirrors the backend: the saved default if it exists and is enabled, else the first enabled provider.
+  const effectiveDefault =
+    providers.find((p) => p.id === defaultId && p.enabled)?.id ?? providers.find((p) => p.enabled)?.id ?? null;
 
   return (
     <div className="space-y-4">
@@ -165,7 +167,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
               <ProviderRow
                 key={p.id}
                 p={p}
-                isDefault={defaultId === p.id || (!defaultId && enabled[0]?.id === p.id)}
+                isDefault={effectiveDefault === p.id}
                 busy={busyId === p.id}
                 confirming={confirmDelete === p.id}
                 editingOther={!!draft}
@@ -348,7 +350,12 @@ function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => 
         <Field label="Base URL" hint={d.preset === "custom" ? "Any OpenAI-compatible /v1 endpoint. Must be HTTPS, or http on 127.0.0.1 / localhost." : undefined}>
           <Input
             value={d.baseUrl}
-            onChange={(e) => set({ baseUrl: e.target.value, test: null })}
+            onChange={(e) => {
+              const baseUrl = e.target.value;
+              // The backend drops the cached model list when the endpoint changes; don't offer stale models.
+              const same = !!initial.id && baseUrl.trim().replace(/\/+$/, "") === initial.baseUrl.replace(/\/+$/, "");
+              set({ baseUrl, test: null, models: same ? initial.models : [] });
+            }}
             placeholder="https://example.com/v1"
             className="font-mono text-xs"
             spellCheck={false}

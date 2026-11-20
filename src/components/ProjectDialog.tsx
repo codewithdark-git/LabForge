@@ -11,8 +11,11 @@ export function Modal({
   title, onClose, children, footer, width = "max-w-lg",
 }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: string }) {
   const panel = useRef<HTMLDivElement>(null);
+  // Keep the latest onClose so the Escape listener (registered once) never calls a stale closure.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); closeRef.current(); } };
     window.addEventListener("keydown", onKey);
     const el = panel.current?.querySelector<HTMLElement>("input, select, textarea, button[data-autofocus]");
     el?.focus();
@@ -97,8 +100,11 @@ export default function ProjectDialog({
     setError(null);
     try {
       await api.deleteProject(project.id);
+      const wasCurrent = useApp.getState().projectId === project.id;
       onClose();
       await useApp.getState().refreshProjects();
+      // The open chat/run belonged to the deleted project; let the next project pick its own.
+      if (wasCurrent) useApp.setState({ chatId: null, runId: null });
     } catch (err) {
       setError(errText(err));
       setDeleting(false);

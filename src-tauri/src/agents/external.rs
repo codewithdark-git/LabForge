@@ -420,7 +420,7 @@ pub async fn save_agent_config(state: State<'_, SharedState>, id: String, config
             }
         }
         for old in &prev.env_names {
-            if !next.contains(old) && !env.contains_key(old.as_str()) {
+            if !next.contains(old) && !env.keys().any(|k| k.trim() == old) {
                 crate::secrets::delete(&secret_key(def.id, old));
             }
         }
@@ -465,7 +465,10 @@ pub async fn open_agent_terminal(state: State<'_, SharedState>, id: String, proj
     // paths with spaces or parentheses, and npm .cmd shims.
     let script_dir = st.data_dir.join("terminal");
     std::fs::create_dir_all(&script_dir).map_err(|e| format!("Cannot create {}: {e}", script_dir.display()))?;
-    let script = script_dir.join(format!("{}.cmd", def.id));
+    // One script per agent+project, so opening two projects in quick succession
+    // cannot make the first window run the second project's script.
+    let proj_tag: String = project.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
+    let script = script_dir.join(format!("{}-{}.cmd", def.id, proj_tag));
     let esc = |p: &Path| p.to_string_lossy().replace('%', "%%");
     let body = format!(
         "@echo off\r\nchcp 65001 >nul\r\ntitle LabForge - {name}\r\ncd /d \"{dir}\"\r\ncall \"{exe}\"\r\n",
@@ -483,7 +486,14 @@ pub async fn open_agent_terminal(state: State<'_, SharedState>, id: String, proj
         }
     };
 
-    if let Some(wt) = proc::which("wt") {
+    // wt.exe may hand the tab to an already-running Windows Terminal process, which
+    // would not inherit our environment, so saved env vars force the console path
+    // (the console process is created by us and always inherits them). wt also
+    // treats ';' as a command separator, so paths containing one skip it too.
+    let wt_ok = env.is_empty()
+        && !dir.to_string_lossy().contains(';')
+        && !script.to_string_lossy().contains(';');
+    if let Some(wt) = proc::which("wt").filter(|_| wt_ok) {
         let mut c = std::process::Command::new(wt);
         c.arg("-w").arg("new").arg("-d").arg(&dir).arg("--title").arg(format!("LabForge - {}", def.name));
         c.arg("cmd.exe").arg("/k").arg(&script);
@@ -792,7 +802,14 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                 _ => {}
             }
             args.extend(i.extra.iter().cloned());
-            args.push(guard_dash(i.text.clone()));
+            // `opencode run` has no system-prompt flag: the playbook leads the first
+            // message of a session (later turns resume it, so it stays in context).
+            let prompt = if i.session.is_some() {
+                i.text.clone()
+            } else {
+                format!("{}\n\n---\n\n{}", i.playbook, i.text)
+            };
+            args.push(guard_dash(prompt));
         }
     }
     if stdin.is_none() && cmdline_len(&args) > MAX_CMDLINE {
@@ -1052,36 +1069,69 @@ async fn execute(
     });
 
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("{} stdout unavailable", def.name))?;
-    let mut lines = BufReader::new(stdout).lines();
+    // Read raw bytes per line (lossy UTF-8): a stray non-UTF-8 byte must not stop
+    // the reader, or the child would block on a full pipe and the turn would hang.
+    let mut reader = BufReader::new(stdout);
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut parser = Parser::new(def.kind);
     let mut cancelled = false;
+    let mut exited: Option<std::process::ExitStatus> = None;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 cancelled = true;
+                break;
+            }
+            s = child.wait(), if exited.is_none() => match s {
+                Ok(s) => exited = Some(s),
+                Err(_) => break,
+            },
+            r = reader.read_until(b'\n', &mut buf) => match r {
+                Ok(0) => {
+                    if !buf.is_empty() {
+                        parser.line(&String::from_utf8_lossy(&buf), sink);
+                        buf.clear();
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    let l = String::from_utf8_lossy(&buf).into_owned();
+                    buf.clear();
+                    parser.line(&l, sink);
+                }
+                Err(_) => break,
+            },
+            // The agent has exited but a background process it started (a training
+            // run, a dev server) still holds the stdout pipe: drain what is buffered,
+            // then finish the turn instead of waiting for that process.
+            _ = tokio::time::sleep(Duration::from_millis(1500)), if exited.is_some() => {
+                if !buf.is_empty() {
+                    parser.line(&String::from_utf8_lossy(&buf), sink);
+                    buf.clear();
+                }
+                break;
+            }
+        }
+    }
+    if cancelled {
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
+        }
+        let _ = child.start_kill();
+    }
+
+    let status = match exited {
+        Some(s) => Some(s),
+        None => match tokio::time::timeout(Duration::from_secs(if cancelled { 5 } else { 30 }), child.wait()).await {
+            Ok(Ok(s)) => Some(s),
+            _ => {
                 if let Some(pid) = pid {
                     let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
                 }
                 let _ = child.start_kill();
-                break;
+                None
             }
-            line = lines.next_line() => match line {
-                Ok(Some(l)) => parser.line(&l, sink),
-                Ok(None) => break,
-                Err(_) => break,
-            }
-        }
-    }
-
-    let status = match tokio::time::timeout(Duration::from_secs(if cancelled { 5 } else { 30 }), child.wait()).await {
-        Ok(Ok(s)) => Some(s),
-        _ => {
-            if let Some(pid) = pid {
-                let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
-            }
-            let _ = child.start_kill();
-            None
-        }
+        },
     };
     if let Some(t) = stderr_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;

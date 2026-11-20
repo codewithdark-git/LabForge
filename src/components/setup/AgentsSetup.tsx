@@ -119,9 +119,10 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
   // Pick up fresh detection results unless the user is mid-edit.
   useEffect(() => { if (!dirty) setD(draftOf(a)); }, [a]);
 
-  const set = (patch: Partial<Draft>) => { setD((prev) => ({ ...prev, ...patch })); setDirty(true); setSavedAt(null); };
+  const update = (fn: (prev: Draft) => Draft) => { setD(fn); setDirty(true); setSavedAt(null); };
+  const set = (patch: Partial<Draft>) => update((prev) => ({ ...prev, ...patch }));
   const setEnv = (uid: number, patch: Partial<EnvRow>) =>
-    set({ env: d.env.map((r) => (r.uid === uid ? { ...r, ...patch } : r)) });
+    update((prev) => ({ ...prev, env: prev.env.map((r) => (r.uid === uid ? { ...r, ...patch } : r)) }));
 
   const routable = ROUTABLE.includes(a.id);
 
@@ -238,8 +239,8 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
 
       <EnvEditor
         rows={d.env}
-        onAdd={() => set({ env: [...d.env, { uid: uidSeq++, name: "", value: "", saved: false }] })}
-        onRemove={(uid) => set({ env: d.env.filter((r) => r.uid !== uid) })}
+        onAdd={() => { const uid = uidSeq++; update((prev) => ({ ...prev, env: [...prev.env, { uid, name: "", value: "", saved: false }] })); }}
+        onRemove={(uid) => update((prev) => ({ ...prev, env: prev.env.filter((r) => r.uid !== uid) }))}
         onEdit={setEnv}
       />
 
