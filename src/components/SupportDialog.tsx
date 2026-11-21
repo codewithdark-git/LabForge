@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ExternalLink, FlaskConical, Heart, Server, Sparkles, Star, Wrench } from "lucide-react";
 import { Button } from "./ui";
@@ -33,6 +34,7 @@ export function SupportButton() {
           <span className="block truncate text-[11px] text-fg-subtle">Join the supporters</span>
         </span>
       </button>
+      <AppVersion />
       {open && <SupportDialog onClose={() => setOpen(false)} />}
     </>
   );
@@ -97,5 +99,21 @@ export function SupportDialog({ onClose }: { onClose: () => void }) {
         and sends you a receipt.
       </p>
     </Modal>
+  );
+}
+
+/** Quiet footer under the Support button: version and a link to the source. */
+function AppVersion() {
+  const [v, setV] = useState<string | null>(null);
+  useEffect(() => { getVersion().then(setV, () => {}); }, []);
+  return (
+    <button
+      type="button"
+      onClick={() => void openUrl(REPO_URL)}
+      className="mt-2 block w-full px-1 text-left text-[10px] text-fg-subtle transition-colors hover:text-fg-muted"
+      title="Open the LabForge repository on GitHub"
+    >
+      LabForge{v ? ` v${v}` : ""} · Open source
+    </button>
   );
 }

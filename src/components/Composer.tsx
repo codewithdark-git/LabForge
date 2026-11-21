@@ -101,7 +101,7 @@ export default function Composer({
       : <><Kbd>Enter</Kbd> to send · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> new line</>;
 
   return (
-    <div data-composer className="@container bg-bg px-4 pb-4 pt-1">
+    <div data-composer className="@container bg-bg px-4 pb-6 pt-1">
       <div className="mx-auto max-w-3xl">
         <div className="flex h-6 items-center gap-2 px-1 text-[11px] text-fg-subtle" aria-live="polite">
           {busyState && !approvalPending && <StatusBadge status={status} showMessage className="min-w-0" />}

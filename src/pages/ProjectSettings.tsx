@@ -187,7 +187,7 @@ function ProjectSettingsForm({ project }: { project: Project }) {
       <PageHeader title={`${project.name} settings`} subtitle="Only for this project" />
       <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-3xl divide-y divide-border px-6 pb-6">
+          <div className="mx-auto max-w-3xl divide-y divide-border px-6 pb-16">
             <BasicsSection form={form} set={set} nameError={nameError} pathError={pathError} savedPath={saved.path} />
             <ComputeSection form={form} set={set} kaggle={kaggle} />
             <AgentSection form={form} set={set} providers={providers} appDefaultProvider={appDefaultProvider} />

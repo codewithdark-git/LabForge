@@ -385,7 +385,7 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-6xl space-y-8 px-8 py-8">
+      <div className="mx-auto max-w-6xl space-y-8 px-8 pb-16 pt-8">
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight text-fg">Dashboard</h1>

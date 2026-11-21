@@ -47,7 +47,7 @@ function ChatList({
         <IconButton label="New chat" onClick={onNew} disabled={creating}><Plus className="size-4" /></IconButton>
       </div>
       {error && <div className="px-3 pb-2"><ErrorNote error={error} /></div>}
-      <nav className="min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-3" aria-label="Chats">
+      <nav className="min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-6" aria-label="Chats">
         {!chats && (
           <div className="space-y-3 px-2 py-2">
             <Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-1/2" /><Skeleton className="h-3 w-2/3" />

@@ -31,7 +31,7 @@ export default function Settings() {
         actions={<Tabs<SettingsTab> value={current.id} onChange={(t) => openSettings(t)} items={TABS.map((t) => ({ id: t.id, label: t.label }))} />}
       />
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl px-6 py-6">
+        <div className="mx-auto max-w-3xl px-6 pb-16 pt-6">
           {current.id === "general" && <GeneralSettings />}
           {current.id === "providers" && <ProvidersSetup />}
           {current.id === "compute" && <KaggleAccount />}
