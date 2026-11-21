@@ -1,6 +1,6 @@
 [package]
 name = "labforge"
-version = "0.1.0"
+version = "0.3.0"
 description = "LabForge - open-source local workspace for research agents"
 authors = ["LabForge contributors"]
 license = "MIT"
