@@ -29,3 +29,7 @@ src-tauri/gen/schemas
 src-tauri/google-oauth.json
 src-tauri/client_secret*.json
 __pycache__/
+
+# Local-only notes and agent memory
+internal/
+.remember/
