@@ -22,7 +22,7 @@ export interface Project {
 export type PermissionMode = "ask" | "auto" | "yolo";
 export const PERMISSION_INFO: Record<PermissionMode, { label: string; hint: string }> = {
   ask: { label: "Manual", hint: "You approve every file change, shell command and run." },
-  auto: { label: "Auto", hint: "Reads, edits inside the project and local or Kaggle CPU runs go ahead. Shell commands and Kaggle GPU runs ask first." },
+  auto: { label: "Auto", hint: "Reads, edits inside the project and Kaggle CPU runs go ahead, and so does a local run of the project command. Shell commands, Kaggle GPU runs and a local run after the agent changed files ask first." },
   yolo: { label: "YOLO", hint: "Everything runs without asking, including shell commands and Kaggle GPU runs." },
 };
 

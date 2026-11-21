@@ -354,7 +354,15 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             );
             let path_inside = matches!(call.name.as_str(), "write_file" | "edit_file")
                 && arg_str(&args, "path").is_some_and(|p| tools.resolve(p).is_ok());
-            if needs_approval(mode, &call.name, &args, &ctx.project, path_inside) {
+            let mut ask = needs_approval(mode, &call.name, &args, &ctx.project, path_inside);
+            // Auto lets the agent edit project files and launch the project's command locally
+            // without asking. Together that would run agent-written code on this PC with no
+            // approval, so a local launch asks again once the agent has changed files (in any
+            // chat of this project) since the last local run that actually ran.
+            if !ask && mode == Perm::Auto && call.name == "launch_run" && effective_backend(&args, &ctx.project) == "local" {
+                ask = agent_edited_since_local_launch(&st, &ctx.project, &ctx.sink.msg.parts);
+            }
+            if ask {
                 let ok = ctx.sink.request_approval(&call.id, &cancel).await;
                 if !ok {
                     if cancel.is_cancelled() {
@@ -485,6 +493,55 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
             _ => true,
         },
     }
+}
+
+/// True when a write_file/edit_file finished after the most recent local launch_run that ran,
+/// across every chat of the project plus the parts of the turn in progress. Fails closed: if
+/// the history can't be read, it reports edits so the launch asks.
+fn agent_edited_since_local_launch(st: &crate::state::AppState, project: &Project, current: &[Part]) -> bool {
+    let Ok(chats) = db::list_chats(st, &project.id) else { return true };
+    let mut seq: Vec<(i64, usize, &Part)> = Vec::new();
+    let mut all: Vec<db::Message> = Vec::new();
+    for c in &chats {
+        match db::list_messages(st, &c.id) {
+            Ok(ms) => all.extend(ms),
+            Err(_) => return true,
+        }
+    }
+    for m in &all {
+        for (i, p) in m.parts.iter().enumerate() {
+            seq.push((m.created_at, i, p));
+        }
+    }
+    let now = db::now_ms();
+    for (i, p) in current.iter().enumerate() {
+        seq.push((now, i, p));
+    }
+    seq.sort_by_key(|(t, i, _)| (*t, *i));
+    edits_after_last_local_launch(seq.into_iter().map(|(_, _, p)| p), project)
+}
+
+/// Pure core of [`agent_edited_since_local_launch`]: parts in time order.
+fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, project: &Project) -> bool {
+    let mut dirty = false;
+    for p in parts {
+        if let Part::Tool { name, input, status, .. } = p {
+            if status != "done" {
+                continue;
+            }
+            match name.as_str() {
+                "write_file" | "edit_file" => dirty = true,
+                "launch_run" => {
+                    let args: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+                    if effective_backend(&args, project) == "local" {
+                        dirty = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    dirty
 }
 
 fn stopped(ctx: &mut TurnCtx) -> TurnOutcome {
@@ -1887,6 +1944,26 @@ fn html_to_text(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_local_launch_asks_after_agent_edits() {
+        let p = proj("local", false);
+        let tool = |name: &str, input: &str, status: &str| Part::Tool { id: "x".into(), name: name.into(), input: input.into(), output: None, status: status.into() };
+        let edit = tool("edit_file", r#"{"path":"train.py"}"#, "done");
+        let launch_local = tool("launch_run", r#"{"backend":"local"}"#, "done");
+        let launch_kaggle = tool("launch_run", r#"{"backend":"kaggle"}"#, "done");
+        let denied_edit = tool("write_file", r#"{"path":"a.py"}"#, "denied");
+        assert!(!edits_after_last_local_launch([].iter(), &p));
+        assert!(edits_after_last_local_launch([edit.clone()].iter(), &p));
+        assert!(!edits_after_last_local_launch([edit.clone(), launch_local.clone()].iter(), &p));
+        assert!(edits_after_last_local_launch([launch_local.clone(), edit.clone()].iter(), &p));
+        // a Kaggle run does not run the edited code on this PC, so it doesn't clear
+        assert!(edits_after_last_local_launch([edit.clone(), launch_kaggle.clone()].iter(), &p));
+        assert!(!edits_after_last_local_launch([denied_edit].iter(), &p));
+        // project default backend applies when the call names none
+        let bare = tool("launch_run", "{}", "done");
+        assert!(!edits_after_last_local_launch([edit, bare].iter(), &p));
+    }
+
     use super::*;
 
     #[test]
