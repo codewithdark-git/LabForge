@@ -350,7 +350,7 @@ export default function ActivityRail({ open, onToggle }: { open: boolean; onTogg
         <Kbd>Ctrl</Kbd><Kbd>.</Kbd>
         <IconButton label="Hide activity (Ctrl+.)" onClick={onToggle}><PanelRightClose className="size-4" /></IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <RunsSection />
         <ComputeSection />
         <QuotaSection />

@@ -523,12 +523,12 @@ export default function ChatPage() {
                   <StatusBadge status={status ?? (isRunning ? "thinking" : null)} className="shrink-0" />
                 </div>
                 <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-fg-muted">
-                  <Badge tone={chat.agent === "builtin" ? "info" : "neutral"}>
+                  <Badge tone={chat.agent === "builtin" ? "info" : "neutral"} className="shrink-0 whitespace-nowrap">
                     {chat.agent === "builtin" ? <Sparkles className="size-3" /> : <Bot className="size-3" />}
                     {AGENT_LABELS[chat.agent] ?? chat.agent}
                   </Badge>
-                  {chat.agent === "builtin" && providerName(chat.providerId) && <span className="truncate">{providerName(chat.providerId)}</span>}
-                  {modelLabel && <span className="truncate font-mono" title={modelLabel}>{modelLabel}</span>}
+                  {chat.agent === "builtin" && providerName(chat.providerId) && <span className="shrink-0 whitespace-nowrap">{providerName(chat.providerId)}</span>}
+                  {modelLabel && <span className="min-w-0 truncate font-mono" title={modelLabel}>{modelLabel}</span>}
                 </div>
               </div>
               <Select
