@@ -394,12 +394,54 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
     if let Some(e) = &download_err {
         compute::append_log(app, st, &run.id, &format!("\n[labforge] could not download Kaggle output: {e}\n"));
     }
+    // Kaggle never reports "running" to us (queued → complete), so take the real
+    // on-Kaggle start/end from the runner's receipts; queue time is excluded.
+    let started_receipt = std::fs::read_to_string(lf_out.join("started"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let (started_at, ended_at) = receipt_times(started_receipt.as_ref(), receipt.as_ref());
     let _ = compute::update_run(app, st, &run.id, RunPatch {
         status: Some(status.into()),
         exit_code,
         note: Some(note),
+        started_at,
+        ended_at,
         ..Default::default()
     });
+}
+
+/// Runner receipt times (epoch seconds, float) → epoch ms. Each is kept only if
+/// plausible; an end before the start drops the end.
+fn receipt_times(started: Option<&serde_json::Value>, exit: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>) {
+    let ms = |v: Option<&serde_json::Value>, k: &str| {
+        v.and_then(|r| r.get(k)).and_then(|t| t.as_f64()).filter(|t| t.is_finite() && *t > 1.0e9).map(|t| (t * 1000.0).round() as i64)
+    };
+    let s = ms(started, "started_at");
+    let e = ms(exit, "ended_at").filter(|e| s.map_or(true, |s| *e >= s));
+    (s, e)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::receipt_times;
+    use serde_json::json;
+
+    #[test]
+    fn reads_real_kaggle_receipts() {
+        let s = json!({"started_at": 1795238396.9914138, "run_id": "run_x"});
+        let e = json!({"exit_code": 0, "ended_at": 1795238433.21464, "cancelled": false});
+        let (a, b) = receipt_times(Some(&s), Some(&e));
+        assert_eq!((b.unwrap() - a.unwrap()) / 1000, 36);
+    }
+
+    #[test]
+    fn rejects_missing_or_backwards_times() {
+        assert_eq!(receipt_times(None, None), (None, None));
+        let s = json!({"started_at": 2000000000.0});
+        let e = json!({"ended_at": 1900000000.0});
+        assert_eq!(receipt_times(Some(&s), Some(&e)), (Some(2000000000000), None));
+        assert_eq!(receipt_times(Some(&json!({"started_at": "x"})), None), (None, None));
+    }
 }
 
 async fn download_output(st: &SharedState, run: &Run, user: &str, slug: &str, out_dir: &Path) -> anyhow::Result<()> {
