@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS kaggle_quota(
 "#;
 
 /// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.
-const COLUMN_MIGRATIONS: &[&str] = &["ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0"];
+const COLUMN_MIGRATIONS: &[&str] = &[
+    "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
+    "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
+];
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(p) = path.parent() {
@@ -120,6 +123,28 @@ pub struct Project {
     pub run_command: String,
     pub default_backend: String,
     pub created_at: i64,
+    /// Project-level settings (defaults for new chats and runs).
+    #[serde(default)]
+    pub settings: ProjectSettings,
+}
+
+/// Per-project settings. Global settings (providers, Kaggle account, theme, rate limit)
+/// live in the `settings` table; these only set defaults inside one project.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectSettings {
+    /// Provider for new chats; None = the global default provider.
+    pub default_provider_id: Option<String>,
+    /// Model for new chats; None = the provider's default model.
+    pub default_model: Option<String>,
+    /// Permission mode for new chats: "ask" (Manual) | "auto" | "yolo". None = "ask".
+    pub default_permission: Option<String>,
+    /// Request a GPU for Kaggle runs by default.
+    pub kaggle_gpu: bool,
+    /// Kaggle accelerator when kaggle_gpu: e.g. "NvidiaTeslaT4" (see compute::kaggle::ACCELERATORS).
+    pub kaggle_accelerator: Option<String>,
+    /// Free-form instructions added to the agent's system prompt for this project.
+    pub instructions: String,
 }
 
 fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
@@ -130,13 +155,17 @@ fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         run_command: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
         default_backend: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "local".into()),
         created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        settings: r
+            .get::<_, Option<String>>(6)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }
 
 pub fn list_projects(st: &AppState) -> Result<Vec<Project>> {
     let db = st.db.lock().unwrap();
     let mut stmt = db.prepare(
-        "SELECT id,name,path,run_command,default_backend,created_at FROM projects ORDER BY created_at DESC",
+        "SELECT id,name,path,run_command,default_backend,created_at,settings_json FROM projects ORDER BY created_at DESC",
     )?;
     let v = stmt.query_map([], row_project)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
@@ -145,7 +174,7 @@ pub fn list_projects(st: &AppState) -> Result<Vec<Project>> {
 pub fn get_project(st: &AppState, id: &str) -> Result<Project> {
     let db = st.db.lock().unwrap();
     Ok(db.query_row(
-        "SELECT id,name,path,run_command,default_backend,created_at FROM projects WHERE id=?1",
+        "SELECT id,name,path,run_command,default_backend,created_at,settings_json FROM projects WHERE id=?1",
         [id],
         row_project,
     )?)
@@ -154,10 +183,10 @@ pub fn get_project(st: &AppState, id: &str) -> Result<Project> {
 pub fn upsert_project(st: &AppState, p: &Project) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        "INSERT INTO projects(id,name,path,run_command,default_backend,created_at) VALUES(?1,?2,?3,?4,?5,?6)
+        "INSERT INTO projects(id,name,path,run_command,default_backend,created_at,settings_json) VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name, path=excluded.path, run_command=excluded.run_command,
-         default_backend=excluded.default_backend",
-        params![p.id, p.name, p.path, p.run_command, p.default_backend, p.created_at],
+         default_backend=excluded.default_backend, settings_json=excluded.settings_json",
+        params![p.id, p.name, p.path, p.run_command, p.default_backend, p.created_at, serde_json::to_string(&p.settings).unwrap_or_else(|_| "{}".into())],
     )?;
     Ok(())
 }

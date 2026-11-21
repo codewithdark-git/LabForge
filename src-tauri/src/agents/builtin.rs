@@ -1552,6 +1552,7 @@ impl Tools {
             command: arg_str(args, "command").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
             chat_id: Some(self.chat_id.clone()),
             gpu: arg_bool(args, "gpu"),
+            accelerator: arg_str(args, "accelerator").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         };
         let run = compute::launch_run(self.app.clone(), self.st.clone(), input).await.map_err(|e| format!("{e:#}"))?;

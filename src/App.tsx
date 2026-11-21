@@ -71,7 +71,7 @@ export default function App() {
       const theme = settings["ui.theme"];
       if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
       if (!settings["onboarding.done"]) setView("onboarding");
-      else setView(projs.length ? "chat" : "home");
+      else setView(projs.length ? "chat" : "dashboard");
       setReady(true);
     })();
   }, []);
@@ -116,7 +116,7 @@ export default function App() {
         onDone={async () => {
           await api.setSetting("onboarding.done", true);
           const projs = await refreshProjects();
-          setView(projs.length ? "chat" : "home");
+          setView(projs.length ? "chat" : "dashboard");
         }}
       />
     );
@@ -201,7 +201,7 @@ export default function App() {
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col">
-        {view === "home" && <Home onNewProject={() => setNewProject(true)} />}
+        {view === "dashboard" && <Home onNewProject={() => setNewProject(true)} />}
         {view === "chat" && (hasProject ? <ChatPage key={projectId} /> : <Home onNewProject={() => setNewProject(true)} />)}
         {view === "runs" && (hasProject ? <RunsPage key={projectId} /> : <Home onNewProject={() => setNewProject(true)} />)}
         {view === "literature" && <LiteraturePage />}

@@ -12,6 +12,7 @@ pub mod colab;
 pub mod kaggle;
 pub mod local;
 pub mod quota;
+pub mod resources;
 pub mod telemetry;
 
 use std::io::Write;
@@ -429,6 +430,9 @@ pub struct LaunchInput {
     pub command: Option<String>,
     pub chat_id: Option<String>,
     pub gpu: Option<bool>,
+    /// Kaggle accelerator id (e.g. "NvidiaTeslaT4"); None = project default, then T4.
+    #[serde(default)]
+    pub accelerator: Option<String>,
     pub note: Option<String>,
 }
 

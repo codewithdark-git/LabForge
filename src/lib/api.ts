@@ -14,7 +14,33 @@ export type RunStatus =
 export interface Project {
   id: string; name: string; path: string; runCommand: string;
   defaultBackend: Backend; createdAt: number;
+  /** Project-level settings: defaults for new chats and runs in this project. */
+  settings: ProjectSettings;
 }
+
+/** Built-in agent permission modes. "ask" is labelled Manual. */
+export type PermissionMode = "ask" | "auto" | "yolo";
+export const PERMISSION_INFO: Record<PermissionMode, { label: string; hint: string }> = {
+  ask: { label: "Manual", hint: "You approve every file change, shell command and run." },
+  auto: { label: "Auto", hint: "Reads, edits inside the project and local or Kaggle CPU runs go ahead. Shell commands and Kaggle GPU runs ask first." },
+  yolo: { label: "YOLO", hint: "Everything runs without asking, including shell commands and Kaggle GPU runs." },
+};
+
+export interface ProjectSettings {
+  defaultProviderId?: string | null;
+  defaultModel?: string | null;
+  defaultPermission?: PermissionMode | null;
+  kaggleGpu: boolean;
+  kaggleAccelerator?: string | null;
+  instructions: string;
+}
+
+/** Kaggle accelerators a run can request (P100 is retired and falls back to T4). */
+export const KAGGLE_ACCELERATORS: { id: string; label: string }[] = [
+  { id: "NvidiaTeslaT4", label: "2 × T4 (16 GB each)" },
+  { id: "NvidiaL4", label: "L4 (24 GB)" },
+  { id: "NvidiaL4X1", label: "1 × L4" },
+];
 
 export interface Chat {
   id: string; projectId: string; title: string; agent: AgentId;
@@ -115,7 +141,44 @@ export interface Paper {
 }
 
 export interface LaunchInput {
-  projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean; note?: string;
+  projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
+  /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
+  accelerator?: string; note?: string;
+}
+
+// ---------- resources (only the compute a run actually used) ----------
+
+export interface ResourceSample {
+  t: number; source: "local" | "kaggle";
+  cpuPct?: number | null; ramMb?: number | null;
+  gpuIndex?: number | null; gpuName?: string | null; gpuUtil?: number | null;
+  gpuMemMb?: number | null; gpuMemTotalMb?: number | null; powerW?: number | null; tempC?: number | null;
+}
+export interface ResourceSummary {
+  kind: "gpu" | "cpu" | "none"; samples: number;
+  avgCpuPct?: number | null; peakCpuPct?: number | null; peakRamMb?: number | null;
+  gpuName?: string | null; gpuCount: number; avgGpuUtil?: number | null; peakGpuUtil?: number | null;
+  peakGpuMemMb?: number | null; gpuMemTotalMb?: number | null;
+  avgPowerW?: number | null; peakPowerW?: number | null; peakTempC?: number | null; energyWh?: number | null;
+}
+export interface RunResources { samples: ResourceSample[]; summary: ResourceSummary }
+export interface RunUsage {
+  runId: string; projectId: string; backend: Backend; gpu: boolean; accelerator?: string | null;
+  status: RunStatus; durationS?: number | null; endedAt?: number | null; summary: ResourceSummary;
+}
+export interface ProjectUsage {
+  projectId: string; name: string; defaultBackend: Backend;
+  localSecondsWeek: number; kaggleCpuSecondsWeek: number; kaggleGpuSecondsWeek: number;
+  runsWeek: number; activeRuns: number; lastRunAt?: number | null;
+}
+/** A section is present only when that compute is actually used. */
+export interface ComputeOverview {
+  local?: { activeRuns: number; secondsWeek: number; recent: RunUsage[] } | null;
+  kaggle?: {
+    configured: boolean; quota?: KaggleQuota | null; activeRuns: number;
+    gpuSecondsWeek: number; cpuSecondsWeek: number; recent: RunUsage[];
+  } | null;
+  byProject: ProjectUsage[];
 }
 
 // ---------- commands ----------
@@ -161,7 +224,8 @@ export const api = {
 
   // projects
   listProjects: () => invoke<Project[]>("list_projects"),
-  saveProject: (input: { id?: string; name: string; path: string; runCommand?: string; defaultBackend?: Backend }) =>
+  /** Omit `settings` to keep the project's current settings. */
+  saveProject: (input: { id?: string; name: string; path: string; runCommand?: string; defaultBackend?: Backend; settings?: ProjectSettings }) =>
     invoke<Project>("save_project", { input }),
   deleteProject: (id: string) => invoke<void>("delete_project", { id }),
 
@@ -185,6 +249,9 @@ export const api = {
   getComputeStatus: () => invoke<ComputeStatus>("get_compute_status"),
   getKaggleQuota: () => invoke<KaggleQuota>("get_kaggle_quota"),
   refreshKaggleQuota: () => invoke<KaggleQuota>("refresh_kaggle_quota"),
+  /** Whole-app compute picture for the dashboard (only sections in use). */
+  computeOverview: () => invoke<ComputeOverview>("compute_overview"),
+  getRunResources: (id: string) => invoke<RunResources>("get_run_resources", { id }),
 
   // runs
   launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
@@ -214,6 +281,9 @@ export const events = {
   onNotice: (cb: (n: { id: string; chatId: string; runId?: string | null; kind: NoticeKind }) => void) =>
     listen<{ id: string; chatId: string; runId?: string | null; kind: NoticeKind }>("notice://new", (e) => cb(e.payload)),
   onComputeStatus: (cb: (s: ComputeStatus) => void) => listen<ComputeStatus>("compute://status", (e) => cb(e.payload)),
+  /** New resource samples for a run (local process sampling or Kaggle live log). */
+  onRunResources: (cb: (d: { runId: string; samples: ResourceSample[] }) => void) =>
+    listen<{ runId: string; samples: ResourceSample[] }>("run://resources", (e) => cb(e.payload)),
   /** New log bytes are available for runId. */
   onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
 };

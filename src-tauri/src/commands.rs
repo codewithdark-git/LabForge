@@ -35,6 +35,8 @@ pub struct ProjectInput {
     pub path: String,
     pub run_command: Option<String>,
     pub default_backend: Option<String>,
+    /// Omitted = keep the existing project's settings.
+    pub settings: Option<db::ProjectSettings>,
 }
 
 #[tauri::command]
@@ -59,10 +61,35 @@ pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdRe
         path: path.to_string_lossy().into_owned(),
         run_command: input.run_command.unwrap_or_default(),
         default_backend: input.default_backend.unwrap_or_else(|| "local".into()),
+        settings: input
+            .settings
+            .map(normalize_project_settings)
+            .or_else(|| existing.as_ref().map(|p| p.settings.clone()))
+            .unwrap_or_default(),
         created_at: existing.map(|p| p.created_at).unwrap_or_else(db::now_ms),
     };
     db::upsert_project(&state, &p).map_err(err)?;
     Ok(p)
+}
+
+/// Permission modes for the built-in agent. "ask" is shown as "Manual".
+pub const PERMISSION_MODES: &[&str] = &["ask", "auto", "yolo"];
+
+/// Map legacy/alias permission values onto ask | auto | yolo.
+pub fn normalize_permission(m: &str) -> String {
+    match m.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto".into(),
+        "yolo" | "full" | "bypass" => "yolo".into(),
+        _ => "ask".into(),
+    }
+}
+
+fn normalize_project_settings(mut s: db::ProjectSettings) -> db::ProjectSettings {
+    s.default_permission = s.default_permission.map(|m| normalize_permission(&m));
+    s.default_provider_id = s.default_provider_id.filter(|v| !v.trim().is_empty());
+    s.default_model = s.default_model.filter(|v| !v.trim().is_empty());
+    s.kaggle_accelerator = s.kaggle_accelerator.filter(|v| !v.trim().is_empty());
+    s
 }
 
 #[tauri::command]
@@ -94,6 +121,20 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
     let existing = input.id.as_deref().and_then(|id| db::get_chat(&state, id).ok());
     let now = db::now_ms();
     let agent_changed = existing.as_ref().map(|c| c.agent != input.agent).unwrap_or(false);
+    // New chats take the project's defaults for anything not given.
+    let proj_settings = if existing.is_none() {
+        db::get_project(&state, &input.project_id).map(|p| p.settings).unwrap_or_default()
+    } else {
+        db::ProjectSettings::default()
+    };
+    let provider_id = input.provider_id.or_else(|| proj_settings.default_provider_id.clone());
+    let model = input.model.or_else(|| proj_settings.default_model.clone());
+    let permission_mode = input
+        .permission_mode
+        .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
+        .or_else(|| proj_settings.default_permission.clone())
+        .unwrap_or_else(|| "ask".into());
+    let permission_mode = if input.agent == "builtin" { normalize_permission(&permission_mode) } else { permission_mode };
     let c = Chat {
         id: existing.as_ref().map(|c| c.id.clone()).unwrap_or_else(|| db::new_id("chat")),
         project_id: input.project_id,
@@ -102,14 +143,11 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
             .or_else(|| existing.as_ref().map(|c| c.title.clone()))
             .unwrap_or_else(|| "New chat".into()),
         agent: input.agent,
-        provider_id: input.provider_id,
-        model: input.model.filter(|m| !m.trim().is_empty()),
+        provider_id,
+        model: model.filter(|m| !m.trim().is_empty()),
         // Switching agents invalidates the native session.
         native_session_id: if agent_changed { None } else { existing.as_ref().and_then(|c| c.native_session_id.clone()) },
-        permission_mode: input
-            .permission_mode
-            .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
-            .unwrap_or_else(|| "ask".into()),
+        permission_mode,
         created_at: existing.as_ref().map(|c| c.created_at).unwrap_or(now),
         updated_at: now,
     };

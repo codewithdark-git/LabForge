@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { api, type Project } from "./api";
 
-export type View = "onboarding" | "home" | "chat" | "runs" | "literature" | "settings";
+/** "dashboard" is global (all projects). "chat" | "runs" | "project-settings" are inside the current project. */
+export type View = "onboarding" | "dashboard" | "chat" | "runs" | "project-settings" | "literature" | "settings";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents";
 
 interface AppStore {
@@ -20,7 +21,7 @@ interface AppStore {
 }
 
 export const useApp = create<AppStore>((set, get) => ({
-  view: "home",
+  view: "dashboard",
   settingsTab: "general",
   projects: [],
   projectId: null,
@@ -29,7 +30,7 @@ export const useApp = create<AppStore>((set, get) => ({
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {
-    set({ projectId: id, chatId: null, runId: null, view: id ? "chat" : "home" });
+    set({ projectId: id, chatId: null, runId: null, view: id ? "chat" : "dashboard" });
     try { if (id) localStorage.setItem("lf.project", id); } catch { /* ignore */ }
   },
   openChat: (chatId) => set({ chatId, view: "chat" }),

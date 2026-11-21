@@ -70,6 +70,8 @@ pub fn run() {
             compute::quota::refresh_kaggle_quota,
             compute::telemetry::get_compute_status,
             llm::llm_diagnostics,
+            compute::resources::get_run_resources,
+            compute::resources::compute_overview,
             commands::launch_run,
             commands::list_runs,
             commands::get_run,
