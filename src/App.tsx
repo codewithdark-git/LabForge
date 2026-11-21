@@ -174,7 +174,18 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      const [settings] = await Promise.all([api.getSettings().catch(() => ({} as Record<string, unknown>)), refreshProjects().catch(() => [])]);
+      // The backend can still be starting when the page loads (e.g. after a restart), so a
+      // failed first read is retried instead of showing an empty app or the onboarding.
+      const retry = async <T,>(fn: () => Promise<T>, fallback: T): Promise<T> => {
+        for (let i = 0; i < 20; i++) {
+          try { return await fn(); } catch { await new Promise((r) => setTimeout(r, Math.min(250 * (i + 1), 1500))); }
+        }
+        return fallback;
+      };
+      const [settings] = await Promise.all([
+        retry(() => api.getSettings(), {} as Record<string, unknown>),
+        retry(() => refreshProjects(), []),
+      ]);
       const theme = settings["ui.theme"];
       if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
       if (!settings["onboarding.done"]) setView("onboarding");

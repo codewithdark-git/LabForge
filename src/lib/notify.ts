@@ -6,7 +6,7 @@
 // Settings toggle applies immediately.
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, events, type Message, type Run } from "./api";
-import { findChat, useLive } from "./status";
+import { findChat, runLabel, useLive } from "./status";
 
 export const NOTHING_NEW = "NOTHING_NEW";
 const APPROVAL_GRACE_MS = 6000;
@@ -131,7 +131,7 @@ export function startNotifications(): () => void {
   unsubs.push(events.onRunUpdate(async (r: Run) => {
     if (r.status !== "failed" || failedRuns.has(r.id)) return;
     failedRuns.add(r.id);
-    const what = r.note?.trim() || r.command;
+    const what = runLabel(r) || r.command;
     const exit = r.exitCode != null ? ` (exit ${r.exitCode})` : "";
     const where = r.backend === "kaggle" ? "Kaggle" : r.backend === "local" ? "this PC" : r.backend;
     await notify("LabForge · Run failed", plainSnippet(`${what} on ${where}${exit}`));

@@ -955,8 +955,8 @@ fn known_runs_line(runs: &[Run], chat_id: &str, history_text: &str) -> Option<St
             if !metrics.is_empty() {
                 bits.push(metrics.join(" "));
             }
-            if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                bits.push(format!("\"{}\"", truncate_chars(n, 50)));
+            if let Some(n) = crate::compute::run_label(r) {
+                bits.push(format!("\"{}\"", truncate_chars(&n, 50)));
             }
             format!("{} ({})", r.id, bits.join(", "))
         })
@@ -1793,7 +1793,7 @@ impl Tools {
         let mut out = format!("Latest runs ({} total in project):\n", runs.len());
         for r in runs.iter().take(5) {
             let metrics = if r.metrics.is_empty() { String::new() } else { format!(" metrics={}", Value::Object(r.metrics.clone())) };
-            let note = r.note.as_deref().filter(|n| !n.is_empty()).map(|n| format!(" \"{n}\"")).unwrap_or_default();
+            let note = crate::compute::run_label(r).map(|n| format!(" \"{n}\"")).unwrap_or_default();
             out.push_str(&format!(
                 "- {} [{}] {}{} exit={} created {} ago{}\n  command: {}\n",
                 r.id,

@@ -67,6 +67,17 @@ impl Run {
     }
 }
 
+/// The name the user (or agent) gave a run at launch, falling back to the current note.
+pub fn run_label(r: &Run) -> Option<String> {
+    r.handle
+        .get("label")
+        .and_then(|v| v.as_str())
+        .or(r.note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RunPatch {
     pub status: Option<String>,
@@ -214,7 +225,7 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
         "runId": r.id,
         "backend": r.backend,
         "command": r.command,
-        "note": r.note,
+        "note": run_label(r),
         "status": r.status,
         "exitCode": r.exit_code,
         "metrics": serde_json::Value::Object(r.metrics.clone()),
@@ -521,10 +532,15 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     let accelerator = effective_accelerator(&LaunchInput { backend: Some(backend.clone()), ..input.clone() }, &project)
         .map_err(|e| anyhow::anyhow!(e))?;
     // The Kaggle backend reads the accelerator from here (and must keep it in the handle).
-    let handle = match &accelerator {
+    let mut handle = match &accelerator {
         Some(a) => serde_json::json!({ "accelerator": a }),
         None => serde_json::json!({}),
     };
+    // Backends reuse `note` for status text ("Finished on Kaggle"), so the user's own label
+    // is kept here too, where it is never overwritten. See run_label.
+    if let Some(l) = input.note.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        handle["label"] = serde_json::Value::String(l.to_string());
+    }
     let run = Run {
         id: db::new_id("run"),
         project_id: project.id.clone(),
@@ -625,8 +641,12 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
     let metrics = serde_json::Value::Object(r.metrics.clone());
     let mut s = format!(
         "run {} [{}] backend={} status={} exit={:?}\ncommand: {}\nmetrics: {}",
-        r.id, r.note.clone().unwrap_or_default(), r.backend, r.status, r.exit_code, r.command, metrics
+        r.id, run_label(r).unwrap_or_default(), r.backend, r.status, r.exit_code, r.command, metrics
     );
+    // The backend's own status text, when it differs from the label.
+    if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty() && Some(*n) != run_label(r).as_deref()) {
+        s.push_str(&format!("\nstatus: {n}"));
+    }
     if let Some(u) = &r.external_url {
         s.push_str(&format!("\nurl: {u}"));
     }

@@ -10,7 +10,7 @@ import {
   api, errText, events, type Backend, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus,
 } from "../lib/api";
 import { useApp } from "../lib/store";
-import { acceleratorLabel, findChat, openChatAnywhere, useChatStatus, useLive } from "../lib/status";
+import { acceleratorLabel, findChat, openChatAnywhere, runLabel, useChatStatus, useLive } from "../lib/status";
 
 /** A run "uses a GPU" only on Kaggle with GPU on, or locally when this PC has one. */
 function useRunGpu(r: { backend: string; gpu: boolean }): boolean {
@@ -88,7 +88,7 @@ export function keyMetrics(m: Record<string, number> | null | undefined, n = 3) 
 }
 
 export function runTitle(r: Run) {
-  return r.note?.trim() || r.command || r.id;
+  return runLabel(r) || r.command || r.id;
 }
 
 type Filter = "all" | "live" | "finished" | "failed";
@@ -494,7 +494,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
     if (url && /^https?:\/\//i.test(url)) void act("ext", () => openUrl(url));
   };
 
-  const title = run.note?.trim();
+  const title = runLabel(run);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -610,7 +610,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 function RunRow({ r, selected, now, onOpen }: { r: Run; selected: boolean; now: number; onOpen: () => void }) {
   const usesGpu = useRunGpu(r);
   const km = keyMetrics(r.metrics);
-  const note = r.note?.trim();
+  const note = runLabel(r);
   const live = isLive(r.status);
   return (
     <button
@@ -732,7 +732,7 @@ export default function Runs() {
       if (!q) return true;
       return (
         r.id.toLowerCase().includes(q) ||
-        (r.note ?? "").toLowerCase().includes(q) ||
+        (runLabel(r) ?? "").toLowerCase().includes(q) ||
         r.command.toLowerCase().includes(q) ||
         (STATUS[r.status]?.label ?? r.status).toLowerCase().includes(q) ||
         r.backend.includes(q) ||
