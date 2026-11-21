@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, type Project } from "./api";
+import { api, type Project, type Run } from "./api";
 
 /** "dashboard" is global (all projects). "chat" | "runs" | "project-settings" are inside the current project. */
 export type View = "onboarding" | "dashboard" | "chat" | "runs" | "project-settings" | "literature" | "settings";
@@ -12,6 +12,10 @@ interface AppStore {
   projectId: string | null;
   chatId: string | null;
   runId: string | null;
+  /** The run open on the Runs page; its resources are shown in the activity rail. */
+  railRun: Run | null;
+  railOpen: boolean;
+  toggleRail: () => void;
   setView: (v: View) => void;
   openSettings: (tab?: SettingsTab) => void;
   selectProject: (id: string | null) => void;
@@ -27,6 +31,13 @@ export const useApp = create<AppStore>((set, get) => ({
   projectId: null,
   chatId: null,
   runId: null,
+  railRun: null,
+  railOpen: (() => { try { return localStorage.getItem("lf.rail.open") !== "0"; } catch { return true; } })(),
+  toggleRail: () => {
+    const open = !get().railOpen;
+    try { localStorage.setItem("lf.rail.open", open ? "1" : "0"); } catch { /* per-viewer convenience only */ }
+    set({ railOpen: open });
+  },
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {

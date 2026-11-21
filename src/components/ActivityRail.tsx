@@ -15,6 +15,7 @@ import {
 } from "../lib/status";
 import { useApp } from "../lib/store";
 import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
+import { ResourcesPanel } from "../pages/Runs";
 import { ErrorNote, IconButton, Kbd, Meter, Skeleton, Sparkline, formatClock, formatMb, timeAgo, useNow } from "./ui";
 
 const fmt = (v: number | null | undefined, digits = 0, unit = "") =>
@@ -204,6 +205,20 @@ function NoticesSection() {
   );
 }
 
+/** On the Runs page: the open run's CPU / GPU record, with room for the charts. */
+function RunResourcesSection({ run, now }: { run: Run; now: number }) {
+  const gpu = run.backend === "kaggle" && run.gpu;
+  return (
+    <Section
+      title={gpu ? "This run · GPU" : run.backend === "kaggle" ? "This run · Kaggle CPU" : "This run · This PC"}
+      icon={gpu ? <Zap className="size-3.5" /> : <Cpu className="size-3.5" />}
+    >
+      <p className="-mt-1 mb-2 truncate text-[11px] text-fg-subtle" title={runName(run)}>{runName(run)}</p>
+      <ResourcesPanel run={run} now={now} bare />
+    </Section>
+  );
+}
+
 // ---------- rail ----------
 
 export default function ActivityRail({ open, onToggle }: { open: boolean; onToggle: () => void }) {
@@ -212,6 +227,7 @@ export default function ActivityRail({ open, onToggle }: { open: boolean; onTogg
   const now = useNow(runs.length > 0);
   const localRuns = runs.filter((r) => r.backend === "local");
   const onDashboard = useApp((s) => s.view === "dashboard");
+  const railRun = useApp((s) => (s.view === "runs" ? s.railRun : null));
 
   if (!open) {
     return (
@@ -231,13 +247,14 @@ export default function ActivityRail({ open, onToggle }: { open: boolean; onTogg
     );
   }
   return (
-    <aside className="flex w-[288px] shrink-0 flex-col border-l border-border bg-surface" aria-label="Activity">
+    <aside className={clsx("flex shrink-0 flex-col border-l border-border bg-surface transition-[width] duration-200", railRun ? "w-[340px]" : "w-[288px]")} aria-label="Activity">
       <div className="flex h-12 shrink-0 items-center gap-2 px-4">
         <h2 className="flex-1 text-sm font-semibold text-fg">Activity</h2>
         <span className="flex items-center gap-0.5" aria-hidden><Kbd>Ctrl</Kbd><Kbd>.</Kbd></span>
         <IconButton label="Hide activity (Ctrl+.)" onClick={onToggle}><PanelRightClose className="size-4" /></IconButton>
       </div>
-      <div className="min-h-0 flex-1 divide-y divide-border/70 overflow-y-auto overflow-x-hidden">
+      <div className="min-h-0 flex-1 divide-y divide-border/70 overflow-y-auto overflow-x-hidden pb-6">
+        {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
         <Section
           title="Running now"
           icon={<Activity className="size-3.5" />}

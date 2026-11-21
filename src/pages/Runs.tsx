@@ -294,8 +294,8 @@ function Timeline({ run, now }: { run: Run; now: number }) {
             </div>
             <div className="tabular truncate text-[11px] text-fg-subtle">
               {s.state === "skipped" ? "skipped" : s.time ? formatTime(s.time) : s.state === "current" ? "now" : s.state === "done" ? "–" : ""}
-              {s.extra && <span className={clsx("ml-1.5", s.state === "current" && "text-accent")}>{s.extra}</span>}
             </div>
+            {s.extra && <div className={clsx("tabular truncate text-[11px]", s.state === "current" ? "text-accent" : "text-fg-muted")}>{s.extra}</div>}
           </li>
         );
       })}
@@ -368,7 +368,7 @@ function runAccelerator(run: Run): string | null {
 const sampleKey = (s: ResourceSample) => `${s.t}:${s.gpuIndex ?? "-"}:${s.source}`;
 
 /** CPU/RAM for CPU runs, GPU activity for Kaggle GPU runs; live via "run://resources". */
-function ResourcesPanel({ run, now }: { run: Run; now: number }) {
+export function ResourcesPanel({ run, now, bare }: { run: Run; now: number; bare?: boolean }) {
   const [samples, setSamples] = useState<ResourceSample[]>([]);
   const [summary, setSummary] = useState<ResourceSummary | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -422,6 +422,17 @@ function ResourcesPanel({ run, now }: { run: Run; now: number }) {
   const hasGpuSamples = samples.some(isGpuSample);
   const noGpuAssigned = askedGpu && !hasGpuSamples && (samples.length > 0 || summary?.kind === "cpu");
   const gpu = askedGpu && !noGpuAssigned;
+  const body = (
+    <>
+      <ErrorNote error={error} />
+      {!loaded ? (
+        <Skeleton className="h-[140px] w-full" />
+      ) : (
+        <ResourceChart run={run} samples={samples} summary={summary} accelerator={runAccelerator(run)} now={now} />
+      )}
+    </>
+  );
+  if (bare) return <div className="space-y-3">{body}</div>;
   return (
     <Card
       title={
@@ -438,18 +449,14 @@ function ResourcesPanel({ run, now }: { run: Run; now: number }) {
         </span>
       }
     >
-      <ErrorNote error={error} />
-      {!loaded ? (
-        <Skeleton className="h-[140px] w-full" />
-      ) : (
-        <ResourceChart run={run} samples={samples} summary={summary} accelerator={runAccelerator(run)} now={now} />
-      )}
+      {body}
     </Card>
   );
 }
 
 function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void }) {
   const usesGpu = useRunGpu(run);
+  const railOpen = useApp((s) => s.railOpen);
   const [points, setPoints] = useState<MetricPoint[]>([]);
   const [metricsLoaded, setMetricsLoaded] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -498,7 +505,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="space-y-4 p-5">
+      <div className="space-y-4 p-5 pb-16">
         <header className="space-y-3">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -543,7 +550,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
             {(run.chatId || (run.backend === "kaggle" && run.gpu)) && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border pt-2.5">
                 {run.chatId ? <ChatLink chatId={run.chatId} /> : <span className="text-xs text-fg-subtle">Launched by hand</span>}
-                {run.backend === "kaggle" && run.gpu && <KaggleQuotaHint />}
+                {run.backend === "kaggle" && run.gpu && !railOpen && <KaggleQuotaHint />}
               </div>
             )}
           </div>
@@ -584,7 +591,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
             <MetricChart points={points} />
           )}
         </Card>
-        {run.backend !== "colab" && <ResourcesPanel run={run} now={now} />}
+        {run.backend !== "colab" && !railOpen && <ResourcesPanel run={run} now={now} />}
         <LogViewer run={run} onOpenExternal={openExternal} />
 
         <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
@@ -742,6 +749,9 @@ export default function Runs() {
   }, [runs, filter, query]);
 
   const selected = useMemo(() => runs?.find((r) => r.id === runId) ?? null, [runs, runId]);
+  // The activity rail shows the open run's CPU / GPU resources.
+  useEffect(() => { useApp.setState({ railRun: selected }); }, [selected]);
+  useEffect(() => () => useApp.setState({ railRun: null }), []);
 
   // "/" focuses the search box (when not typing elsewhere).
   useEffect(() => {
@@ -815,7 +825,7 @@ export default function Runs() {
             <Tabs<Filter> value={filter} onChange={setFilter} items={filterItems} />
           </div>
           {error && <div className="p-3"><ErrorNote error={error} /></div>}
-          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" role="listbox" aria-label="Runs" onKeyDown={onListKey}>
+          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-8" role="listbox" aria-label="Runs" onKeyDown={onListKey}>
             {!runs && <ListSkeleton />}
             {runs && runs.length === 0 && (
               <Empty icon={<FlaskConical className="size-7" />} title="No runs yet">

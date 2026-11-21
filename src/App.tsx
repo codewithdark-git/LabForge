@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
   BookOpen, FlaskConical, FolderPlus, LayoutGrid, MessagesSquare, Plus, Settings as SettingsIcon, SlidersHorizontal,
@@ -19,11 +19,6 @@ import ProjectSettings from "./pages/ProjectSettings";
 import { SupportButton } from "./components/SupportDialog";
 import ProjectDialog from "./components/ProjectDialog";
 import ActivityRail from "./components/ActivityRail";
-
-const RAIL_KEY = "lf.rail.open";
-function readRail(): boolean {
-  try { return localStorage.getItem(RAIL_KEY) !== "0"; } catch { return true; }
-}
 
 /** Brand mark: a flask outline with a level line, drawn for LabForge. */
 function Mark() {
@@ -164,14 +159,8 @@ export default function App() {
   const { view, setView, projects, projectId, chatId, selectProject, openChat, refreshProjects } = useApp();
   const [ready, setReady] = useState(false);
   const [newProject, setNewProject] = useState(false);
-  const [railOpen, setRailOpen] = useState(readRail);
-
-  const toggleRail = useCallback(() => {
-    setRailOpen((o) => {
-      try { localStorage.setItem(RAIL_KEY, o ? "0" : "1"); } catch { /* per-viewer convenience only */ }
-      return !o;
-    });
-  }, []);
+  const railOpen = useApp((s) => s.railOpen);
+  const toggleRail = useApp((s) => s.toggleRail);
 
   useEffect(() => {
     (async () => {
@@ -308,7 +297,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="space-y-px border-t border-border/70 px-2 py-2">
+          <div className="space-y-px border-t border-border/70 px-2 pb-4 pt-2">
             <NavItem icon={BookOpen} label="Literature" active={view === "literature"} onClick={() => setView("literature")} />
             <NavItem icon={SettingsIcon} label="Settings" active={view === "settings"} onClick={() => setView("settings")} />
             <div className="pt-2"><SupportButton /></div>
