@@ -22,6 +22,8 @@ pub struct AppState {
     pub turns: Mutex<HashMap<String, TurnHandle>>,
     /// run_id -> cancel token for in-process watchers (local runs, remote pollers)
     pub run_watchers: Mutex<HashMap<String, CancellationToken>>,
+    /// chat_id -> last status broadcast on "chat://status" (for UI cold start)
+    pub chat_status: Mutex<HashMap<String, crate::chats::ChatStatus>>,
 }
 
 pub type SharedState = Arc<AppState>;

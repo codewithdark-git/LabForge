@@ -45,7 +45,20 @@ CREATE TABLE IF NOT EXISTS runs(
   exit_code INTEGER, external_url TEXT, handle_json TEXT DEFAULT '{}', metrics_json TEXT DEFAULT '{}',
   note TEXT, gpu INTEGER DEFAULT 1, created_at INTEGER, started_at INTEGER, ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
+CREATE TABLE IF NOT EXISTS notices(
+  id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+  dedupe_key TEXT UNIQUE, created_at INTEGER, delivered_turn_id TEXT);
+CREATE INDEX IF NOT EXISTS notices_pending ON notices(chat_id, delivered_turn_id);
+CREATE TABLE IF NOT EXISTS turn_log(
+  id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
+  started_at INTEGER, ended_at INTEGER, error TEXT);
+CREATE TABLE IF NOT EXISTS kaggle_quota(
+  id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
+  refresh_at TEXT, source TEXT, raw TEXT);
 "#;
+
+/// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.
+const COLUMN_MIGRATIONS: &[&str] = &["ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0"];
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(p) = path.parent() {
@@ -53,6 +66,13 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    for m in COLUMN_MIGRATIONS {
+        if let Err(e) = conn.execute(m, []) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e.into());
+            }
+        }
+    }
     Ok(conn)
 }
 
@@ -239,6 +259,17 @@ pub enum Part {
         status: String,
     },
     Error { text: String },
+    /// A background event delivered to the agent (run finished, run needs attention, …).
+    /// Rendered as a compact card; the agent sees the accompanying hidden text part.
+    Notice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// "terminal" | "attention" | "recovered" | "shell_done"
+        kind: String,
+        title: String,
+        #[serde(default)]
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +281,9 @@ pub struct Message {
     pub role: String,
     pub parts: Vec<Part>,
     pub created_at: i64,
+    /// Hidden messages (notice deliveries) are sent to the agent but rendered compactly.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Message {
@@ -268,7 +302,7 @@ impl Message {
 pub fn list_messages(st: &AppState, chat_id: &str) -> Result<Vec<Message>> {
     let db = st.db.lock().unwrap();
     let mut stmt = db.prepare(
-        "SELECT id,chat_id,role,parts_json,created_at FROM messages WHERE chat_id=?1 ORDER BY created_at, rowid",
+        "SELECT id,chat_id,role,parts_json,created_at,hidden FROM messages WHERE chat_id=?1 ORDER BY created_at, rowid",
     )?;
     let v = stmt
         .query_map([chat_id], |r| {
@@ -279,6 +313,7 @@ pub fn list_messages(st: &AppState, chat_id: &str) -> Result<Vec<Message>> {
                 role: r.get(2)?,
                 parts: serde_json::from_str(&parts).unwrap_or_default(),
                 created_at: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                hidden: r.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -288,10 +323,120 @@ pub fn list_messages(st: &AppState, chat_id: &str) -> Result<Vec<Message>> {
 pub fn save_message(st: &AppState, m: &Message) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        "INSERT INTO messages(id,chat_id,role,parts_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
+        "INSERT INTO messages(id,chat_id,role,parts_json,created_at,updated_at,hidden) VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(id) DO UPDATE SET parts_json=excluded.parts_json, updated_at=excluded.updated_at",
-        params![m.id, m.chat_id, m.role, serde_json::to_string(&m.parts)?, m.created_at, now_ms()],
+        params![m.id, m.chat_id, m.role, serde_json::to_string(&m.parts)?, m.created_at, now_ms(), m.hidden as i64],
     )?;
     db.execute("UPDATE chats SET updated_at=?2 WHERE id=?1", params![m.chat_id, now_ms()])?;
     Ok(())
+}
+
+// ---------- notices (background events delivered to a chat exactly once) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    pub id: String,
+    pub chat_id: String,
+    pub run_id: Option<String>,
+    /// "terminal" | "attention" | "recovered" | "shell_done"
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    pub delivered_turn_id: Option<String>,
+}
+
+fn row_notice(r: &rusqlite::Row) -> rusqlite::Result<Notice> {
+    let payload: String = r.get(4)?;
+    Ok(Notice {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        run_id: r.get(2)?,
+        kind: r.get(3)?,
+        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+        created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        delivered_turn_id: r.get(6)?,
+    })
+}
+
+const NOTICE_COLS: &str = "id,chat_id,run_id,kind,payload_json,created_at,delivered_turn_id";
+
+/// Insert a notice unless one with the same dedupe key exists. Works inside a transaction.
+/// Returns the new notice id, or None when it was a duplicate.
+pub fn insert_notice(
+    conn: &Connection,
+    chat_id: &str,
+    run_id: Option<&str>,
+    kind: &str,
+    payload: &serde_json::Value,
+    dedupe_key: &str,
+) -> Result<Option<String>> {
+    let id = new_id("ntc");
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO notices(id,chat_id,run_id,kind,payload_json,dedupe_key,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![id, chat_id, run_id, kind, payload.to_string(), dedupe_key, now_ms()],
+    )?;
+    Ok(if n == 1 { Some(id) } else { None })
+}
+
+pub fn pending_notices(st: &AppState, chat_id: &str) -> Result<Vec<Notice>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(&format!(
+        "SELECT {NOTICE_COLS} FROM notices WHERE chat_id=?1 AND delivered_turn_id IS NULL ORDER BY created_at, rowid"
+    ))?;
+    let v = stmt.query_map([chat_id], row_notice)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+/// Chats that have at least one undelivered notice (and still exist).
+pub fn chats_with_pending_notices(st: &AppState) -> Result<Vec<String>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT n.chat_id FROM notices n JOIN chats c ON c.id = n.chat_id WHERE n.delivered_turn_id IS NULL",
+    )?;
+    let v = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+pub fn mark_notices_delivered(st: &AppState, ids: &[String], turn_id: &str) -> Result<()> {
+    let db = st.db.lock().unwrap();
+    for id in ids {
+        db.execute("UPDATE notices SET delivered_turn_id=?2 WHERE id=?1 AND delivered_turn_id IS NULL", params![id, turn_id])?;
+    }
+    Ok(())
+}
+
+pub fn list_notices(st: &AppState, chat_id: Option<&str>, limit: i64) -> Result<Vec<Notice>> {
+    let db = st.db.lock().unwrap();
+    let mut out = Vec::new();
+    if let Some(c) = chat_id {
+        let mut stmt = db.prepare(&format!("SELECT {NOTICE_COLS} FROM notices WHERE chat_id=?1 ORDER BY created_at DESC LIMIT ?2"))?;
+        for n in stmt.query_map(params![c, limit], row_notice)? {
+            out.push(n?);
+        }
+    } else {
+        let mut stmt = db.prepare(&format!("SELECT {NOTICE_COLS} FROM notices ORDER BY created_at DESC LIMIT ?1"))?;
+        for n in stmt.query_map([limit], row_notice)? {
+            out.push(n?);
+        }
+    }
+    Ok(out)
+}
+
+// ---------- turn log ----------
+
+pub fn log_turn_start(st: &AppState, turn_id: &str, chat_id: &str, origin: &str) {
+    let db = st.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT OR REPLACE INTO turn_log(id,chat_id,origin,status,started_at) VALUES(?1,?2,?3,'running',?4)",
+        params![turn_id, chat_id, origin, now_ms()],
+    );
+}
+
+pub fn log_turn_end(st: &AppState, turn_id: &str, status: &str, error: Option<&str>) {
+    let db = st.db.lock().unwrap();
+    let _ = db.execute(
+        "UPDATE turn_log SET status=?2, ended_at=?3, error=?4 WHERE id=?1",
+        params![turn_id, status, now_ms(), error],
+    );
 }

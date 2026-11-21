@@ -8,6 +8,7 @@ pub mod db;
 pub mod kaggle_auth;
 pub mod lit;
 pub mod llm;
+pub mod outbox;
 pub mod proc;
 pub mod secrets;
 pub mod state;
@@ -24,6 +25,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().expect("no app data dir");
             std::fs::create_dir_all(&data_dir)?;
@@ -38,9 +40,12 @@ pub fn run() {
                 http,
                 turns: Mutex::new(Default::default()),
                 run_watchers: Mutex::new(Default::default()),
+                chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
             compute::resume_all(app.handle(), &st);
+            outbox::spawn(app.handle().clone(), st.clone());
+            compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -58,6 +63,11 @@ pub fn run() {
             commands::stop_turn,
             commands::approve_tool,
             commands::running_turns,
+            commands::list_notices,
+            commands::chat_statuses,
+            compute::quota::get_kaggle_quota,
+            compute::quota::refresh_kaggle_quota,
+            compute::telemetry::get_compute_status,
             commands::launch_run,
             commands::list_runs,
             commands::get_run,

@@ -152,6 +152,16 @@ pub fn running_turns(state: State<'_, SharedState>) -> CmdResult<Vec<String>> {
     Ok(state.turns.lock().unwrap().keys().cloned().collect())
 }
 
+#[tauri::command]
+pub fn list_notices(state: State<'_, SharedState>, chat_id: Option<String>) -> CmdResult<Vec<db::Notice>> {
+    db::list_notices(&state, chat_id.as_deref(), 200).map_err(err)
+}
+
+#[tauri::command]
+pub fn chat_statuses(state: State<'_, SharedState>) -> CmdResult<Vec<crate::chats::ChatStatus>> {
+    Ok(state.chat_status.lock().unwrap().values().cloned().collect())
+}
+
 // ---------- runs ----------
 
 #[derive(serde::Serialize)]

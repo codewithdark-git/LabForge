@@ -27,10 +27,36 @@ export type Part =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus }
-  | { type: "error"; text: string };
+  | { type: "error"; text: string }
+  | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
+
+export type NoticeKind = "terminal" | "attention" | "recovered" | "shell_done";
 
 export interface Message {
   id: string; chatId: string; role: "user" | "assistant"; parts: Part[]; createdAt: number;
+  /** Notice deliveries: shown as a compact card, not a user bubble. */
+  hidden?: boolean;
+}
+
+export type ChatState = "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "error";
+export interface ChatStatus { chatId: string; state: ChatState; message: string; updatedAt: number }
+
+export interface Notice {
+  id: string; chatId: string; runId?: string | null; kind: NoticeKind;
+  payload: Record<string, unknown>; createdAt: number; deliveredTurnId?: string | null;
+}
+
+export interface KaggleQuota {
+  source: "cli" | "estimate" | "unavailable";
+  usedS?: number | null; totalS?: number | null; refreshAt?: string | null; fetchedAt: number; detail?: string | null;
+}
+export interface GpuSample {
+  name: string; utilPct?: number | null; memUsedMb?: number | null; memTotalMb?: number | null;
+  powerW?: number | null; powerLimitW?: number | null; tempC?: number | null;
+}
+export interface ComputeStatus {
+  cpuPct: number; ramUsedMb: number; ramTotalMb: number; gpus: GpuSample[];
+  gpuSource: "nvidia-smi" | "none"; activeRuns: Run[]; sampledAt: number;
 }
 
 export interface Run {
@@ -152,6 +178,13 @@ export const api = {
   approveTool: (chatId: string, callId: string, approved: boolean) =>
     invoke<boolean>("approve_tool", { chatId, callId, approved }),
   runningTurns: () => invoke<string[]>("running_turns"),
+  listNotices: (chatId?: string) => invoke<Notice[]>("list_notices", { chatId }),
+  chatStatuses: () => invoke<ChatStatus[]>("chat_statuses"),
+
+  // compute profile
+  getComputeStatus: () => invoke<ComputeStatus>("get_compute_status"),
+  getKaggleQuota: () => invoke<KaggleQuota>("get_kaggle_quota"),
+  refreshKaggleQuota: () => invoke<KaggleQuota>("refresh_kaggle_quota"),
 
   // runs
   launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
@@ -177,6 +210,10 @@ export const events = {
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
   onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
+  onChatStatus: (cb: (s: ChatStatus) => void) => listen<ChatStatus>("chat://status", (e) => cb(e.payload)),
+  onNotice: (cb: (n: { id: string; chatId: string; runId?: string | null; kind: NoticeKind }) => void) =>
+    listen<{ id: string; chatId: string; runId?: string | null; kind: NoticeKind }>("notice://new", (e) => cb(e.payload)),
+  onComputeStatus: (cb: (s: ComputeStatus) => void) => listen<ComputeStatus>("compute://status", (e) => cb(e.payload)),
   /** New log bytes are available for runId. */
   onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
 };

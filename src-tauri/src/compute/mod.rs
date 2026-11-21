@@ -11,6 +11,8 @@
 pub mod colab;
 pub mod kaggle;
 pub mod local;
+pub mod quota;
+pub mod telemetry;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -143,6 +145,7 @@ fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
 /// a run that already ended is never moved back to a live state.
 pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) -> Result<Run> {
     let mut r = get_run(st, id)?;
+    let was_terminal = r.is_terminal();
     if let Some(s) = patch.status {
         if !(r.is_terminal() && !TERMINAL.contains(&s.as_str())) {
             if TERMINAL.contains(&s.as_str()) && r.ended_at.is_none() && patch.ended_at.is_none() {
@@ -172,15 +175,74 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
     if patch.ended_at.is_some() {
         r.ended_at = patch.ended_at;
     }
+    // A run that just ended and was launched from a chat gets a "terminal" notice,
+    // committed in the same transaction as the status so it is never lost or doubled.
+    let notice_payload = if !was_terminal && r.is_terminal() && r.chat_id.is_some() {
+        Some(notice_payload(st, &r))
+    } else {
+        None
+    };
+    let mut new_notice: Option<String> = None;
     {
-        let db = st.db.lock().unwrap();
-        db.execute(
+        let mut db = st.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
             "UPDATE runs SET status=?2, exit_code=?3, external_url=?4, handle_json=?5, note=?6, started_at=?7, ended_at=?8 WHERE id=?1",
             params![r.id, r.status, r.exit_code, r.external_url, r.handle.to_string(), r.note, r.started_at, r.ended_at],
         )?;
+        if let (Some(payload), Some(chat_id)) = (&notice_payload, &r.chat_id) {
+            new_notice = db::insert_notice(&tx, chat_id, Some(&r.id), "terminal", payload, &format!("terminal:{}", r.id))?;
+        }
+        tx.commit()?;
     }
     let _ = app.emit("run://update", &r);
+    if let (Some(nid), Some(chat_id)) = (new_notice, &r.chat_id) {
+        let _ = app.emit("notice://new", serde_json::json!({ "id": nid, "chatId": chat_id, "runId": r.id, "kind": "terminal" }));
+        crate::outbox::kick(app, st);
+    }
     Ok(r)
+}
+
+/// What a notice tells the agent about a run: facts from the run store only.
+pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
+    let duration_s = match (r.started_at, r.ended_at) {
+        (Some(a), Some(b)) if b >= a => Some((b - a) / 1000),
+        _ => None,
+    };
+    serde_json::json!({
+        "runId": r.id,
+        "backend": r.backend,
+        "command": r.command,
+        "note": r.note,
+        "status": r.status,
+        "exitCode": r.exit_code,
+        "metrics": serde_json::Value::Object(r.metrics.clone()),
+        "durationS": duration_s,
+        "externalUrl": r.external_url,
+        "logTail": log_tail(st, &r.id, 2000),
+    })
+}
+
+/// Record a notice for a chat (e.g. Kaggle "attention"/"recovered", background shell done)
+/// and wake the outbox. `dedupe_key` makes repeated calls safe. Returns the notice id if new.
+pub fn add_notice(
+    app: &AppHandle,
+    st: &SharedState,
+    chat_id: &str,
+    run_id: Option<&str>,
+    kind: &str,
+    payload: serde_json::Value,
+    dedupe_key: &str,
+) -> Result<Option<String>> {
+    let id = {
+        let db = st.db.lock().unwrap();
+        db::insert_notice(&db, chat_id, run_id, kind, &payload, dedupe_key)?
+    };
+    if let Some(nid) = &id {
+        let _ = app.emit("notice://new", serde_json::json!({ "id": nid, "chatId": chat_id, "runId": run_id, "kind": kind }));
+        crate::outbox::kick(app, st);
+    }
+    Ok(id)
 }
 
 // ---------- logs + metrics ----------

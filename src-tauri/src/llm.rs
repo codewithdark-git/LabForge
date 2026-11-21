@@ -337,6 +337,23 @@ pub fn default_provider(st: &SharedState) -> Option<Provider> {
     load_rows(st).ok()?.into_iter().find(|r| r.enabled).map(to_provider)
 }
 
+/// Per-model limits used for context budgeting.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLimits {
+    /// Total context window in tokens.
+    pub context_tokens: usize,
+    /// Max tokens to request for one completion (sent as max_tokens).
+    pub max_output_tokens: u32,
+}
+
+/// Limits for `model` on `provider` (known-model table, then a conservative default).
+/// (Implementation: agent-quality builder.)
+pub fn model_limits(provider: &Provider, model: &str) -> ModelLimits {
+    let _ = (provider, model);
+    ModelLimits { context_tokens: 32_768, max_output_tokens: 4_096 }
+}
+
 /// API key for a provider (None for keyless local endpoints).
 pub fn provider_key(id: &str) -> Option<String> { crate::secrets::get(&format!("provider.{id}")) }
 
@@ -375,6 +392,23 @@ pub enum StreamEvent {
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Stream a chat completion. Text/reasoning deltas go to `on`; the full result is returned.
+/// The agent loop's entry point: `stream_chat` plus the open-model tool-call guard
+/// (repair tool calls leaked into content, re-ask once on an empty stop or invalid
+/// arguments, normalize ids), the shared request limiter, `max_tokens` from
+/// `model_limits`, and per-endpoint finish-reason counters.
+/// (Implementation: agent-quality builder. Today it delegates.)
+pub async fn stream_chat_guarded(
+    st: &SharedState,
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    cancel: &CancellationToken,
+    on: impl FnMut(StreamEvent),
+) -> anyhow::Result<Completion> {
+    stream_chat(st, provider, model, messages, tools, cancel, on).await
+}
+
 pub async fn stream_chat(
     st: &SharedState,
     provider: &Provider,

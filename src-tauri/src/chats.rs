@@ -13,6 +13,43 @@ use crate::state::{SharedState, TurnHandle};
 
 pub const MAX_TOOL_OUTPUT: usize = 24_000;
 
+/// What the UI shows for a chat. Broadcast as "chat://status".
+/// state: "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "error"
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStatus {
+    pub chat_id: String,
+    pub state: String,
+    pub message: String,
+    pub updated_at: i64,
+}
+
+/// Record + broadcast a chat's status.
+pub fn emit_status(app: &AppHandle, state: &SharedState, chat_id: &str, st: &str, message: &str) {
+    let s = ChatStatus { chat_id: chat_id.to_string(), state: st.to_string(), message: message.to_string(), updated_at: db::now_ms() };
+    state.chat_status.lock().unwrap().insert(chat_id.to_string(), s.clone());
+    let _ = app.emit("chat://status", &s);
+}
+
+/// Why a turn started.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnOrigin {
+    /// The user sent a message.
+    User,
+    /// LabForge delivered background notices (run finished, …). The ids are marked
+    /// delivered with this turn's id before the agent runs, so each is delivered once.
+    Notice { notice_ids: Vec<String> },
+}
+
+impl TurnOrigin {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TurnOrigin::User => "user",
+            TurnOrigin::Notice { .. } => "notice",
+        }
+    }
+}
+
 /// Keep head and tail of long tool output.
 pub fn cap_output(s: &str) -> String {
     if s.len() <= MAX_TOOL_OUTPUT {
@@ -126,6 +163,7 @@ impl TurnSink {
     /// Ask the user to approve tool call `call_id`. Resolves false on deny or cancel.
     pub async fn request_approval(&mut self, call_id: &str, cancel: &CancellationToken) -> bool {
         self.tool_update(call_id, "pending_approval", None);
+        emit_status(&self.app, &self.state, &self.msg.chat_id, "waiting_approval", "Waiting for your approval");
         let (tx, rx) = oneshot::channel();
         {
             let mut turns = self.state.turns.lock().unwrap();
@@ -140,6 +178,7 @@ impl TurnSink {
             _ = cancel.cancelled() => false,
         };
         self.tool_update(call_id, if ok { "running" } else { "denied" }, if ok { None } else { Some("Denied by user") });
+        emit_status(&self.app, &self.state, &self.msg.chat_id, "running_tools", "Working");
         ok
     }
 }
@@ -152,9 +191,12 @@ pub struct TurnCtx {
     pub project: Project,
     /// Prior messages, NOT including the new user message.
     pub history: Vec<Message>,
+    /// Text of the new user message (for notice turns: the hidden notice text).
     pub user_text: String,
     pub cancel: CancellationToken,
     pub sink: TurnSink,
+    /// Why this turn started. Notice turns should report only what is new.
+    pub origin: TurnOrigin,
 }
 
 #[derive(Serialize, Clone)]
@@ -165,8 +207,30 @@ struct TurnDone {
     error: Option<String>,
 }
 
-/// Start a turn. Returns the turn id immediately; output streams via events.
+/// Start a turn from a user message. Returns the turn id immediately; output streams via events.
 pub fn start_turn(app: AppHandle, state: SharedState, chat_id: &str, text: String) -> anyhow::Result<String> {
+    start_turn_with(app, state, chat_id, vec![Part::Text { text }], false, TurnOrigin::User)
+}
+
+/// Start a turn whose new user message has the given parts. `hidden` messages (notice
+/// deliveries) are shown compactly in the UI. The agent sees the message's text parts.
+pub fn start_turn_with(
+    app: AppHandle,
+    state: SharedState,
+    chat_id: &str,
+    parts: Vec<Part>,
+    hidden: bool,
+    origin: TurnOrigin,
+) -> anyhow::Result<String> {
+    let text: String = parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("
+");
     let mut chat = db::get_chat(&state, chat_id)?;
     let project = db::get_project(&state, &chat.project_id)?;
     {
@@ -181,12 +245,13 @@ pub fn start_turn(app: AppHandle, state: SharedState, chat_id: &str, text: Strin
         id: db::new_id("msg"),
         chat_id: chat_id.to_string(),
         role: "user".into(),
-        parts: vec![Part::Text { text: text.clone() }],
+        parts,
         created_at: now,
+        hidden,
     };
     db::save_message(&state, &user)?;
     let _ = app.emit("chat://update", &user);
-    if chat.title.trim().is_empty() || chat.title == "New chat" {
+    if origin == TurnOrigin::User && (chat.title.trim().is_empty() || chat.title == "New chat") {
         chat.title = text.lines().next().unwrap_or("").chars().take(60).collect();
         chat.updated_at = now;
         db::upsert_chat(&state, &chat)?;
@@ -197,8 +262,20 @@ pub fn start_turn(app: AppHandle, state: SharedState, chat_id: &str, text: Strin
         role: "assistant".into(),
         parts: vec![],
         created_at: now + 1,
+        hidden: false,
     };
     let turn_id = db::new_id("turn");
+    if let TurnOrigin::Notice { notice_ids } = &origin {
+        db::mark_notices_delivered(&state, notice_ids, &turn_id)?;
+    }
+    db::log_turn_start(&state, &turn_id, chat_id, origin.label());
+    emit_status(
+        &app,
+        &state,
+        chat_id,
+        "thinking",
+        if matches!(origin, TurnOrigin::Notice { .. }) { "Reviewing new results" } else { "Thinking" },
+    );
     let cancel = CancellationToken::new();
     state.turns.lock().unwrap().insert(
         chat_id.to_string(),
@@ -215,6 +292,7 @@ pub fn start_turn(app: AppHandle, state: SharedState, chat_id: &str, text: Strin
         user_text: text,
         cancel: cancel.clone(),
         sink,
+        origin,
     };
     let tid = turn_id.clone();
     let cid = chat_id.to_string();
@@ -239,7 +317,23 @@ pub fn start_turn(app: AppHandle, state: SharedState, chat_id: &str, text: Strin
             Err(e) => Some(format!("{e:#}")),
         };
         state.turns.lock().unwrap().remove(&cid);
+        db::log_turn_end(&state, &tid, if error.is_some() { "failed" } else { "done" }, error.as_deref());
+        // The agent may have parked itself on a run (wait_for_run sets "waiting_run"); keep that.
+        let waiting = state
+            .chat_status
+            .lock()
+            .unwrap()
+            .get(&cid)
+            .map(|s| s.state == "waiting_run")
+            .unwrap_or(false);
+        if error.is_some() {
+            emit_status(&app, &state, &cid, "error", error.as_deref().unwrap_or("Failed"));
+        } else if !waiting {
+            emit_status(&app, &state, &cid, "idle", "");
+        }
         let _ = app.emit("chat://done", TurnDone { chat_id: cid, turn_id: tid, error });
+        // Deliver any notices that arrived while this turn was running.
+        crate::outbox::kick(&app, &state);
     });
     Ok(turn_id)
 }
