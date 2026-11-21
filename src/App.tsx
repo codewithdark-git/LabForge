@@ -16,6 +16,7 @@ import RunsPage from "./pages/Runs";
 import LiteraturePage from "./pages/Literature";
 import Dashboard from "./pages/Dashboard";
 import ProjectSettings from "./pages/ProjectSettings";
+import { SupportButton } from "./components/SupportDialog";
 import ProjectDialog from "./components/ProjectDialog";
 import ActivityRail from "./components/ActivityRail";
 
@@ -310,6 +311,7 @@ export default function App() {
           <div className="space-y-px border-t border-border/70 px-2 py-2">
             <NavItem icon={BookOpen} label="Literature" active={view === "literature"} onClick={() => setView("literature")} />
             <NavItem icon={SettingsIcon} label="Settings" active={view === "settings"} onClick={() => setView("settings")} />
+            <div className="pt-2"><SupportButton /></div>
           </div>
         </nav>
       </aside>
