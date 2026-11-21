@@ -1,5 +1,20 @@
-//! Kaggle weekly GPU quota: `kaggle quota --csv`, cached in table kaggle_quota (id=1),
-//! with an estimate from LabForge's own Kaggle runs as a fallback.
+//! Kaggle weekly GPU quota, cached in table kaggle_quota (id=1). Sources, in order:
+//!   1. "api": POST https://api.kaggle.com/v1/kernels.KernelsApiService/GetAcceleratorQuotaStatistics
+//!      (the call `kaggle quota` makes), authenticated like kaggle_auth::verify
+//!      (Bearer for KGAT_ tokens, basic auth for legacy keys).
+//!   2. "cli": `kaggle quota --csv`.
+//!   3. "estimate": LabForge's own Kaggle GPU runs this week.
+//!
+//! Why the CLI path fails (CLI 2.2.5, `quota_view_cli`): the response is proto3 JSON,
+//! which omits zero values, so a week with no GPU use has no `timeUsed`; the SDK leaves
+//! `time_used` None and the CLI crashes on `None.total_seconds()`. The direct call
+//! treats a missing duration as 0 instead.
+//!
+//! API response (kagglesdk ApiGetAcceleratorQuotaStatisticsResponse):
+//!   {"quotaRefreshTime": "2026-11-28T00:00:00Z",
+//!    "gpuQuota": {"timeUsed": "45000.5s", "timeReserved": "0s", "totalTimeAllowed": "108000s"},
+//!    "tpuQuota": {...}}
+//! Durations are "<seconds>[.<frac>]s" strings; numbers and {seconds,nanos} are accepted too.
 //!
 //! CLI 2.2.5 prints (verified from its source, `quota_view_cli`):
 //!   resource,used,remaining,total,refreshAt
@@ -31,7 +46,7 @@ use crate::state::SharedState;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct KaggleQuota {
-    /// "cli" | "estimate" | "unavailable"
+    /// "api" | "cli" | "estimate" | "unavailable"
     pub source: String,
     /// GPU seconds used this week (None when unknown)
     pub used_s: Option<f64>,
@@ -49,7 +64,10 @@ pub const ESTIMATE_TOTAL_S: f64 = 30.0 * 3600.0;
 const MAX_AGE_MS: i64 = 10 * 60 * 1000;
 const REFRESH_EVERY: Duration = Duration::from_secs(10 * 60);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
-/// A CLI value this recent is kept (marked stale) when a later check fails.
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Same base as kaggle_auth (private there): Kaggle's current API, which CLI 2.x uses.
+const API_BASE: &str = "https://api.kaggle.com/v1";
+/// A Kaggle (API or CLI) value this recent is kept (marked stale) when a later check fails.
 const KEEP_CLI_MS: i64 = 60 * 60 * 1000;
 const WEEK_MS: i64 = 7 * 86_400_000;
 
@@ -137,46 +155,131 @@ async fn compute_quota(st: &SharedState) -> (KaggleQuota, Option<String>, bool) 
         }
         return (estimate(st, Some("Kaggle credentials are not set (Settings → Compute)".into())), None, false);
     };
+    let api_err = match fetch_api(st, &user, &key).await {
+        // The contract (`KaggleQuota.source` in api.ts) only knows "cli" | "estimate" |
+        // "unavailable"; a direct API reading is the same Kaggle-reported number, so it is
+        // reported as "cli" until the contract gains an "api" value.
+        Ok(p) => return (from_parsed("cli", p, now, None), None, true),
+        Err(e) => redact(&e, &key),
+    };
     let Some(cli) = kaggle_auth::kaggle_cli_async(st).await else {
-        return (estimate(st, Some("the Kaggle CLI is not installed (Settings → Compute)".into())), None, false);
+        return (fallback(st, format!("{api_err}; the Kaggle CLI is not installed (Settings → Compute)")), None, false);
     };
     let cfg = st.data_dir.join("kaggle").join("quota_cfg");
     if let Err(e) = std::fs::create_dir_all(&cfg) {
-        return (estimate(st, Some(format!("could not create {} ({e})", cfg.display()))), None, false);
+        return (fallback(st, format!("{api_err}; could not create {} ({e})", cfg.display())), None, false);
     }
     let env = kaggle_auth::cli_env(&user, &key, &cfg);
     let out = match super::kaggle::run_cli(&cli, &["quota", "--csv"], &env, CLI_TIMEOUT).await {
         Ok(o) => o,
-        Err(e) => return (fallback(st, redact(&format!("{e:#}"), &key)), None, false),
+        Err(e) => return (fallback(st, format!("{api_err}; {}", redact(&format!("{e:#}"), &key))), None, false),
     };
     let text = redact(&out.text, &key);
     if !out.ok {
-        return (fallback(st, cli_failure(&text)), Some(text), false);
+        return (fallback(st, format!("{api_err}; {}", cli_failure(&text))), Some(text), false);
     }
     match parse_quota_csv(&text) {
         Ok(p) => {
             let detail = (p.resource.is_none()).then(|| "Kaggle did not name the accelerator; assuming GPU".to_string());
-            (
-                KaggleQuota {
-                    source: "cli".into(),
-                    used_s: Some(p.used_s),
-                    total_s: Some(p.total_s),
-                    refresh_at: p.refresh_at.or_else(|| Some(ms_to_rfc3339(week_start_ms(now) + WEEK_MS))),
-                    fetched_at: now,
-                    detail,
-                },
-                Some(text),
-                true,
-            )
+            (from_parsed("cli", p, now, detail), Some(text), true)
         }
-        Err(e) => (fallback(st, format!("could not read `kaggle quota --csv` output ({e})")), Some(text), false),
+        Err(e) => (fallback(st, format!("{api_err}; could not read `kaggle quota --csv` output ({e})")), Some(text), false),
     }
+}
+
+fn from_parsed(source: &str, p: ParsedQuota, now: i64, detail: Option<String>) -> KaggleQuota {
+    let detail = detail.or_else(|| {
+        (p.total_s <= 0.0).then(|| "Kaggle reports a GPU allowance of 0 h for this account this week".to_string())
+    });
+    KaggleQuota {
+        source: source.into(),
+        used_s: Some(p.used_s),
+        total_s: Some(p.total_s),
+        refresh_at: p.refresh_at.or_else(|| Some(ms_to_rfc3339(week_start_ms(now) + WEEK_MS))),
+        fetched_at: now,
+        detail,
+    }
+}
+
+// ---------- direct API ----------
+
+fn is_access_token(key: &str) -> bool {
+    key.starts_with("KGAT_")
+}
+
+/// GetAcceleratorQuotaStatistics over HTTPS. Errors are short, user-facing, and may
+/// contain response text (the caller redacts).
+async fn fetch_api(st: &SharedState, user: &str, key: &str) -> Result<ParsedQuota, String> {
+    let url = format!("{API_BASE}/kernels.KernelsApiService/GetAcceleratorQuotaStatistics");
+    let req = st.http.post(&url).json(&serde_json::json!({})).timeout(API_TIMEOUT);
+    let req = if is_access_token(key) { req.bearer_auth(key) } else { req.basic_auth(user, Some(key)) };
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "Kaggle's quota API did not answer within 30 s".to_string()
+        } else {
+            format!("could not reach Kaggle's quota API ({e})")
+        }
+    })?;
+    let code = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if code.as_u16() == 401 || code.as_u16() == 403 {
+        return Err("Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Compute".into());
+    }
+    if !code.is_success() {
+        let body: String = text.chars().take(200).collect();
+        return Err(format!("Kaggle's quota API returned HTTP {} {}", code.as_u16(), body.trim()));
+    }
+    parse_quota_json(&text).map_err(|e| format!("could not read Kaggle's quota answer ({e})"))
+}
+
+fn field<'a>(v: &'a serde_json::Value, camel: &str, snake: &str) -> Option<&'a serde_json::Value> {
+    v.get(camel).or_else(|| v.get(snake)).filter(|x| !x.is_null())
+}
+
+/// A proto3 JSON duration: "45000.5s", 45000, "45000", or {"seconds": .., "nanos": ..}.
+fn json_duration_s(v: &serde_json::Value) -> Option<f64> {
+    let ok = |f: f64| (f.is_finite() && f >= 0.0).then_some(f);
+    match v {
+        serde_json::Value::Number(n) => ok(n.as_f64()?),
+        serde_json::Value::String(s) => parse_duration_s(s, 1.0),
+        serde_json::Value::Object(o) => {
+            let num = |k: &str| o.get(k).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())));
+            let secs = num("seconds").unwrap_or(0.0);
+            let nanos = num("nanos").unwrap_or(0.0);
+            (o.contains_key("seconds") || o.contains_key("nanos")).then_some(())?;
+            ok(secs + nanos / 1e9)
+        }
+        _ => None,
+    }
+}
+
+/// Parse a GetAcceleratorQuotaStatistics response. Missing durations are zero (proto3
+/// omits defaults); a missing `gpuQuota` or an unreadable duration is an error.
+pub fn parse_quota_json(text: &str) -> Result<ParsedQuota, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| "not JSON".to_string())?;
+    if !v.is_object() {
+        return Err("not a JSON object".into());
+    }
+    let gpu = field(&v, "gpuQuota", "gpu_quota").ok_or_else(|| "Kaggle returned no GPU quota".to_string())?;
+    if !gpu.is_object() {
+        return Err("gpuQuota is not an object".into());
+    }
+    let dur = |camel: &str, snake: &str| -> Result<f64, String> {
+        match field(gpu, camel, snake) {
+            None => Ok(0.0),
+            Some(x) => json_duration_s(x).ok_or_else(|| format!("unreadable {camel}: {x}")),
+        }
+    };
+    let used_s = dur("timeUsed", "time_used")?;
+    let total_s = dur("totalTimeAllowed", "total_time_allowed")?;
+    let refresh_at = field(&v, "quotaRefreshTime", "quota_refresh_time").and_then(|x| x.as_str()).and_then(normalize_time);
+    Ok(ParsedQuota { resource: Some("GPU".into()), used_s, total_s, refresh_at })
 }
 
 /// CLI failed: keep a recent CLI value from the same quota week, else estimate.
 fn fallback(st: &SharedState, why: String) -> KaggleQuota {
     let now = db::now_ms();
-    if let Some(prev) = cached(st).filter(|q| q.source == "cli") {
+    if let Some(prev) = cached(st).filter(|q| q.source == "cli" || q.source == "api") {
         let cli_at = cli_fetched_at(st).unwrap_or(prev.fetched_at);
         let same_week = prev.refresh_at.as_deref().and_then(parse_time_ms).map(|r| r > now).unwrap_or(false);
         if same_week && now - cli_at < KEEP_CLI_MS {
@@ -198,6 +301,9 @@ fn cli_failure(text: &str) -> String {
     }
     if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("unauthenticated") {
         return "Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Compute".into();
+    }
+    if lower.contains("total_seconds") && lower.contains("nonetype") {
+        return "this Kaggle CLI crashes on `kaggle quota` when no GPU time has been used this week (a missing duration)".into();
     }
     if lower.contains("valueerror") && lower.contains("unpack") {
         return "this Kaggle CLI has a known `kaggle quota` bug with whole-second durations; update it with `pip install -U kaggle`".into();
@@ -312,7 +418,12 @@ fn cached(st: &SharedState) -> Option<KaggleQuota> {
                 used_s: r.get(1)?,
                 total_s: r.get(2)?,
                 refresh_at: r.get(3)?,
-                source: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "unavailable".into()),
+                // Rows written by an earlier build may say "api"; keep the contract's values.
+                source: match r.get::<_, Option<String>>(4)?.as_deref() {
+                    Some("api") => "cli".into(),
+                    Some(s) => s.to_string(),
+                    None => "unavailable".into(),
+                },
                 detail,
             })
         },
@@ -328,11 +439,11 @@ fn cli_fetched_at(st: &SharedState) -> Option<i64> {
     serde_json::from_str::<serde_json::Value>(&raw?).ok()?.get("cliFetchedAt")?.as_i64()
 }
 
-/// `raw` holds JSON: {detail, csv (CLI output, redacted), cliFetchedAt}.
+/// `raw` holds JSON: {detail, csv (CLI output, redacted), cliFetchedAt (last fresh API/CLI reading)}.
 fn store(st: &SharedState, q: &KaggleQuota, csv: Option<&str>, fresh_cli: bool) {
     let cli_at = if fresh_cli {
         Some(q.fetched_at)
-    } else if q.source == "cli" {
+    } else if q.source == "cli" || q.source == "api" {
         cli_fetched_at(st)
     } else {
         None
@@ -810,7 +921,56 @@ mod tests {
     }
 
     #[test]
+    fn api_json_full() {
+        let t = r#"{"quotaRefreshTime":"2026-11-28T00:00:00Z","gpuQuota":{"timeUsed":"45000.500s","timeReserved":"0s","totalTimeAllowed":"108000s","hasEverRun":true},"tpuQuota":{"totalTimeAllowed":"72000s"}}"#;
+        let p = parse_quota_json(t).unwrap();
+        assert!(approx(p.used_s, 45000.5));
+        assert_eq!(p.total_s, 108000.0);
+        assert_eq!(p.refresh_at.as_deref(), Some("2026-11-28T00:00:00Z"));
+        assert_eq!(p.resource.as_deref(), Some("GPU"));
+    }
+
+    #[test]
+    fn api_json_zero_use_is_omitted() {
+        // proto3 omits zero values: this is the response the CLI 2.2.5 crashes on.
+        let t = r#"{"quotaRefreshTime":"2026-11-28T00:00:00.123456789Z","gpuQuota":{"totalTimeAllowed":"108000s"}}"#;
+        let p = parse_quota_json(t).unwrap();
+        assert_eq!(p.used_s, 0.0);
+        assert_eq!(p.total_s, 108000.0);
+        assert_eq!(p.refresh_at.as_deref(), Some("2026-11-28T00:00:00Z"));
+    }
+
+    #[test]
+    fn api_json_other_spellings() {
+        let t = r#"{"quota_refresh_time":"2026-11-28 00:00:00","gpu_quota":{"time_used":3600,"total_time_allowed":{"seconds":"108000","nanos":500000000}}}"#;
+        let p = parse_quota_json(t).unwrap();
+        assert_eq!(p.used_s, 3600.0);
+        assert!(approx(p.total_s, 108000.5));
+        assert_eq!(p.refresh_at.as_deref(), Some("2026-11-28T00:00:00Z"));
+        // No refresh time, empty GPU object -> zero allowance.
+        let p = parse_quota_json(r#"{"gpuQuota":{}}"#).unwrap();
+        assert_eq!((p.used_s, p.total_s, p.refresh_at.clone()), (0.0, 0.0, None));
+        let q = from_parsed("api", p, 0, None);
+        assert_eq!(q.source, "api");
+        assert!(q.detail.unwrap().contains("0 h"));
+    }
+
+    #[test]
+    fn api_json_failures() {
+        assert!(parse_quota_json("").is_err());
+        assert!(parse_quota_json("<html>").is_err());
+        assert!(parse_quota_json("[]").is_err());
+        assert!(parse_quota_json("{}").is_err());
+        assert!(parse_quota_json(r#"{"gpuQuota":null}"#).is_err());
+        assert!(parse_quota_json(r#"{"gpuQuota":"x"}"#).is_err());
+        assert!(parse_quota_json(r#"{"gpuQuota":{"timeUsed":"soon"}}"#).is_err());
+        assert!(parse_quota_json(r#"{"gpuQuota":{"timeUsed":-5}}"#).is_err());
+        assert!(parse_quota_json(r#"{"gpuQuota":{"timeUsed":{"x":1}}}"#).is_err());
+    }
+
+    #[test]
     fn failures_are_actionable_and_redacted() {
+        assert!(cli_failure("AttributeError: 'NoneType' object has no attribute 'total_seconds'").contains("no GPU time"));
         assert!(cli_failure("kaggle: error: argument command: invalid choice: 'quota'").contains("pip install -U kaggle"));
         assert!(cli_failure("401 Client Error: Unauthorized").contains("Settings → Compute"));
         assert!(cli_failure("ValueError: not enough values to unpack (expected 2, got 1)").contains("update"));

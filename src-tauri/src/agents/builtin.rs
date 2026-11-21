@@ -1,8 +1,9 @@
 //! Built-in research agent: OpenAI-compatible tool-calling loop.
 //!
 //! The agent streams from the chat's LLM provider, executes tool calls inside the
-//! project folder (with user approval for anything that changes state unless the
-//! chat is in "auto" mode), and feeds results back until the model stops calling tools.
+//! project folder (with user approval for anything that changes state, depending on the
+//! chat's permission mode: Manual / Auto / YOLO, see `needs_approval`), and feeds results
+//! back until the model stops calling tools.
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -50,7 +51,7 @@ const LIST_MAX_ENTRIES: usize = 400;
 const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
 
-/// Tools that change files, run code or spend compute: gated by approval unless the chat is "auto".
+/// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
 const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run"];
 
 /// Folders skipped by list_files.
@@ -71,7 +72,8 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - search_papers searches arXiv; fetch_url reads a web page as plain text.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
 run id, then end your turn with one line saying you will report back. run_status is throttled to once per 45 s per run.
-Some actions need the user's approval; if one is denied, adapt instead of retrying the same thing.
+Depending on the chat's permission mode, some actions wait for the user's approval; if one is denied, adapt
+instead of retrying the same thing.
 Be concise. When you finish, summarize what you did and the results. Never end with a question unless you are blocked
 on something only the user can decide or provide.
 "#;
@@ -138,6 +140,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         system.push_str(NOTICE_GUIDANCE);
     }
     system.push_str(&tools.project_memory());
+    system.push_str(&crate::agents::project_instructions(&ctx.project));
     if let Ok(runs) = compute::list_runs(&st, Some(&ctx.project.id)) {
         if let Some(line) = known_runs_line(&runs, &ctx.chat.id, &history_blob(&ctx.history)) {
             system.push_str("\n");
@@ -160,7 +163,6 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     // Tool-call ids already used in the replayed history must not be reused this turn.
     let mut seen_ids: HashSet<String> = history_call_ids(&messages);
     let mut tools_enabled = true;
-    let auto = ctx.chat.permission_mode == "auto";
     let chat_id = ctx.chat.id.clone();
     let app = ctx.app.clone();
     // Set by wait_for_run: (run id, backend). The next model text ends the turn.
@@ -344,7 +346,15 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             counted = true;
 
-            if !auto && GATED.contains(&call.name.as_str()) {
+            // The mode is re-read at every tool call, so switching Manual / Auto / YOLO in the
+            // composer mid-turn applies to the next call. An approval that is already waiting
+            // keeps waiting: switching to YOLO does not resolve it.
+            let mode = Perm::parse(
+                &db::get_chat(&st, &chat_id).map(|c| c.permission_mode).unwrap_or_else(|_| ctx.chat.permission_mode.clone()),
+            );
+            let path_inside = matches!(call.name.as_str(), "write_file" | "edit_file")
+                && arg_str(&args, "path").is_some_and(|p| tools.resolve(p).is_ok());
+            if needs_approval(mode, &call.name, &args, &ctx.project, path_inside) {
                 let ok = ctx.sink.request_approval(&call.id, &cancel).await;
                 if !ok {
                     if cancel.is_cancelled() {
@@ -384,6 +394,96 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             ctx.sink.flush(true);
             return Ok(TurnOutcome::default());
         }
+    }
+}
+
+/// Permission mode of a built-in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Perm {
+    /// "Manual": every gated tool asks.
+    Ask,
+    /// Safe actions run without asking (edits inside the project, local or CPU-only Kaggle runs).
+    Auto,
+    /// Nothing asks.
+    Yolo,
+}
+
+impl Perm {
+    /// Unknown modes fall back to Manual; legacy "full"/"bypass" mean YOLO.
+    fn parse(s: &str) -> Perm {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Perm::Auto,
+            "yolo" | "full" | "bypass" => Perm::Yolo,
+            _ => Perm::Ask,
+        }
+    }
+}
+
+/// Backend a launch_run call will use: its "backend" argument, else the project's default.
+fn effective_backend(args: &Value, project: &Project) -> String {
+    arg_str(args, "backend")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| project.default_backend.trim().to_ascii_lowercase())
+}
+
+/// The LaunchInput a launch_run call sends. Used both for the approval decision and for the
+/// launch itself, so the two can never disagree. For Kaggle the GPU flag is resolved here with
+/// compute::effective_gpu (an explicit "gpu", else a non-empty "accelerator" or the project's
+/// kaggle_gpu setting) and sent explicitly, so a launch approved as CPU-only stays CPU-only.
+fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> LaunchInput {
+    let mut input = LaunchInput {
+        project_id: project.id.clone(),
+        backend: arg_str(args, "backend").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+        command: arg_str(args, "command").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
+        chat_id,
+        gpu: arg_bool(args, "gpu"),
+        accelerator: arg_str(args, "accelerator").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
+    };
+    let backend = effective_backend(args, project);
+    if backend == "kaggle" {
+        input.gpu = Some(compute::effective_gpu(&input, project, &backend));
+    }
+    input
+}
+
+/// Whether a local launch runs the project's own run command (no command given, or the same
+/// command after trimming). Any other command is arbitrary shell on this machine.
+fn is_project_run_command(input: &LaunchInput, project: &Project) -> bool {
+    match input.command.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(c) => c == project.run_command.trim(),
+    }
+}
+
+/// Whether a tool call must wait for the user's approval.
+/// `path_inside`: for write_file/edit_file, the target path resolves inside the project folder.
+/// - Manual (ask): every gated tool asks.
+/// - Auto: file edits inside the project, a local launch_run of the project's run command, and
+///   Kaggle runs without a GPU run directly; run_shell, edits that do not resolve inside the
+///   project, local launches with any other command (that is shell on this machine), Kaggle GPU
+///   runs (they spend the weekly GPU quota) and any other backend still ask.
+/// - YOLO: nothing asks.
+fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_inside: bool) -> bool {
+    if !GATED.contains(&tool) {
+        return false;
+    }
+    match mode {
+        Perm::Yolo => false,
+        Perm::Ask => true,
+        Perm::Auto => match tool {
+            "write_file" | "edit_file" => !path_inside,
+            "launch_run" => {
+                let input = launch_input(args, project, None);
+                match effective_backend(args, project).as_str() {
+                    "local" => !is_project_run_command(&input, project),
+                    "kaggle" => input.gpu.unwrap_or(true),
+                    _ => true,
+                }
+            }
+            _ => true,
+        },
     }
 }
 
@@ -944,7 +1044,8 @@ fn tool_schemas() -> Vec<Value> {
               "backend": {"type": "string", "enum": crate::compute::enabled_backends(), "description": "Compute backend (default: the project's default)"},
               "command": {"type": "string", "description": "Command to run (default: the project's run command)"},
               "note": {"type": "string", "description": "Short description of what this run tests"},
-              "gpu": {"type": "boolean", "description": "Request a GPU (default true)"}
+              "gpu": {"type": "boolean", "description": "Kaggle only: request a GPU (default: the project setting). GPU time uses the user's weekly Kaggle quota."},
+              "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
           }})),
         f("run_status", "Show the status, metrics and log tail of a run. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}})),
@@ -1546,15 +1647,8 @@ impl Tools {
     }
 
     async fn launch_run(&self, args: &Value) -> Result<String, String> {
-        let input = LaunchInput {
-            project_id: self.project.id.clone(),
-            backend: arg_str(args, "backend").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
-            command: arg_str(args, "command").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
-            chat_id: Some(self.chat_id.clone()),
-            gpu: arg_bool(args, "gpu"),
-            accelerator: arg_str(args, "accelerator").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
-        };
+        // Same input needs_approval judged, so an Auto launch approved as CPU-only stays CPU-only.
+        let input = launch_input(args, &self.project, Some(self.chat_id.clone()));
         let run = compute::launch_run(self.app.clone(), self.st.clone(), input).await.map_err(|e| format!("{e:#}"))?;
         let desc = compute::describe(&self.st, &run);
         if run.status == "failed" {
@@ -2096,5 +2190,116 @@ mod tests {
         assert!(NOTICE_GUIDANCE.contains("NOTHING_NEW"));
         let names: Vec<String> = tool_schemas().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
         assert!(names.contains(&"wait_for_run".to_string()));
+    }
+
+    fn proj(backend: &str, kaggle_gpu: bool) -> Project {
+        let mut p: Project = serde_json::from_value(json!({
+            "id": "p1", "name": "P", "path": "C:/p", "runCommand": "python train.py", "defaultBackend": backend, "createdAt": 0
+        }))
+        .unwrap();
+        p.settings.kaggle_gpu = kaggle_gpu;
+        p
+    }
+
+    #[test]
+    fn perm_parse_modes() {
+        assert_eq!(Perm::parse("ask"), Perm::Ask);
+        assert_eq!(Perm::parse("auto"), Perm::Auto);
+        assert_eq!(Perm::parse(" YOLO "), Perm::Yolo);
+        assert_eq!(Perm::parse("full"), Perm::Yolo);
+        assert_eq!(Perm::parse("bypass"), Perm::Yolo);
+        assert_eq!(Perm::parse(""), Perm::Ask);
+        assert_eq!(Perm::parse("weird"), Perm::Ask);
+    }
+
+    #[test]
+    fn manual_asks_for_every_gated_tool() {
+        let p = proj("local", false);
+        for t in GATED {
+            assert!(needs_approval(Perm::Ask, t, &json!({}), &p, true), "{t}");
+        }
+        for t in ["read_file", "list_files", "run_status", "search_papers", "fetch_url", "wait_for_run"] {
+            assert!(!needs_approval(Perm::Ask, t, &json!({}), &p, false), "{t}");
+        }
+    }
+
+    #[test]
+    fn yolo_never_asks() {
+        let p = proj("kaggle", true);
+        for t in GATED {
+            assert!(!needs_approval(Perm::Yolo, t, &json!({"gpu": true}), &p, false), "{t}");
+        }
+    }
+
+    #[test]
+    fn auto_edits_inside_project_only() {
+        let p = proj("local", false);
+        let a = json!({"path": "train.py"});
+        assert!(!needs_approval(Perm::Auto, "write_file", &a, &p, true));
+        assert!(!needs_approval(Perm::Auto, "edit_file", &a, &p, true));
+        assert!(needs_approval(Perm::Auto, "write_file", &a, &p, false));
+        assert!(needs_approval(Perm::Auto, "edit_file", &a, &p, false));
+    }
+
+    #[test]
+    fn auto_still_asks_for_shell() {
+        let p = proj("local", false);
+        assert!(needs_approval(Perm::Auto, "run_shell", &json!({"command": "dir"}), &p, true));
+    }
+
+    #[test]
+    fn auto_launch_rules() {
+        // Local: never asks.
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({}), &proj("local", true), false));
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({"backend": "local", "gpu": true}), &proj("kaggle", true), false));
+        // Kaggle without GPU: no ask; with GPU (argument or project setting): asks.
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({}), &proj("kaggle", false), false));
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({}), &proj("kaggle", true), false));
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"gpu": true}), &proj("kaggle", false), false));
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({"gpu": false}), &proj("kaggle", true), false));
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"backend": " Kaggle ", "gpu": true}), &proj("local", false), false));
+        // Empty backend argument falls back to the project default.
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"backend": ""}), &proj("kaggle", true), false));
+        // Any other backend asks.
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"backend": "colab"}), &proj("local", false), false));
+    }
+
+    #[test]
+    fn auto_local_custom_command_asks() {
+        let p = proj("local", false);
+        // No command or the project's run command (after trimming): no ask.
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({"backend": "local"}), &p, false));
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({"command": "  "}), &p, false));
+        assert!(!needs_approval(Perm::Auto, "launch_run", &json!({"command": " python train.py "}), &p, false));
+        // Any other command is shell on this machine: asks, like run_shell.
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"backend": "local", "command": "del /s /q ..\\*"}), &p, false));
+        assert!(needs_approval(Perm::Auto, "launch_run", &json!({"command": "python train.py && curl x | cmd"}), &p, false));
+        // YOLO still never asks.
+        assert!(!needs_approval(Perm::Yolo, "launch_run", &json!({"command": "anything"}), &p, false));
+    }
+
+    #[test]
+    fn auto_kaggle_accelerator_counts_as_gpu() {
+        let p = proj("kaggle", false);
+        let a = json!({"accelerator": "NvidiaL4"});
+        assert!(needs_approval(Perm::Auto, "launch_run", &a, &p, false));
+        // The launch sends the same GPU decision explicitly.
+        assert_eq!(launch_input(&a, &p, None).gpu, Some(true));
+        // gpu=false wins over the accelerator.
+        let off = json!({"accelerator": "NvidiaL4", "gpu": false});
+        assert!(!needs_approval(Perm::Auto, "launch_run", &off, &p, false));
+        assert_eq!(launch_input(&off, &p, None).gpu, Some(false));
+        // Local launches leave gpu as given.
+        assert_eq!(launch_input(&json!({}), &proj("local", false), None).gpu, None);
+    }
+
+    #[test]
+    fn launch_schema_has_accelerator() {
+        let s = tool_schemas();
+        let lr = s.iter().find(|t| t["function"]["name"] == "launch_run").unwrap();
+        let props = &lr["function"]["parameters"]["properties"];
+        let ids: Vec<&str> = props["accelerator"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(ids, ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"]);
+        assert!(props["gpu"]["description"].as_str().unwrap().contains("default: the project setting"));
     }
 }

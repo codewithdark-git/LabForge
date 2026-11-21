@@ -1,19 +1,22 @@
 // Runs: a filterable list of the project's runs, and a detail pane with a status timeline,
-// metrics and a live log.
+// metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import clsx from "clsx";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
   Ban, Check, Cloud, Copy, Cpu, ExternalLink, FlaskConical, FolderOpen, MessagesSquare, Plus, Search, Square, Trash2, TriangleAlert, X, Zap,
 } from "lucide-react";
-import { api, errText, events, type Backend, type Chat, type MetricPoint, type Run, type RunStatus } from "../lib/api";
+import {
+  api, errText, events, type Backend, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus,
+} from "../lib/api";
 import { useApp } from "../lib/store";
-import { findChat, openChatAnywhere, useChatStatus } from "../lib/status";
+import { acceleratorLabel, findChat, openChatAnywhere, useChatStatus } from "../lib/status";
 import {
   Button, Card, Empty, ErrorNote, Kbd, PageHeader, Skeleton, Tabs, Toggle, formatClock, formatDuration, formatTime, useNow,
 } from "../components/ui";
 import StatusBadge from "../components/StatusBadge";
 import MetricChart from "../components/MetricChart";
+import ResourceChart, { isGpuSample } from "../components/ResourceChart";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
 
@@ -208,9 +211,10 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
       {remoteWaiting ? (
         <div className="flex h-[260px] flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border bg-surface-2/50 px-6 text-center">
           <Cloud className="size-6 text-fg-subtle" aria-hidden />
-          <div className="text-sm font-medium text-fg">Running on Kaggle</div>
+          <div className="text-sm font-medium text-fg">Waiting for Kaggle</div>
           <p className="max-w-md text-xs text-fg-muted">
-            Kaggle sends the log when the notebook finishes, so this stays empty until then.
+            The log streams in here once the notebook starts on Kaggle, which can take a minute or two. If Kaggle does not stream it,
+            the full log arrives when the run finishes.
             {run.chatId
               ? " LabForge will report back in the chat that launched it, with the final metrics."
               : " LabForge picks up the log and metrics automatically; you can close this page."}
@@ -348,6 +352,96 @@ function KaggleQuotaHint() {
   return <QuotaMeter quota={quota} compact />;
 }
 
+/** Kaggle accelerator recorded for the run (handle.accelerator), as a plain label. */
+function runAccelerator(run: Run): string | null {
+  if (run.backend !== "kaggle" || !run.gpu) return null;
+  const a = run.handle?.["accelerator"];
+  return acceleratorLabel(typeof a === "string" && a ? a : null);
+}
+
+const sampleKey = (s: ResourceSample) => `${s.t}:${s.gpuIndex ?? "-"}:${s.source}`;
+
+/** CPU/RAM for CPU runs, GPU activity for Kaggle GPU runs; live via "run://resources". */
+function ResourcesPanel({ run, now }: { run: Run; now: number }) {
+  const [samples, setSamples] = useState<ResourceSample[]>([]);
+  const [summary, setSummary] = useState<ResourceSummary | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  const refetch = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await api.getRunResources(run.id);
+      if (!alive.current) return;
+      setSamples(r.samples ?? []);
+      setSummary(r.summary ?? null);
+      setError(null);
+    } catch (e) {
+      if (alive.current) setError(`Could not read the resource record: ${errText(e)}`);
+    } finally {
+      if (alive.current) setLoaded(true);
+    }
+  }, [run.id]);
+
+  useEffect(() => {
+    alive.current = true;
+    void load();
+    const un = events.onRunResources(({ runId, samples: fresh }) => {
+      if (runId !== run.id) return;
+      // Empty samples = the backend replaced the record ("reload this run").
+      if (!fresh?.length) { void load(); return; }
+      // Kaggle's live log replays from the start on reconnect: dedupe by time + GPU.
+      setSamples((prev) => {
+        const seen = new Set(prev.map(sampleKey));
+        const add = fresh.filter((s) => !seen.has(sampleKey(s)));
+        return add.length ? [...prev, ...add].sort((a, b) => a.t - b.t) : prev;
+      });
+      // The summary (averages, energy) is computed by the backend: refresh it at most every 10 s.
+      if (!refetch.current) refetch.current = setTimeout(() => { refetch.current = null; void load(); }, 10_000);
+    });
+    return () => {
+      alive.current = false;
+      if (refetch.current) clearTimeout(refetch.current);
+      refetch.current = null;
+      un.then((f) => f()).catch(() => { /* already gone */ });
+    };
+  }, [run.id, load]);
+
+  // The full record (Kaggle downloads it at the end) lands when the run finishes.
+  useEffect(() => { if (!isLive(run.status)) void load(); }, [run.status, load]);
+
+  const askedGpu = run.backend === "kaggle" && run.gpu;
+  // Label what the run actually used once samples exist; before that, what it asked for.
+  const hasGpuSamples = samples.some(isGpuSample);
+  const noGpuAssigned = askedGpu && !hasGpuSamples && (samples.length > 0 || summary?.kind === "cpu");
+  const gpu = askedGpu && !noGpuAssigned;
+  return (
+    <Card
+      title={
+        <span className="flex items-center gap-1.5">
+          {gpu ? <Zap className="size-3.5 text-fg-subtle" aria-hidden /> : <Cpu className="size-3.5 text-fg-subtle" aria-hidden />}
+          Resources
+          <span className="font-normal text-fg-subtle">
+            {gpu
+              ? `· ${runAccelerator(run) ?? "Kaggle GPU"}`
+              : noGpuAssigned
+                ? "· Kaggle CPU (no GPU was assigned)"
+                : run.backend === "kaggle" ? "· Kaggle CPU" : "· This PC"}
+          </span>
+        </span>
+      }
+    >
+      <ErrorNote error={error} />
+      {!loaded ? (
+        <Skeleton className="h-[140px] w-full" />
+      ) : (
+        <ResourceChart run={run} samples={samples} summary={summary} accelerator={runAccelerator(run)} now={now} />
+      )}
+    </Card>
+  );
+}
+
 function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void }) {
   const [points, setPoints] = useState<MetricPoint[]>([]);
   const [metricsLoaded, setMetricsLoaded] = useState(false);
@@ -405,7 +499,10 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
                 <RunStatusPill status={run.status} />
                 <span className="inline-flex items-center gap-1"><BackendIcon b={run.backend} className="size-3.5" /> {BACKEND_LABEL[run.backend] ?? run.backend}</span>
-                <span className="inline-flex items-center gap-1">{run.gpu ? <Zap className="size-3.5" aria-hidden /> : <Cpu className="size-3.5" aria-hidden />} {run.gpu ? "GPU" : "CPU only"}</span>
+                <span className="inline-flex items-center gap-1">
+                  {run.gpu ? <Zap className="size-3.5" aria-hidden /> : <Cpu className="size-3.5" aria-hidden />}
+                  {run.gpu ? runAccelerator(run) ?? "GPU" : "CPU only"}
+                </span>
                 {run.exitCode != null && <span className={clsx("tabular", run.exitCode === 0 ? "text-good" : "text-danger")}>exit {run.exitCode}</span>}
                 <CopyId id={run.id} />
               </div>
@@ -436,10 +533,10 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 
           <div className="rounded-lg border border-border bg-surface px-4 py-3">
             <Timeline run={run} now={now} />
-            {(run.chatId || run.backend === "kaggle") && (
+            {(run.chatId || (run.backend === "kaggle" && run.gpu)) && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border pt-2.5">
                 {run.chatId ? <ChatLink chatId={run.chatId} /> : <span className="text-xs text-fg-subtle">Launched by hand</span>}
-                {run.backend === "kaggle" && <KaggleQuotaHint />}
+                {run.backend === "kaggle" && run.gpu && <KaggleQuotaHint />}
               </div>
             )}
           </div>
@@ -480,6 +577,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
             <MetricChart points={points} />
           )}
         </Card>
+        {run.backend !== "colab" && <ResourcesPanel run={run} now={now} />}
         <LogViewer run={run} onOpenExternal={openExternal} />
 
         <div className="flex items-center justify-end gap-2 border-t border-border pt-3">

@@ -212,6 +212,9 @@ pub fn notice_title(n: &Notice) -> String {
             if let Some(d) = dur {
                 t.push_str(&format!(" · {d}"));
             }
+            if let Some(r) = resource_brief(p) {
+                t.push_str(&format!(" · {r}"));
+            }
             t
         }
         "attention" => {
@@ -223,6 +226,83 @@ pub fn notice_title(n: &Notice) -> String {
         }
         "recovered" => format!("Run {rid} reachable again"),
         other => format!("Notice: {other}"),
+    }
+}
+
+fn r_num(r: &Value, k: &str) -> Option<f64> {
+    r.get(k).and_then(|v| v.as_f64()).filter(|f| f.is_finite())
+}
+
+/// "812 MB", "9.1 GB".
+fn fmt_mb(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{} MB", mb.round() as i64)
+    }
+}
+
+fn fmt_wh(wh: f64) -> String {
+    if wh >= 10.0 {
+        format!("{wh:.0} Wh")
+    } else if wh >= 0.1 {
+        format!("{wh:.1} Wh")
+    } else {
+        format!("{wh:.2} Wh")
+    }
+}
+
+/// One line about the compute a run used (payload "resources", a ResourceSummary), e.g.
+/// "GPU 2x Tesla T4: avg 63% util, peak 9.1 GB, avg 58 W, 0.6 Wh" or
+/// "CPU: avg 34%, peak RAM 812 MB". None when nothing was measured.
+pub fn resource_line(p: &Value) -> Option<String> {
+    let r = p.get("resources").filter(|r| r.is_object())?;
+    match r.get("kind").and_then(|k| k.as_str()) {
+        Some("gpu") => {
+            let count = r.get("gpuCount").and_then(|v| v.as_u64()).unwrap_or(1);
+            let name = r.get("gpuName").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let label = match (count, name) {
+                (n, Some(name)) if n > 1 => format!("GPU {n}x {name}"),
+                (_, Some(name)) => format!("GPU {name}"),
+                (n, None) if n > 1 => format!("{n} GPUs"),
+                _ => "GPU".to_string(),
+            };
+            let mut bits = Vec::new();
+            if let Some(u) = r_num(r, "avgGpuUtil") {
+                bits.push(format!("avg {}% util", u.round() as i64));
+            }
+            if let Some(m) = r_num(r, "peakGpuMemMb") {
+                bits.push(format!("peak {}", fmt_mb(m)));
+            }
+            if let Some(w) = r_num(r, "avgPowerW") {
+                bits.push(format!("avg {} W", w.round() as i64));
+            }
+            if let Some(e) = r_num(r, "energyWh") {
+                bits.push(fmt_wh(e));
+            }
+            Some(if bits.is_empty() { label } else { format!("{label}: {}", bits.join(", ")) })
+        }
+        Some("cpu") => {
+            let mut bits = Vec::new();
+            if let Some(c) = r_num(r, "avgCpuPct") {
+                bits.push(format!("avg {}%", c.round() as i64));
+            }
+            if let Some(m) = r_num(r, "peakRamMb") {
+                bits.push(format!("peak RAM {}", fmt_mb(m)));
+            }
+            (!bits.is_empty()).then(|| format!("CPU: {}", bits.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+/// Compact form for a card title: "GPU avg 63%" / "CPU avg 34%".
+fn resource_brief(p: &Value) -> Option<String> {
+    let r = p.get("resources").filter(|r| r.is_object())?;
+    match r.get("kind").and_then(|k| k.as_str()) {
+        Some("gpu") => r_num(r, "avgGpuUtil").map(|u| format!("GPU avg {}%", u.round() as i64)),
+        Some("cpu") => r_num(r, "avgCpuPct").map(|c| format!("CPU avg {}%", c.round() as i64)),
+        _ => None,
     }
 }
 
@@ -288,6 +368,13 @@ fn notice_facts(n: &Notice) -> String {
     }
     if let Some(u) = p_str(p, "externalUrl") {
         out.push_str(&format!("url: {u}\n"));
+    }
+    if let Some(r) = resource_line(p) {
+        match p_str(p, "accelerator") {
+            Some(a) => out.push_str(&format!("compute used: {r} (Kaggle accelerator {a})\n")),
+            None => out.push_str(&format!("compute used: {r}\n")),
+        }
+        known = true;
     }
     for k in ["message", "reason", "error"] {
         if let Some(v) = p_str(p, k) {
@@ -422,6 +509,26 @@ mod tests {
         let n = notice("y", "terminal", json!({"runId": "run_y", "status": "succeeded", "exitCode": 0, "logTail": big}));
         let t = agent_text(&[], &[n]);
         assert!(t.len() < LOG_TAIL_CHARS + 1500);
+    }
+
+    #[test]
+    fn resource_lines() {
+        let gpu = json!({"resources": {"kind": "gpu", "samples": 10, "gpuName": "Tesla T4", "gpuCount": 2,
+            "avgGpuUtil": 63.2, "peakGpuMemMb": 9318.4, "avgPowerW": 58.4, "energyWh": 0.61}});
+        assert_eq!(resource_line(&gpu).unwrap(), "GPU 2x Tesla T4: avg 63% util, peak 9.1 GB, avg 58 W, 0.6 Wh");
+        let cpu = json!({"resources": {"kind": "cpu", "samples": 3, "gpuCount": 0, "avgCpuPct": 34.4, "peakRamMb": 812.0}});
+        assert_eq!(resource_line(&cpu).unwrap(), "CPU: avg 34%, peak RAM 812 MB");
+        assert_eq!(resource_line(&json!({"resources": {"kind": "none", "gpuCount": 0}})), None);
+        assert_eq!(resource_line(&json!({})), None);
+        // Title and facts carry it.
+        let mut p = json!({"runId": "run_r", "status": "succeeded", "exitCode": 0, "metrics": {}, "durationS": 60,
+            "accelerator": "NvidiaTeslaT4"});
+        p["resources"] = gpu["resources"].clone();
+        let n = notice("r", "terminal", p);
+        assert_eq!(notice_title(&n), "Run run_r succeeded · 1m00s · GPU avg 63%");
+        assert!(agent_text(&[], &[n]).contains(
+            "compute used: GPU 2x Tesla T4: avg 63% util, peak 9.1 GB, avg 58 W, 0.6 Wh (Kaggle accelerator NvidiaTeslaT4)"
+        ));
     }
 
     #[test]

@@ -2,22 +2,35 @@
 //!
 //! A run becomes a private Kaggle script kernel `<user>/lf-<run id>`: the shared
 //! runner (assets/lf_runner.py) plus an entry point that unpacks the project
-//! snapshot, which is embedded in the script as base64. Kaggle has no live log
-//! API for script kernels, so the watcher polls `kernels status` and downloads
-//! `kernels output` once the notebook finishes.
+//! snapshot, which is embedded in the script as base64. The watcher polls
+//! `kernels status`; while the notebook is running it also streams the session log
+//! with `kernels logs <ref> --follow` (live log, `::lf::` metrics and `::lf-res::`
+//! resource samples), and downloads `kernels output` once the notebook finishes.
 //!
-//! Files: `<run_dir>/kaggle/{snapshot.zip, push/, cfg/, output/}`. The CLI always
+//! GPU runs set `enable_gpu` and the accelerator (run.handle["accelerator"], chosen by
+//! compute::effective_accelerator at launch): `--accelerator <id>` on push, plus
+//! `machine_shape` in kernel-metadata.json for CLIs without the flag.
+//!
+//! Live log dedupe: the stream replays from the start on every reconnect, so the number
+//! of stdout lines already handled is kept in `kaggle/live.json` (survives restarts)
+//! and that many lines are skipped on each new `--follow` process.
+//!
+//! Files: `<run_dir>/kaggle/{snapshot.zip, push/, cfg/, output/, live.json}`. The CLI always
 //! gets credentials through the environment with `KAGGLE_CONFIG_DIR` pointing at
 //! `kaggle/cfg`, so the user's `~/.kaggle` is never touched.
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use base64::Engine;
 use tauri::AppHandle;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::compute::resources::{self, ResourceSample};
 use crate::compute::{self, Run, RunPatch};
 use crate::db::Project;
 use crate::kaggle_auth;
@@ -30,9 +43,25 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(90);
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const QUEUED_NOTE: &str = "Queued on Kaggle — logs arrive when the notebook finishes";
-const RUNNING_NOTE: &str = "Running on Kaggle — logs arrive when the notebook finishes";
+const QUEUED_NOTE: &str = "Queued on Kaggle — waiting for a machine";
+const RUNNING_NOTE: &str = "Running on Kaggle";
+/// Notes written by earlier versions; still ours to replace.
+const LEGACY_NOTES: &[&str] = &[
+    "Queued on Kaggle — logs arrive when the notebook finishes",
+    "Running on Kaggle — logs arrive when the notebook finishes",
+];
 const STATUS_FAIL_NOTE: &str = "Kaggle status check is failing";
+/// Live log: consecutive `--follow` attempts without new lines before giving up.
+const LIVE_MAX_FAILURES: u32 = 3;
+/// Live log: retry interval while Kaggle still reports the run as queued. Such attempts
+/// never count toward LIVE_MAX_FAILURES, so a long queue cannot disable the live log.
+const LIVE_QUEUED_RETRY: Duration = Duration::from_secs(30);
+/// Live log: notebook lines remembered to line the final download up with the live view.
+const LIVE_TAIL_MAX: usize = 40;
+/// Live log: pending lines are written at least this often.
+const LIVE_FLUSH_EVERY: Duration = Duration::from_millis(700);
+/// Prefix of the runner's resource lines (see assets/lf_runner.py).
+const RES_MARKER: &str = "::lf-res::";
 
 pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
     if !compute::valid_run_id(&run.id) {
@@ -76,19 +105,27 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     std::fs::write(push_dir.join(&code_file), build_script(&snapshot_bytes, &run.command, &run.id))
         .context("could not write the Kaggle script")?;
     drop(snapshot_bytes);
-    let meta = serde_json::json!({
+    // compute::launch_run stored the accelerator (effective_accelerator) in the handle.
+    let accelerator = run
+        .gpu
+        .then(|| compute::run_accelerator(&run).unwrap_or_else(|| compute::DEFAULT_KAGGLE_ACCELERATOR.to_string()));
+    let mut meta = serde_json::json!({
         "id": format!("{user}/{slug}"),
         "title": slug,
         "code_file": code_file,
         "language": "python",
         "kernel_type": "script",
         "is_private": true,
-        "enable_gpu": run.gpu,
+        "enable_gpu": accelerator.is_some(),
+        "enable_tpu": false,
         "enable_internet": true,
         "dataset_sources": [],
         "competition_sources": [],
         "kernel_sources": [],
     });
+    if let Some(a) = &accelerator {
+        meta["machine_shape"] = serde_json::json!(a);
+    }
     std::fs::write(push_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
 
     let env = cli_env(&st, &run.id, &user, &key)?;
@@ -96,10 +133,25 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         &app,
         &st,
         &run.id,
-        &format!("[labforge] pushing {user}/{slug} to Kaggle (GPU {})\n", if run.gpu { "on" } else { "off" }),
+        &format!(
+            "[labforge] pushing {user}/{slug} to Kaggle ({})\n",
+            match &accelerator {
+                Some(a) => format!("GPU {a}"),
+                None => "CPU only".to_string(),
+            }
+        ),
     );
     let push_arg = push_dir.display().to_string();
-    let out = run_cli(&cli, &["kernels", "push", "-p", &push_arg], &env, PUSH_TIMEOUT).await?;
+    let mut args = vec!["kernels", "push", "-p", push_arg.as_str()];
+    if let Some(a) = &accelerator {
+        args.extend(["--accelerator", a.as_str()]);
+    }
+    let mut out = run_cli(&cli, &args, &env, PUSH_TIMEOUT).await?;
+    if accelerator.is_some() && !out.ok && rejects_flag(&out.text, "--accelerator") {
+        // Older CLI: nothing was pushed; machine_shape in the metadata carries the choice.
+        compute::append_log(&app, &st, &run.id, "[labforge] this Kaggle CLI has no --accelerator flag; using machine_shape\n");
+        out = run_cli(&cli, &["kernels", "push", "-p", &push_arg], &env, PUSH_TIMEOUT).await?;
+    }
     let text = out.text.trim().to_string();
     if !text.is_empty() {
         compute::append_log(&app, &st, &run.id, &format!("{text}\n"));
@@ -117,7 +169,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     let updated = compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("queued".into()),
         external_url: Some(format!("https://www.kaggle.com/code/{user}/{slug}")),
-        handle: Some(serde_json::json!({ "user": user, "slug": slug })),
+        handle: Some(merge_handle(&run.handle, serde_json::json!({ "user": user, "slug": slug, "accelerator": accelerator }))),
         note: Some(QUEUED_NOTE.into()),
         ..Default::default()
     })?;
@@ -179,28 +231,51 @@ fn spawn_watcher(app: AppHandle, st: SharedState, run: Run, first_delay: Duratio
 async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay: Duration, tok: &CancellationToken) {
     let mut delay = first_delay;
     let mut failures: u32 = 0;
+    // The live-log follower wakes this loop when its stream ends (often: notebook done).
+    let wake = Arc::new(Notify::new());
+    let mut live: Option<LiveFollower> = None;
     loop {
         tokio::select! {
-            _ = tok.cancelled() => return,
+            _ = tok.cancelled() => {
+                if let Some(l) = live.take() { l.stop().await; }
+                return;
+            }
             _ = tokio::time::sleep(delay) => {}
+            _ = wake.notified() => {}
         }
         let run = match compute::get_run(st, run_id) {
             Ok(r) if !r.is_terminal() => r,
-            _ => return,
+            _ => {
+                if let Some(l) = live.take() {
+                    l.stop().await;
+                }
+                return;
+            }
         };
         match poll_once(app, st, &run).await {
-            Ok(Some((state, failure))) => {
+            Ok((state, failure)) if state.is_terminal() => {
                 report_recovered(app, st, &run, failures);
+                // Stop (and flush) the live stream before the final import reads its count.
+                if let Some(l) = live.take() {
+                    l.stop().await;
+                }
                 finalize(app, st, &run, state, failure, tok).await;
                 if !tok.is_cancelled() {
                     super::quota::refresh_in_background(st);
                 }
                 return;
             }
-            Ok(None) => {
+            Ok((state, _)) => {
                 report_recovered(app, st, &run, failures);
                 failures = 0;
                 delay = POLL_EVERY;
+                // Start as soon as Kaggle knows the run: it may never report "running"
+                // (queued -> complete), and a short run can end within one poll interval.
+                if matches!(state, KState::Queued | KState::Running) && live.is_none() && live_allowed(st, &run.id) {
+                    if let Some((user, slug)) = handle_ref(&run) {
+                        live = Some(LiveFollower::start(app, st, &run.id, format!("{user}/{slug}"), wake.clone(), tok));
+                    }
+                }
             }
             Err(e) => {
                 failures += 1;
@@ -308,8 +383,9 @@ fn redact_secrets(st: &SharedState, text: &str) -> String {
     s.chars().take(600).collect()
 }
 
-/// One status check. Ok(Some) when Kaggle reports a terminal state.
-async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> anyhow::Result<Option<(KState, Option<String>)>> {
+/// One status check: Kaggle's state (and failure message). Non-terminal states are
+/// recorded on the run here ("queued" / "running").
+async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> anyhow::Result<(KState, Option<String>)> {
     let (user, slug) = handle_ref(run).ok_or_else(|| anyhow!("run has no Kaggle handle"))?;
     let (cred_user, key) = kaggle_auth::credentials(st)
         .ok_or_else(|| anyhow!("Kaggle credentials are missing; add them in Settings → Compute to keep tracking this run"))?;
@@ -324,20 +400,376 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> anyhow::Resu
     }
     let state = parse_status(&out.text, &kref).ok_or_else(|| anyhow!("unrecognized Kaggle status: {}", last_line(&out.text)))?;
     if state.is_terminal() {
-        return Ok(Some((state, failure_message(&out.text))));
+        return Ok((state, failure_message(&out.text)));
     }
-    let status = if state == KState::Running { "running" } else { "queued" };
-    let note = if state == KState::Running { RUNNING_NOTE } else { QUEUED_NOTE };
-    let current = run.note.as_deref().unwrap_or("");
-    let note_is_ours = current.is_empty() || current == QUEUED_NOTE || current == RUNNING_NOTE || current.starts_with(STATUS_FAIL_NOTE);
-    if run.status != status || (note_is_ours && current != note) {
+    // Re-read: the live follower may already have marked the run running.
+    let run = compute::get_run(st, &run.id).unwrap_or_else(|_| run.clone());
+    // Never step back from running to queued (Kaggle's status can lag the live log).
+    let running = state == KState::Running || run.status == "running";
+    set_live_status(app, st, &run, running)?;
+    Ok((state, None))
+}
+
+fn note_is_ours(note: Option<&str>) -> bool {
+    let n = note.unwrap_or("");
+    n.is_empty() || n == QUEUED_NOTE || n == RUNNING_NOTE || LEGACY_NOTES.contains(&n) || n.starts_with(STATUS_FAIL_NOTE)
+}
+
+/// Set "queued"/"running" (and our note) when it differs from what is stored.
+fn set_live_status(app: &AppHandle, st: &SharedState, run: &Run, running: bool) -> anyhow::Result<()> {
+    let (status, note) = if running { ("running", RUNNING_NOTE) } else { ("queued", QUEUED_NOTE) };
+    let ours = note_is_ours(run.note.as_deref());
+    if run.status != status || (ours && run.note.as_deref() != Some(note)) {
         compute::update_run(app, st, &run.id, RunPatch {
             status: Some(status.into()),
-            note: note_is_ours.then(|| note.to_string()),
+            note: ours.then(|| note.to_string()),
             ..Default::default()
         })?;
     }
-    Ok(None)
+    Ok(())
+}
+
+// ---------- live log (`kernels logs --follow`) ----------
+
+/// Persisted live-stream progress (`kaggle/live.json`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LiveProgress {
+    /// stdout lines of the follow stream handled so far (the replay skip count).
+    seen: u64,
+    /// Of those, lines that belong to the notebook log (not CLI noise).
+    kernel_lines: u64,
+    /// The last notebook lines shown live (no sampler or blank lines, trailing space
+    /// trimmed); the final import finds them in the downloaded log and appends the rest.
+    tail: Vec<String>,
+    /// Set when streaming stopped for good (unsupported CLI or repeated failures).
+    stopped: bool,
+    /// A note about the live log was written to the run log.
+    noted: bool,
+}
+
+fn live_path(st: &SharedState, run_id: &str) -> PathBuf {
+    compute::run_dir(st, run_id).join("kaggle").join("live.json")
+}
+
+fn load_live(st: &SharedState, run_id: &str) -> LiveProgress {
+    std::fs::read_to_string(live_path(st, run_id)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_live(st: &SharedState, run_id: &str, p: &LiveProgress) {
+    let path = live_path(st, run_id);
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string(p).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+impl LiveProgress {
+    fn note_kernel_line(&mut self, line: &str) {
+        self.kernel_lines += 1;
+        if let Some(l) = tail_key(line) {
+            if self.tail.len() >= LIVE_TAIL_MAX {
+                self.tail.remove(0);
+            }
+            self.tail.push(l);
+        }
+    }
+}
+
+/// How a notebook line is compared between the live stream and the downloaded log.
+fn tail_key(line: &str) -> Option<String> {
+    let l = line.trim_end();
+    (!l.trim().is_empty() && !l.contains(RES_MARKER)).then(|| l.to_string())
+}
+
+fn live_allowed(st: &SharedState, run_id: &str) -> bool {
+    !load_live(st, run_id).stopped
+}
+
+struct LiveFollower {
+    tok: CancellationToken,
+    join: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl LiveFollower {
+    fn start(app: &AppHandle, st: &SharedState, run_id: &str, kref: String, wake: Arc<Notify>, parent: &CancellationToken) -> Self {
+        let tok = parent.child_token();
+        let (app, st, run_id, t) = (app.clone(), st.clone(), run_id.to_string(), tok.clone());
+        let join = tauri::async_runtime::spawn(async move {
+            follow_logs(&app, &st, &run_id, &kref, &wake, &t).await;
+        });
+        LiveFollower { tok, join }
+    }
+
+    /// Stop the stream; returns once pending lines are written.
+    async fn stop(self) {
+        self.tok.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(20), self.join).await;
+    }
+}
+
+enum FollowEnd {
+    Cancelled,
+    /// The CLI cannot stream logs (no `logs` command or no `--follow`).
+    Unsupported(String),
+    Exited { new_lines: u64, ok: bool, error: String },
+}
+
+async fn follow_logs(app: &AppHandle, st: &SharedState, run_id: &str, kref: &str, wake: &Notify, tok: &CancellationToken) {
+    let mut failures: u32 = 0;
+    let mut last_error = String::new();
+    let mut queued_wait = false;
+    loop {
+        if tok.is_cancelled() || compute::get_run(st, run_id).map(|r| r.is_terminal()).unwrap_or(true) {
+            return;
+        }
+        let end = match follow_once(app, st, run_id, kref, tok).await {
+            Ok(e) => e,
+            Err(e) => FollowEnd::Exited { new_lines: 0, ok: false, error: format!("{e:#}") },
+        };
+        // The stream ending usually means the notebook finished: check now.
+        wake.notify_one();
+        match end {
+            FollowEnd::Cancelled => return,
+            FollowEnd::Unsupported(why) => {
+                stop_live(app, st, run_id, &format!("this Kaggle CLI cannot stream logs ({why}); update it with `pip install -U kaggle`"));
+                return;
+            }
+            FollowEnd::Exited { new_lines, ok, error } => {
+                // Live output marks the run "running", so "queued" here means Kaggle has
+                // not started the session yet: an empty stream is expected, not a failure.
+                let queued = compute::get_run(st, run_id).map(|r| r.status == "queued").unwrap_or(false);
+                if new_lines > 0 {
+                    failures = 0;
+                } else if queued {
+                    queued_wait = true;
+                } else {
+                    failures += 1;
+                    if !ok && !error.is_empty() {
+                        last_error = error;
+                    }
+                }
+            }
+        }
+        if failures >= LIVE_MAX_FAILURES {
+            let why = if last_error.is_empty() { "no new output".to_string() } else { last_error.clone() };
+            stop_live(app, st, run_id, &format!("live log stopped after {LIVE_MAX_FAILURES} attempts ({why})"));
+            return;
+        }
+        let backoff = if std::mem::take(&mut queued_wait) { LIVE_QUEUED_RETRY } else { Duration::from_secs(5 * 3u64.pow(failures)) };
+        tokio::select! {
+            _ = tok.cancelled() => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
+/// Give up on live streaming for this run; note it in the run log once.
+fn stop_live(app: &AppHandle, st: &SharedState, run_id: &str, why: &str) {
+    let mut p = load_live(st, run_id);
+    p.stopped = true;
+    let note = !p.noted;
+    p.noted = true;
+    save_live(st, run_id, &p);
+    if note {
+        let why = redact_secrets(st, why);
+        compute::append_log(app, st, run_id, &format!("[labforge] {why}; the full log arrives when the notebook finishes\n"));
+    }
+}
+
+/// One `kernels logs <ref> --follow` process, read line by line until it exits.
+async fn follow_once(app: &AppHandle, st: &SharedState, run_id: &str, kref: &str, tok: &CancellationToken) -> anyhow::Result<FollowEnd> {
+    let (cred_user, key) = kaggle_auth::credentials(st).ok_or_else(|| anyhow!("Kaggle credentials are missing"))?;
+    let cli = kaggle_auth::kaggle_cli_async(st).await.ok_or_else(|| anyhow!("the Kaggle CLI is not installed"))?;
+    let env = cli_env(st, run_id, &cred_user, &key)?;
+    let mut c = proc::command_for(&cli);
+    c.env_remove("KAGGLE_API_TOKEN");
+    c.args(["kernels", "logs", kref, "--follow"])
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = c.spawn().context("could not start the Kaggle CLI")?;
+    let pid = child.id();
+    let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout from the Kaggle CLI"))?;
+    let stderr = child.stderr.take();
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = (&mut e).take(16 * 1024).read_to_end(&mut buf).await;
+            // Keep draining so the CLI never blocks on a full pipe.
+            let _ = tokio::io::copy(&mut e, &mut tokio::io::sink()).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let mut progress = load_live(st, run_id);
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut raw: Vec<u8> = Vec::new();
+    let mut idx: u64 = 0;
+    let mut pending = LiveBatch::default();
+    let mut new_lines: u64 = 0;
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = tok.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            r = tokio::time::timeout(LIVE_FLUSH_EVERY, reader.read_until(b'\n', &mut raw)) => match r {
+                // read_until keeps partial bytes in `raw`, so a timeout loses nothing.
+                Err(_) => pending.flush(app, st, run_id, &progress),
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {
+                    if raw.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    let line = take_line(&mut raw);
+                    idx += 1;
+                    if idx <= progress.seen {
+                        continue; // replayed from an earlier connection
+                    }
+                    progress.seen = idx;
+                    new_lines += 1;
+                    if !is_cli_noise(&line) {
+                        progress.note_kernel_line(&line);
+                        pending.push(&line);
+                    }
+                    if pending.text.len() > 64 * 1024 {
+                        pending.flush(app, st, run_id, &progress);
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+    }
+    // A last line without a newline (stream cut mid-line) is handled like any other.
+    if !cancelled && !raw.is_empty() {
+        let line = take_line(&mut raw);
+        idx += 1;
+        if idx > progress.seen {
+            progress.seen = idx;
+            new_lines += 1;
+            if !is_cli_noise(&line) {
+                progress.note_kernel_line(&line);
+                pending.push(&line);
+            }
+        }
+    }
+    pending.flush(app, st, run_id, &progress);
+    if cancelled {
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
+        }
+        let _ = child.kill().await;
+        err_task.abort();
+        return Ok(FollowEnd::Cancelled);
+    }
+    let ok = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(|r| r.ok()).map(|s| s.success()).unwrap_or(false);
+    let err_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    if !ok && (rejects_flag(&err_text, "--follow") || (err_text.contains("invalid choice") && err_text.contains("'logs'"))) {
+        return Ok(FollowEnd::Unsupported(last_line(&err_text)));
+    }
+    Ok(FollowEnd::Exited { new_lines, ok, error: if ok { String::new() } else { last_line(&err_text) } })
+}
+
+/// Bytes of one line (newline and trailing CR removed), lossily decoded; clears `raw`.
+fn take_line(raw: &mut Vec<u8>) -> String {
+    let mut end = raw.len();
+    while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let s = String::from_utf8_lossy(&raw[..end]).into_owned();
+    raw.clear();
+    s
+}
+
+/// Lines the Kaggle CLI itself prints on stdout (not part of the notebook log).
+fn is_cli_noise(line: &str) -> bool {
+    line.starts_with("Warning: Looks like you're using an outdated") || line.starts_with("Warning: Your Kaggle API key is readable")
+}
+
+/// Lines waiting to be written: log text and resource samples.
+#[derive(Default)]
+struct LiveBatch {
+    text: String,
+    samples: Vec<ResourceSample>,
+    marked_running: bool,
+}
+
+impl LiveBatch {
+    fn push(&mut self, line: &str) {
+        match parse_res_line(line) {
+            Some(mut s) => self.samples.append(&mut s),
+            None if line.contains(RES_MARKER) => {} // malformed sampler line: not for the log
+            None => {
+                self.text.push_str(line);
+                self.text.push('\n');
+            }
+        }
+    }
+
+    fn flush(&mut self, app: &AppHandle, st: &SharedState, run_id: &str, progress: &LiveProgress) {
+        let had_output = !self.text.is_empty() || !self.samples.is_empty();
+        if !self.text.is_empty() {
+            compute::append_log(app, st, run_id, &std::mem::take(&mut self.text));
+        }
+        if !self.samples.is_empty() {
+            resources::append_samples(app, st, run_id, &std::mem::take(&mut self.samples));
+        }
+        // Keep the stop flags another writer may have set.
+        let stored = load_live(st, run_id);
+        if stored.seen != progress.seen || stored.kernel_lines != progress.kernel_lines || stored.tail != progress.tail {
+            save_live(st, run_id, &LiveProgress {
+                seen: progress.seen,
+                kernel_lines: progress.kernel_lines,
+                tail: progress.tail.clone(),
+                ..stored
+            });
+        }
+        // Output from the session proves it is running, whatever the status poll says.
+        if had_output && !self.marked_running {
+            if let Ok(r) = compute::get_run(st, run_id) {
+                if r.status == "queued" {
+                    let _ = set_live_status(app, st, &r, true);
+                }
+                self.marked_running = r.status == "queued" || r.status == "running";
+            }
+        }
+    }
+}
+
+/// `::lf-res:: [ {..}, .. ]` (or a single object) -> samples; None if not such a line.
+fn parse_res_line(line: &str) -> Option<Vec<ResourceSample>> {
+    let i = line.find(RES_MARKER)?;
+    let v: serde_json::Value = serde_json::from_str(line[i + RES_MARKER.len()..].trim()).ok()?;
+    let items = match v {
+        serde_json::Value::Array(a) => a,
+        o @ serde_json::Value::Object(_) => vec![o],
+        _ => return None,
+    };
+    Some(items.into_iter().filter_map(|x| serde_json::from_value::<ResourceSample>(x).ok()).map(with_source).collect())
+}
+
+/// Everything this backend imports ran on Kaggle; the contract's source is "local" | "kaggle".
+fn with_source(mut s: ResourceSample) -> ResourceSample {
+    s.source = "kaggle".into();
+    s
+}
+
+/// The runner's `lf_out/resources.jsonl` (one sample per line; bad lines skipped).
+fn parse_resource_file(text: &str) -> Vec<ResourceSample> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str::<ResourceSample>(l).ok())
+        .filter(|s| s.t > 0)
+        .map(with_source)
+        .collect()
 }
 
 async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, failure: Option<String>, tok: &CancellationToken) {
@@ -371,6 +803,14 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     import_logs(app, st, run, &out_dir, &slug, receipt.is_some(), &kdir);
+    // The runner's full 5 s sample file supersedes the coarser live samples. Done before
+    // the terminal update so the run's notice carries the resource summary.
+    if let Ok(text) = std::fs::read_to_string(lf_out.join("resources.jsonl")) {
+        let samples = parse_resource_file(&text);
+        if !samples.is_empty() {
+            resources::replace_samples(app, st, &run.id, &samples);
+        }
+    }
 
     let exit_code = receipt.as_ref().and_then(|r| r.get("exit_code")).and_then(|c| c.as_i64());
     let runner_cancelled = receipt.as_ref().and_then(|r| r.get("cancelled")).and_then(|c| c.as_bool()).unwrap_or(false);
@@ -394,8 +834,8 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
     if let Some(e) = &download_err {
         compute::append_log(app, st, &run.id, &format!("\n[labforge] could not download Kaggle output: {e}\n"));
     }
-    // Kaggle never reports "running" to us (queued → complete), so take the real
-    // on-Kaggle start/end from the runner's receipts; queue time is excluded.
+    // The runner's receipts give the real on-Kaggle start/end (status polling only sees
+    // "running" to within a poll interval, if at all); queue time is excluded.
     let started_receipt = std::fs::read_to_string(lf_out.join("started"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
@@ -460,14 +900,51 @@ async fn download_output(st: &SharedState, run: &Run, user: &str, slug: &str, ou
     Ok(())
 }
 
-/// Append the remote log once (guarded by a marker file).
+/// Append the remote log once (guarded by a marker file). When the live stream already
+/// showed the notebook log, the last lines it showed are found in the downloaded log by
+/// content and only what follows is added; if they cannot be found, the whole runner log
+/// is added under a separator. Either way, where the full log was saved is noted.
 fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slug: &str, has_receipt: bool, kdir: &Path) {
     let marker = kdir.join("logs_imported");
     if marker.exists() {
         return;
     }
-    let runner_log = std::fs::read(out_dir.join("lf_out").join("run.log")).ok();
-    let kernel_log = find_kernel_log(out_dir, slug).and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_kernel_log(&t));
+    let runner_log_path = out_dir.join("lf_out").join("run.log");
+    let kernel_log_path = find_kernel_log(out_dir, slug);
+    let live = load_live(st, &run.id);
+    if !live.tail.is_empty() {
+        let lines = kernel_log_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| kernel_log_lines(&t));
+        match lines.as_ref().and_then(|l| resume_after(l, &live.tail, live.kernel_lines).map(|i| (l, i))) {
+            Some((l, i)) => {
+                let rest = lines_from(l, i);
+                if !rest.is_empty() {
+                    compute::append_log(app, st, &run.id, &rest);
+                }
+            }
+            None => {
+                let full = std::fs::read(&runner_log_path)
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .or_else(|| lines.as_ref().map(|l| lines_from(l, 0)))
+                    .filter(|t| !t.trim().is_empty());
+                if let Some(text) = full {
+                    compute::append_log(app, st, &run.id, "\n[labforge] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
+                    compute::append_log(app, st, &run.id, &text);
+                    if !text.ends_with('\n') {
+                        compute::append_log(app, st, &run.id, "\n");
+                    }
+                }
+            }
+        }
+        let full = if runner_log_path.is_file() { Some(runner_log_path) } else { kernel_log_path };
+        if let Some(p) = full {
+            compute::append_log(app, st, &run.id, &format!("[labforge] full Kaggle log downloaded to {}\n", p.display()));
+        }
+        let _ = std::fs::write(marker, "");
+        return;
+    }
+    let runner_log = std::fs::read(&runner_log_path).ok();
+    let kernel_log = kernel_log_path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| strip_res_lines(&parse_kernel_log(&t)));
     if let Some(bytes) = &runner_log {
         compute::append_log(app, st, &run.id, "\n[labforge] ---- Kaggle run log ----\n");
         compute::append_log(app, st, &run.id, &String::from_utf8_lossy(bytes));
@@ -505,7 +982,87 @@ fn parse_kernel_log(text: &str) -> String {
     }
 }
 
+/// The kernel log as `kernels logs --follow` prints it: each event's data, with a
+/// newline added when it has none, split into lines (so counts match the stream).
+fn kernel_log_lines(text: &str) -> Vec<String> {
+    let joined = match serde_json::from_str::<Vec<serde_json::Value>>(text.trim()) {
+        Ok(items) => {
+            let mut s = String::new();
+            for d in items.iter().filter_map(|i| i.get("data").and_then(|d| d.as_str())) {
+                s.push_str(d);
+                if !d.ends_with('\n') {
+                    s.push('\n');
+                }
+            }
+            s
+        }
+        Err(_) => text.to_string(),
+    };
+    joined.lines().map(str::to_string).collect()
+}
+
+/// Index in `lines` just after the live view's last shown line, found by content: the
+/// longest remembered suffix (all of `tail`, else its last 3 lines) that occurs as
+/// consecutive comparable lines. With several matches (repeated output), the one ending
+/// nearest the live line count `hint` wins. None when the tail cannot be found.
+fn resume_after(lines: &[String], tail: &[String], hint: u64) -> Option<usize> {
+    let keyed: Vec<(usize, String)> = lines.iter().enumerate().filter_map(|(i, l)| tail_key(l).map(|k| (i, k))).collect();
+    let mut sizes = vec![tail.len()];
+    if tail.len() > 3 {
+        sizes.push(3);
+    }
+    for k in sizes.into_iter().filter(|k| *k > 0) {
+        let needle = &tail[tail.len() - k..];
+        let best = keyed
+            .windows(k)
+            .filter(|w| w.iter().map(|(_, l)| l).eq(needle.iter()))
+            .map(|w| w[k - 1].0 + 1)
+            .min_by_key(|end| (*end as i64 - hint as i64).abs());
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+/// Lines from index `from` on, without sampler lines, newline-terminated.
+fn lines_from(lines: &[String], from: usize) -> String {
+    let mut out = String::new();
+    for l in lines.iter().skip(from) {
+        if !l.contains(RES_MARKER) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn strip_res_lines(text: &str) -> String {
+    if !text.contains(RES_MARKER) {
+        return text.to_string();
+    }
+    text.split_inclusive('\n').filter(|l| !l.contains(RES_MARKER)).collect()
+}
+
 // ---------- helpers ----------
+
+/// `base` (an object) with `extra`'s non-null fields set on top.
+fn merge_handle(base: &serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    let mut h = base.as_object().cloned().unwrap_or_default();
+    if let serde_json::Value::Object(e) = extra {
+        for (k, v) in e {
+            if !v.is_null() {
+                h.insert(k, v);
+            }
+        }
+    }
+    serde_json::Value::Object(h)
+}
+
+/// argparse's rejection of an unknown option.
+fn rejects_flag(text: &str, flag: &str) -> bool {
+    text.lines().any(|l| l.contains("unrecognized arguments") && l.contains(flag))
+}
 
 pub(crate) fn slug_for(run_id: &str) -> String {
     format!("lf-{}", run_id.to_lowercase().replace('_', "-"))
@@ -671,6 +1228,100 @@ mod tests {
         let s = build_script(b"PK", "python train.py && echo \"ok\"", "run_abc");
         assert!(!s.contains("os.environ[\"LF_SNAPSHOT\"]"));
         assert!(s.contains("lf_run(snap, \"/kaggle/working/lf_out\", \"python train.py && echo \\\"ok\\\"\", 'run_abc', workdir)"));
+    }
+
+    #[test]
+    fn running_status_is_recognized() {
+        let k = "someuser/lf-run-abc";
+        assert_eq!(parse_status("someuser/lf-run-abc has status \"KernelWorkerStatus.RUNNING\"", k), Some(KState::Running));
+        assert_eq!(parse_status("someuser/lf-run-abc has status \"KernelWorkerStatus.NEW_SCRIPT\"", k), Some(KState::Queued));
+        assert!(note_is_ours(Some("Running on Kaggle — logs arrive when the notebook finishes")));
+        assert!(note_is_ours(None));
+        assert!(!note_is_ours(Some("my own note")));
+    }
+
+    #[test]
+    fn res_lines() {
+        let l = r#"::lf-res:: [{"t":1795241686759,"source":"kaggle","gpuIndex":0,"gpuName":"Tesla T4","gpuUtil":87.0,"gpuMemMb":9123.0,"gpuMemTotalMb":15360.0,"powerW":61.5,"tempC":70.0},{"t":1795241686759,"gpuIndex":1,"gpuUtil":null}]"#;
+        let v = parse_res_line(l).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].gpu_util, Some(87.0));
+        assert_eq!(v[1].source, "kaggle");
+        assert_eq!(v[1].gpu_index, Some(1));
+        assert_eq!(parse_res_line("plain output"), None);
+        assert_eq!(parse_res_line(r#"::lf-res:: {"t":5,"cpuPct":12.5,"ramMb":800}"#).unwrap()[0].cpu_pct, Some(12.5));
+        // Malformed sampler lines never reach the run log.
+        let mut b = LiveBatch::default();
+        b.push("::lf-res:: [broken");
+        b.push(l);
+        b.push("epoch 1");
+        assert_eq!(b.text, "epoch 1\n");
+        assert_eq!(b.samples.len(), 2);
+    }
+
+    #[test]
+    fn resource_file() {
+        let t = "{\"t\":10,\"source\":\"kaggle\",\"cpuPct\":5}\nnot json\n{\"t\":0,\"cpuPct\":1}\n{\"t\":20,\"gpuIndex\":0,\"gpuUtil\":3}\n";
+        let v = parse_resource_file(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].source, "kaggle");
+        let v = parse_resource_file("{\"t\":5,\"source\":\"colab\",\"cpuPct\":1}\n");
+        assert_eq!(v[0].source, "kaggle");
+    }
+
+    #[test]
+    fn live_import_skips_seen_lines() {
+        // Events without a trailing newline get one, as the CLI prints them.
+        let t = r#"[{"stream_name":"stdout","time":1.0,"data":"a\n"},{"stream_name":"stdout","time":2.0,"data":"b"},{"stream_name":"stdout","time":3.0,"data":"::lf-res:: []\nc\nd\n"}]"#;
+        let lines = kernel_log_lines(t);
+        assert_eq!(lines, vec!["a", "b", "::lf-res:: []", "c", "d"]);
+        let tail = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Counts may disagree (CLI banner lines, split events); content still lines up.
+        assert_eq!(resume_after(&lines, &tail(&["a", "b"]), 9).map(|i| lines_from(&lines, i)).as_deref(), Some("c\nd\n"));
+        assert_eq!(resume_after(&lines, &tail(&["c", "d"]), 0).map(|i| lines_from(&lines, i)).as_deref(), Some(""));
+        assert_eq!(resume_after(&lines, &tail(&["zz"]), 2), None);
+        assert_eq!(strip_res_lines("x\n::lf-res:: []\ny\n"), "x\ny\n");
+    }
+
+    #[test]
+    fn live_import_repeated_and_partial_tail() {
+        let lines: Vec<String> = ["step", "step", "step", "done", "exit 0"].iter().map(|s| s.to_string()).collect();
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Repeated output: the match nearest the live line count wins.
+        assert_eq!(resume_after(&lines, &t(&["step"]), 1), Some(1));
+        assert_eq!(resume_after(&lines, &t(&["step"]), 3), Some(3));
+        // A first tail line that the download split differently still matches on the last 3.
+        assert_eq!(resume_after(&lines, &t(&["st", "step", "step", "step"]), 0), Some(3));
+        let mut p = LiveProgress::default();
+        for l in ["a ", "", "::lf-res:: []", "b"] {
+            p.note_kernel_line(l);
+        }
+        assert_eq!((p.kernel_lines, p.tail), (4, t(&["a", "b"])));
+    }
+
+    #[test]
+    fn line_splitting_and_noise() {
+        let mut raw = b"epoch 1\r\n".to_vec();
+        assert_eq!(take_line(&mut raw), "epoch 1");
+        assert!(raw.is_empty());
+        let mut raw = vec![0xff, b'x', b'\n'];
+        assert_eq!(take_line(&mut raw), "\u{fffd}x");
+        assert!(is_cli_noise("Warning: Looks like you're using an outdated API Version, please consider updating"));
+        assert!(!is_cli_noise("loss 1.2"));
+    }
+
+    #[test]
+    fn handle_and_flags() {
+        let h = merge_handle(&serde_json::json!({"accelerator": "NvidiaL4", "outages": 1}), serde_json::json!({"user": "u", "slug": "s", "accelerator": null}));
+        assert_eq!(h, serde_json::json!({"accelerator": "NvidiaL4", "outages": 1, "user": "u", "slug": "s"}));
+        let h = merge_handle(&serde_json::json!(null), serde_json::json!({"accelerator": "NvidiaTeslaT4"}));
+        assert_eq!(h["accelerator"], "NvidiaTeslaT4");
+        assert!(rejects_flag("usage: kaggle ...\nkaggle: error: unrecognized arguments: --accelerator NvidiaL4", "--accelerator"));
+        assert!(!rejects_flag("kaggle: error: unrecognized arguments: -o", "--accelerator"));
+        let p = LiveProgress { seen: 3, kernel_lines: 2, tail: vec!["x".into()], stopped: true, noted: false };
+        let back: LiveProgress = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(serde_json::from_str::<LiveProgress>("{}").unwrap(), LiveProgress::default());
     }
 
     #[test]

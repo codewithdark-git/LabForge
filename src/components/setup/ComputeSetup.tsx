@@ -19,6 +19,11 @@ export default function ComputeSetup({
   );
 }
 
+/** Settings → Kaggle account: credentials, CLI and the live weekly GPU quota (app-wide, not per project). */
+export function KaggleAccount() {
+  return <KaggleCard />;
+}
+
 function CardTitle({ icon, children }: { icon: ReactNode; children: ReactNode }) {
   return <span className="flex items-center gap-2">{icon}{children}</span>;
 }
@@ -213,7 +218,7 @@ function QuotaSection() {
     <div className="space-y-2 border-t border-border pt-3">
       <div className="flex items-center gap-2">
         <Gauge className="size-4 text-fg-muted" aria-hidden />
-        <span className="text-sm text-fg">Weekly GPU quota</span>
+        <span className="text-sm text-fg">Weekly GPU time</span>
         <Button size="sm" variant="ghost" className="ml-auto" onClick={() => void refresh()} loading={refreshing} disabled={loading} aria-label="Refresh the Kaggle GPU quota">
           {!refreshing && <RefreshCw className="size-3.5" />} {refreshing ? "Asking Kaggle…" : "Refresh"}
         </Button>
@@ -358,8 +363,9 @@ function KaggleCard({ onChange }: { onChange?: () => void }) {
       ) : (
         <div className="space-y-4">
           <p className="text-xs text-fg-muted">
-            Free GPUs (T4 ×2 or P100, about 30 h/week). LabForge pushes your project as a private Kaggle notebook and collects the logs
-            when it finishes. GPU access requires a{" "}
+            Free cloud GPUs (2 × T4 or L4, about 30 h a week). LabForge runs your project as a private notebook in your Kaggle account
+            and streams its log and GPU activity back. One account serves every project; each project chooses GPU or CPU in its own
+            settings. GPU access needs a{" "}
             <ExtLink href="https://www.kaggle.com/settings">phone-verified Kaggle account</ExtLink>.
           </p>
 

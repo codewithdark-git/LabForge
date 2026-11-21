@@ -5,10 +5,11 @@
 //! concurrently and appended to the run log in ~200 ms batches (whole lines, so
 //! `::lf::` metric lines are never split). Receipts in the run dir follow the
 //! runner protocol: `started`, then `exit.json` written atomically.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -18,7 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::compute::{self, Run, RunPatch};
+use crate::compute::{self, resources, Run, RunPatch};
 use crate::db::{self, Project};
 use crate::proc;
 use crate::state::SharedState;
@@ -32,6 +33,8 @@ const FLUSH_EVERY: Duration = Duration::from_millis(200);
 const PARTIAL_LINE_AFTER: Duration = Duration::from_secs(1);
 /// After the main process exits, wait this long for pipes held by grandchildren.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Resource sampling interval for the run's process tree.
+const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 
 pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
     let cwd = PathBuf::from(&project.path);
@@ -216,6 +219,7 @@ fn supervise(
     rx: OutputRx,
     readers: Vec<tauri::async_runtime::JoinHandle<()>>,
 ) {
+    let stop_sampler = spawn_resource_sampler(app.clone(), st.clone(), run_id.clone(), pid);
     let stop_batcher = CancellationToken::new();
     let batcher = tauri::async_runtime::spawn(batch_logs(app.clone(), st.clone(), run_id.clone(), rx, stop_batcher.clone()));
     tauri::async_runtime::spawn(async move {
@@ -229,6 +233,7 @@ fn supervise(
                 child.wait().await.ok()
             }
         };
+        stop_sampler.store(true, Ordering::SeqCst);
         let mut batcher = batcher;
         if tokio::time::timeout(DRAIN_GRACE, &mut batcher).await.is_err() {
             // A background grandchild still holds the pipes; stop reading.
@@ -270,6 +275,115 @@ fn supervise(
         });
         st.run_watchers.lock().unwrap().remove(&run_id);
     });
+}
+
+// ---------- resource sampling (this run's process tree only) ----------
+
+/// Sample CPU and RAM of `root_pid` and its descendants every SAMPLE_EVERY on a
+/// dedicated thread, appending to the run's resources.jsonl, until the returned flag is
+/// set. CPU is a percent of the whole machine; RAM is the tree's resident memory. GPUs
+/// are not sampled for local runs (Windows does not attribute GPU load to processes
+/// reliably), so a local run reports only what it is known to use: CPU and RAM.
+fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_pid: u32) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    if root_pid == 0 {
+        return stop;
+    }
+    let flag = stop.clone();
+    let spawned = std::thread::Builder::new().name(format!("lf-res-{run_id}")).spawn(move || {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let kind = ProcessRefreshKind::new().with_cpu().with_memory();
+        let mut sys = System::new();
+        let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1) as f64;
+        // CPU usage is a delta: the first refresh only sets the baseline.
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        loop {
+            // Sleep in short steps so the thread ends promptly with the run.
+            let until = Instant::now() + SAMPLE_EVERY;
+            while Instant::now() < until {
+                if flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            let procs: Vec<ProcInfo> = sys
+                .processes()
+                .iter()
+                .map(|(pid, p)| ProcInfo {
+                    pid: pid.as_u32(),
+                    parent: p.parent().map(Pid::as_u32),
+                    start: p.start_time(),
+                    cpu: p.cpu_usage() as f64,
+                    mem: p.memory(),
+                })
+                .collect();
+            let tree = process_tree(&procs, root_pid);
+            if tree.is_empty() {
+                continue; // root gone; the waiter stops us shortly
+            }
+            let (cpu, mem) = tree.iter().fold((0.0, 0u64), |(c, m), p| (c + p.cpu, m + p.mem));
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let sample = resources::ResourceSample {
+                t: db::now_ms(),
+                source: "local".into(),
+                cpu_pct: Some(round1((cpu / ncpu).clamp(0.0, 100.0))),
+                ram_mb: Some(round1(mem as f64 / 1_048_576.0)),
+                ..Default::default()
+            };
+            resources::append_samples(&app, &st, &run_id, &[sample]);
+        }
+    });
+    if spawned.is_err() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    stop
+}
+
+#[derive(Debug, Clone)]
+struct ProcInfo {
+    pid: u32,
+    parent: Option<u32>,
+    /// Start time, seconds since the epoch (guards against reused parent pids).
+    start: u64,
+    cpu: f64,
+    mem: u64,
+}
+
+/// `root` and all its descendants. A child that started before its parent is not
+/// counted (its parent pid was reused).
+fn process_tree(procs: &[ProcInfo], root: u32) -> Vec<&ProcInfo> {
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    let Some(r) = by_pid.get(&root) else { return Vec::new() };
+    let mut children: HashMap<u32, Vec<&ProcInfo>> = HashMap::new();
+    for p in procs {
+        if let Some(pp) = p.parent {
+            if pp != p.pid {
+                children.entry(pp).or_default().push(p);
+            }
+        }
+    }
+    let mut out = vec![*r];
+    let mut seen: HashSet<u32> = HashSet::from([root]);
+    let mut i = 0;
+    while i < out.len() {
+        let cur = out[i];
+        if let Some(kids) = children.get(&cur.pid) {
+            for k in kids {
+                if k.start + 1 >= cur.start && seen.insert(k.pid) {
+                    out.push(k);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
 }
 
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
@@ -491,6 +605,29 @@ mod tests {
         b.truncate(2); // "h" + first byte of "é"
         assert_eq!(take_utf8(&mut b), "h");
         assert_eq!(b, vec![full[1]]);
+    }
+
+    fn pi(pid: u32, parent: Option<u32>, start: u64, cpu: f64) -> ProcInfo {
+        ProcInfo { pid, parent, start, cpu, mem: 100 }
+    }
+
+    #[test]
+    fn tree_includes_descendants_only() {
+        let procs = vec![
+            pi(1, None, 0, 1.0),
+            pi(10, Some(1), 100, 5.0),   // root (cmd.exe)
+            pi(11, Some(10), 101, 50.0), // python
+            pi(12, Some(11), 102, 25.0), // dataloader worker
+            pi(13, Some(1), 103, 99.0),  // unrelated
+            pi(14, Some(11), 50, 7.0),   // older than its "parent": pid reuse
+        ];
+        let mut got: Vec<u32> = process_tree(&procs, 10).iter().map(|p| p.pid).collect();
+        got.sort();
+        assert_eq!(got, vec![10, 11, 12]);
+        assert!(process_tree(&procs, 99).is_empty());
+        // Self-parented / cyclic entries do not loop.
+        let cyc = vec![pi(5, Some(6), 0, 0.0), pi(6, Some(5), 0, 0.0)];
+        assert_eq!(process_tree(&cyc, 5).len(), 2);
     }
 
     #[test]

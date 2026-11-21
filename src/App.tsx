@@ -1,26 +1,23 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { BookOpen, FlaskConical, FolderPlus, MessagesSquare, Settings as SettingsIcon } from "lucide-react";
-import { api } from "./lib/api";
+import {
+  BookOpen, FlaskConical, FolderPlus, LayoutGrid, MessagesSquare, Plus, Settings as SettingsIcon, SlidersHorizontal,
+} from "lucide-react";
+import { api, type Project } from "./lib/api";
 import { useApp, type View } from "./lib/store";
-import { needsEye, startLiveFeeds, useLive } from "./lib/status";
+import { projectCompute, startLiveFeeds, useLive } from "./lib/status";
 import { startNotifications } from "./lib/notify";
-import { IconButton, Select } from "./components/ui";
+import { IconButton } from "./components/ui";
+import { ComputeBadge } from "./components/ProjectCard";
 import Onboarding from "./pages/Onboarding";
 import Settings from "./pages/Settings";
 import ChatPage from "./pages/Chat";
 import RunsPage from "./pages/Runs";
 import LiteraturePage from "./pages/Literature";
-import Home from "./pages/Home";
+import Dashboard from "./pages/Dashboard";
+import ProjectSettings from "./pages/ProjectSettings";
 import ProjectDialog from "./components/ProjectDialog";
 import ActivityRail from "./components/ActivityRail";
-
-const NAV: { id: View; label: string; icon: typeof MessagesSquare; needsProject?: boolean }[] = [
-  { id: "chat", label: "Chats", icon: MessagesSquare, needsProject: true },
-  { id: "runs", label: "Runs", icon: FlaskConical, needsProject: true },
-  { id: "literature", label: "Literature", icon: BookOpen },
-  { id: "settings", label: "Settings", icon: SettingsIcon },
-];
 
 const RAIL_KEY = "lf.rail.open";
 function readRail(): boolean {
@@ -37,23 +34,133 @@ function Mark() {
   );
 }
 
-/** Live counts for the nav: active runs in this project, and whether any chat needs a look. */
-function useNavSignals(projectId: string | null) {
+type Dot = "warn" | "busy" | "unseen" | null;
+/** Sidebar signals of one project; the chat ids say where a click should land. */
+interface Signal { activeRuns: number; dot: Dot; waitingChatId: string | null; unseenChatId: string | null }
+const DOT_TEXT: Record<Exclude<Dot, null>, string> = { warn: "A chat needs approval", busy: "The agent is working", unseen: "New report" };
+
+/** Per-project signals for the sidebar: active runs, and whether a chat needs a look. */
+function useProjectSignals() {
   const runs = useLive((s) => s.runs);
   const byChat = useLive((s) => s.byChat);
   const unseen = useLive((s) => s.unseen);
-  const activeRuns = Object.values(runs).filter((r) => !projectId || r.projectId === projectId).length;
-  const states = Object.values(byChat).map((s) => s.state);
-  const chatsDot: "warn" | "busy" | "unseen" | null = states.includes("waiting_approval")
-    ? "warn"
-    : states.some((s) => needsEye(s) && s !== "waiting_run")
-      ? "busy"
-      : Object.keys(unseen).length ? "unseen" : null;
-  return { activeRuns, chatsDot };
+  const chats = useLive((s) => s.chats);
+  const out: Record<string, Signal> = {};
+  const get = (pid: string) => (out[pid] ??= { activeRuns: 0, dot: null, waitingChatId: null, unseenChatId: null });
+  for (const r of Object.values(runs)) get(r.projectId).activeRuns++;
+  const rank = { warn: 3, busy: 2, unseen: 1 } as const;
+  const bump = (pid: string, d: Exclude<Dot, null>) => {
+    const e = get(pid);
+    if (!e.dot || rank[d] > rank[e.dot]) e.dot = d;
+  };
+  for (const c of Object.values(chats).sort((a, b) => b.updatedAt - a.updatedAt)) {
+    const st = byChat[c.id]?.state;
+    const e = get(c.projectId);
+    if (st === "waiting_approval") {
+      bump(c.projectId, "warn");
+      e.waitingChatId ??= c.id;
+    } else if (st === "thinking" || st === "running_tools") bump(c.projectId, "busy");
+    if (unseen[c.id]) {
+      bump(c.projectId, "unseen");
+      e.unseenChatId ??= c.id;
+    }
+  }
+  return out;
+}
+
+function SignalDot({ dot }: { dot: Dot }) {
+  if (!dot) return null;
+  return (
+    <span
+      role="status"
+      aria-label={DOT_TEXT[dot]}
+      title={DOT_TEXT[dot]}
+      className={clsx("size-2 shrink-0 rounded-full", dot === "warn" ? "bg-warn" : dot === "busy" ? "animate-pulse bg-accent" : "bg-accent")}
+    />
+  );
+}
+
+function NavItem({
+  icon: Icon, label, active, onClick, children, indent, disabled, title,
+}: {
+  icon: typeof MessagesSquare; label: string; active: boolean; onClick: () => void; children?: ReactNode;
+  indent?: boolean; disabled?: boolean; title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      aria-current={active ? "page" : undefined}
+      className={clsx(
+        "relative flex h-8 w-full items-center gap-2.5 rounded-lg text-[13px] transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+        indent ? "pl-8 pr-2.5" : "px-2.5",
+        active ? "bg-surface-2 font-medium text-fg" : "text-fg-muted hover:bg-surface-2/70 hover:text-fg",
+      )}
+    >
+      {active && <span aria-hidden className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" />}
+      <Icon className={clsx("shrink-0", indent ? "size-3.5" : "size-4")} />
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+      {children}
+    </button>
+  );
+}
+
+const PROJECT_VIEWS: View[] = ["chat", "runs", "project-settings"];
+
+function ProjectRow({
+  p, current, signal, view, onSelect, onChats, setView,
+}: {
+  p: Project; current: boolean; signal?: Signal;
+  view: View; onSelect: () => void; onChats: () => void; setView: (v: View) => void;
+}) {
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={onSelect}
+        aria-current={current ? "true" : undefined}
+        title={signal?.waitingChatId ? "Open the chat that needs approval" : undefined}
+        className={clsx(
+          "flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left transition-colors",
+          current ? "text-fg" : "text-fg-muted hover:bg-surface-2/70 hover:text-fg",
+        )}
+      >
+        <span
+          aria-hidden
+          className={clsx(
+            "flex size-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold uppercase",
+            current ? "bg-accent text-accent-fg" : "bg-surface-3 text-fg-muted",
+          )}
+        >
+          {p.name.trim().charAt(0) || "P"}
+        </span>
+        <span className={clsx("min-w-0 flex-1 truncate text-[13px]", current && "font-medium")}>{p.name}</span>
+        <SignalDot dot={signal?.dot ?? null} />
+        <ComputeBadge kind={projectCompute(p)} />
+      </button>
+      {current && (
+        <div className="mt-px space-y-px pb-1">
+          <NavItem indent icon={MessagesSquare} label="Chats" active={view === "chat"} onClick={onChats}>
+            <SignalDot dot={signal?.dot ?? null} />
+          </NavItem>
+          <NavItem indent icon={FlaskConical} label="Runs" active={view === "runs"} onClick={() => setView("runs")}>
+            {!!signal?.activeRuns && (
+              <span className="tabular rounded-full bg-accent/15 px-1.5 text-[11px] font-semibold leading-[18px] text-accent" aria-label={`${signal.activeRuns} active`}>
+                {signal.activeRuns}
+              </span>
+            )}
+          </NavItem>
+          <NavItem indent icon={SlidersHorizontal} label="Project settings" active={view === "project-settings"} onClick={() => setView("project-settings")} />
+        </div>
+      )}
+    </li>
+  );
 }
 
 export default function App() {
-  const { view, setView, projects, projectId, chatId, selectProject, refreshProjects } = useApp();
+  const { view, setView, projects, projectId, chatId, selectProject, openChat, refreshProjects } = useApp();
   const [ready, setReady] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [railOpen, setRailOpen] = useState(readRail);
@@ -67,11 +174,11 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      const [settings, projs] = await Promise.all([api.getSettings().catch(() => ({} as Record<string, unknown>)), refreshProjects().catch(() => [])]);
+      const [settings] = await Promise.all([api.getSettings().catch(() => ({} as Record<string, unknown>)), refreshProjects().catch(() => [])]);
       const theme = settings["ui.theme"];
       if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
       if (!settings["onboarding.done"]) setView("onboarding");
-      else setView(projs.length ? "chat" : "dashboard");
+      else setView("dashboard");
       setReady(true);
     })();
   }, []);
@@ -106,7 +213,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [toggleRail]);
 
-  const { activeRuns, chatsDot } = useNavSignals(projectId);
+  const signals = useProjectSignals();
 
   if (!ready) return <div className="h-full bg-bg" />;
 
@@ -115,95 +222,92 @@ export default function App() {
       <Onboarding
         onDone={async () => {
           await api.setSetting("onboarding.done", true);
-          const projs = await refreshProjects();
-          setView(projs.length ? "chat" : "dashboard");
+          await refreshProjects();
+          setView("dashboard");
         }}
       />
     );
   }
 
-  const hasProject = !!projectId;
+  const hasProject = !!projectId && projects.some((p) => p.id === projectId);
+  const inProject = PROJECT_VIEWS.includes(view);
+  const openDashboard = () => setView("dashboard");
   return (
     <div className="flex h-full bg-bg text-fg">
-      <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-surface" aria-label="Main">
-        <div className="flex h-11 items-center gap-2.5 px-4">
+      <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-surface" aria-label="Main">
+        <div className="flex h-12 items-center gap-2.5 px-4">
           <div className="flex size-6 items-center justify-center rounded-md bg-accent text-accent-fg">
             <Mark />
           </div>
           <span className="text-sm font-semibold tracking-tight">LabForge</span>
         </div>
 
-        <div className="px-3 pb-3 pt-1">
-          <div className="mb-1 flex items-center justify-between px-1">
-            <span className="text-[11px] font-medium text-fg-subtle">Project</span>
-            <IconButton label="New project" className="size-6" onClick={() => setNewProject(true)}>
-              <FolderPlus className="size-3.5" />
+        <nav className="flex min-h-0 flex-1 flex-col" aria-label="Sections">
+          <div className="px-2 pb-2">
+            <NavItem icon={LayoutGrid} label="Dashboard" active={view === "dashboard"} onClick={openDashboard} />
+          </div>
+
+          <div className="flex items-center justify-between px-4 pb-1 pt-3">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">Projects</span>
+            <IconButton label="Add a project" className="size-6" onClick={() => setNewProject(true)}>
+              <Plus className="size-3.5" />
             </IconButton>
           </div>
-          {projects.length > 0 ? (
-            <Select value={projectId ?? ""} onChange={(e) => selectProject(e.target.value || null)} aria-label="Current project" className="h-8">
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </Select>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setNewProject(true)}
-              className="flex h-8 w-full items-center gap-2 rounded-md border border-dashed border-border px-2.5 text-xs text-fg-muted hover:border-accent/40 hover:text-fg"
-            >
-              <FolderPlus className="size-3.5" /> Add a project folder
-            </button>
-          )}
-        </div>
-
-        <nav className="flex-1 space-y-px px-2" aria-label="Sections">
-          {NAV.map((n) => {
-            const disabled = n.needsProject && !hasProject;
-            const Icon = n.icon;
-            const active = view === n.id;
-            return (
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+            {projects.length > 0 ? (
+              <ul className="space-y-px">
+                {projects.map((p) => {
+                  const current = p.id === projectId && inProject && hasProject;
+                  const sig = signals[p.id];
+                  return (
+                    <ProjectRow
+                      key={p.id}
+                      p={p}
+                      current={current}
+                      signal={sig}
+                      view={view}
+                      onSelect={() => {
+                        // Land on the chat that waits for approval; otherwise keep the open chat when
+                        // this project is already current, or open the project fresh.
+                        if (sig?.waitingChatId) {
+                          if (!current) selectProject(p.id);
+                          openChat(sig.waitingChatId);
+                        } else if (current) {
+                          setView("chat");
+                        } else {
+                          selectProject(p.id);
+                          if (sig?.unseenChatId) openChat(sig.unseenChatId);
+                        }
+                      }}
+                      onChats={() => (sig?.waitingChatId && sig.dot === "warn" ? openChat(sig.waitingChatId) : setView("chat"))}
+                      setView={setView}
+                    />
+                  );
+                })}
+              </ul>
+            ) : (
               <button
-                key={n.id}
                 type="button"
-                disabled={disabled}
-                onClick={() => setView(n.id)}
-                aria-current={active ? "page" : undefined}
-                title={disabled ? "Add a project first" : undefined}
-                className={clsx(
-                  "relative flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-                  active ? "bg-surface-2 font-medium text-fg" : "text-fg-muted hover:bg-surface-2/70 hover:text-fg",
-                )}
+                onClick={() => setNewProject(true)}
+                className="flex h-9 w-full items-center gap-2 rounded-lg border border-dashed border-border px-2.5 text-xs text-fg-muted hover:border-accent/40 hover:text-fg"
               >
-                {active && <span aria-hidden className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" />}
-                <Icon className="size-4 shrink-0" />
-                <span className="flex-1 text-left">{n.label}</span>
-                {n.id === "runs" && activeRuns > 0 && (
-                  <span className="tabular rounded-full bg-accent/15 px-1.5 text-[11px] font-semibold leading-[18px] text-accent" aria-label={`${activeRuns} active`}>
-                    {activeRuns}
-                  </span>
-                )}
-                {n.id === "chat" && chatsDot && (
-                  <span
-                    aria-label={chatsDot === "warn" ? "A chat needs approval" : chatsDot === "busy" ? "An agent is working" : "New report"}
-                    title={chatsDot === "warn" ? "A chat needs approval" : chatsDot === "busy" ? "An agent is working" : "New report"}
-                    className={clsx(
-                      "size-2 rounded-full",
-                      chatsDot === "warn" ? "bg-warn" : chatsDot === "busy" ? "bg-accent animate-pulse" : "bg-accent",
-                    )}
-                  />
-                )}
+                <FolderPlus className="size-3.5" /> Add a project folder
               </button>
-            );
-          })}
+            )}
+          </div>
+
+          <div className="space-y-px border-t border-border/70 px-2 py-2">
+            <NavItem icon={BookOpen} label="Literature" active={view === "literature"} onClick={() => setView("literature")} />
+            <NavItem icon={SettingsIcon} label="Settings" active={view === "settings"} onClick={() => setView("settings")} />
+          </div>
         </nav>
-        <div className="px-4 py-3 text-[10px] text-fg-subtle">MIT licensed, runs on your PC</div>
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col">
-        {view === "dashboard" && <Home onNewProject={() => setNewProject(true)} />}
-        {view === "chat" && (hasProject ? <ChatPage key={projectId} /> : <Home onNewProject={() => setNewProject(true)} />)}
-        {view === "runs" && (hasProject ? <RunsPage key={projectId} /> : <Home onNewProject={() => setNewProject(true)} />)}
+        {(view === "dashboard" || (inProject && !hasProject)) && <Dashboard onNewProject={() => setNewProject(true)} />}
+        {view === "chat" && hasProject && <ChatPage key={projectId} />}
+        {view === "runs" && hasProject && <RunsPage key={projectId} />}
+        {view === "project-settings" && hasProject && <ProjectSettings key={projectId} />}
         {view === "literature" && <LiteraturePage />}
         {view === "settings" && <Settings />}
       </main>

@@ -210,7 +210,7 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
         (Some(a), Some(b)) if b >= a => Some((b - a) / 1000),
         _ => None,
     };
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "runId": r.id,
         "backend": r.backend,
         "command": r.command,
@@ -221,7 +221,17 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
         "durationS": duration_s,
         "externalUrl": r.external_url,
         "logTail": log_tail(st, &r.id, 2000),
-    })
+    });
+    let samples = resources::read_samples(st, &r.id);
+    if !samples.is_empty() {
+        if let Ok(v) = serde_json::to_value(resources::summarize(&samples)) {
+            payload["resources"] = v;
+        }
+        if let Some(a) = run_accelerator(r) {
+            payload["accelerator"] = serde_json::json!(a);
+        }
+    }
+    payload
 }
 
 /// Record a notice for a chat (e.g. Kaggle "attention"/"recovered", background shell done)
@@ -422,7 +432,7 @@ pub const RUNNER_PY: &str = include_str!("../../assets/lf_runner.py");
 
 // ---------- launch / cancel / refresh ----------
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchInput {
     pub project_id: String,
@@ -434,6 +444,60 @@ pub struct LaunchInput {
     #[serde(default)]
     pub accelerator: Option<String>,
     pub note: Option<String>,
+}
+
+/// Kaggle accelerator ids LabForge offers (mirrors KAGGLE_ACCELERATORS in src/lib/api.ts).
+/// "NvidiaTeslaT4" is 2 x T4, Kaggle's default GPU. P100 is retired on Kaggle.
+pub const KAGGLE_ACCELERATORS: &[&str] = &["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"];
+pub const DEFAULT_KAGGLE_ACCELERATOR: &str = "NvidiaTeslaT4";
+
+/// Canonical accelerator id for `id` (case-insensitive), or an error listing the allowed ids.
+pub fn validate_accelerator(id: &str) -> std::result::Result<String, String> {
+    let t = id.trim();
+    KAGGLE_ACCELERATORS
+        .iter()
+        .find(|a| a.eq_ignore_ascii_case(t))
+        .map(|a| a.to_string())
+        .ok_or_else(|| {
+            format!("unknown Kaggle accelerator '{t}' (use one of: {})", KAGGLE_ACCELERATORS.join(", "))
+        })
+}
+
+/// Whether a launch requests a GPU: the input's `gpu`, else (Kaggle) an explicit
+/// accelerator or the project's `kaggle_gpu` setting, else (local) true.
+pub fn effective_gpu(input: &LaunchInput, project: &db::Project, backend: &str) -> bool {
+    match input.gpu {
+        Some(g) => g,
+        None if backend == "kaggle" => {
+            input.accelerator.as_deref().map(|a| !a.trim().is_empty()).unwrap_or(false) || project.settings.kaggle_gpu
+        }
+        None => true,
+    }
+}
+
+/// The accelerator a Kaggle GPU run uses: input.accelerator, else the project's
+/// kaggle_accelerator, else "NvidiaTeslaT4". Ok(None) when the launch is not a Kaggle
+/// GPU run. Unknown ids are an error that lists the allowed ids.
+pub fn effective_accelerator(input: &LaunchInput, project: &db::Project) -> std::result::Result<Option<String>, String> {
+    let backend = input.backend.clone().unwrap_or_else(|| project.default_backend.clone());
+    if backend != "kaggle" || !effective_gpu(input, project, &backend) {
+        return Ok(None);
+    }
+    let pick = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(a) = pick(&input.accelerator) {
+        return validate_accelerator(&a).map(Some);
+    }
+    if let Some(a) = pick(&project.settings.kaggle_accelerator) {
+        return validate_accelerator(&a)
+            .map(Some)
+            .map_err(|e| format!("{e}; fix the accelerator in the project settings"));
+    }
+    Ok(Some(DEFAULT_KAGGLE_ACCELERATOR.to_string()))
+}
+
+/// The accelerator recorded for a run (`handle.accelerator`), if any.
+pub fn run_accelerator(r: &Run) -> Option<String> {
+    r.handle.get("accelerator").and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty())
 }
 
 pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> Result<Run> {
@@ -453,6 +517,14 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     if command.trim().is_empty() {
         bail!("no run command: set one on the project or pass a command");
     }
+    let gpu = effective_gpu(&input, &project, &backend);
+    let accelerator = effective_accelerator(&LaunchInput { backend: Some(backend.clone()), ..input.clone() }, &project)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    // The Kaggle backend reads the accelerator from here (and must keep it in the handle).
+    let handle = match &accelerator {
+        Some(a) => serde_json::json!({ "accelerator": a }),
+        None => serde_json::json!({}),
+    };
     let run = Run {
         id: db::new_id("run"),
         project_id: project.id.clone(),
@@ -462,10 +534,10 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         status: "submitting".into(),
         exit_code: None,
         external_url: None,
-        handle: serde_json::json!({}),
+        handle,
         metrics: Default::default(),
         note: input.note.clone(),
-        gpu: input.gpu.unwrap_or(true),
+        gpu,
         created_at: db::now_ms(),
         started_at: None,
         ended_at: None,
@@ -535,6 +607,7 @@ pub fn delete_run(st: &SharedState, id: &str) -> Result<()> {
         db.execute("DELETE FROM runs WHERE id=?1", [id])?;
     }
     let _ = std::fs::remove_dir_all(st.run_dir(id));
+    resources::forget(id);
     Ok(())
 }
 
@@ -563,4 +636,61 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
         s.push_str(&tail);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(backend: &str, kaggle_gpu: bool, acc: Option<&str>) -> db::Project {
+        db::Project {
+            id: "p".into(),
+            name: "P".into(),
+            path: ".".into(),
+            run_command: "python x.py".into(),
+            default_backend: backend.into(),
+            created_at: 0,
+            settings: db::ProjectSettings {
+                kaggle_gpu,
+                kaggle_accelerator: acc.map(str::to_string),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn input(backend: Option<&str>, gpu: Option<bool>, acc: Option<&str>) -> LaunchInput {
+        LaunchInput {
+            project_id: "p".into(),
+            backend: backend.map(str::to_string),
+            gpu,
+            accelerator: acc.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn accelerator_defaults_and_validation() {
+        let p = project("kaggle", true, None);
+        assert_eq!(effective_accelerator(&input(None, None, None), &p).unwrap().as_deref(), Some("NvidiaTeslaT4"));
+        assert_eq!(effective_accelerator(&input(None, None, Some("nvidial4")), &p).unwrap().as_deref(), Some("NvidiaL4"));
+        let e = effective_accelerator(&input(None, None, Some("NvidiaTeslaP100")), &p).unwrap_err();
+        assert!(e.contains("NvidiaTeslaT4, NvidiaL4, NvidiaL4X1"), "{e}");
+        // Project default accelerator.
+        let p2 = project("kaggle", true, Some("NvidiaL4X1"));
+        assert_eq!(effective_accelerator(&input(None, None, None), &p2).unwrap().as_deref(), Some("NvidiaL4X1"));
+        // CPU Kaggle run, local run: no accelerator.
+        assert_eq!(effective_accelerator(&input(None, Some(false), Some("NvidiaL4")), &p).unwrap(), None);
+        assert_eq!(effective_accelerator(&input(None, None, None), &project("kaggle", false, None)).unwrap(), None);
+        assert_eq!(effective_accelerator(&input(Some("local"), None, None), &p).unwrap(), None);
+    }
+
+    #[test]
+    fn gpu_defaults() {
+        let p = project("kaggle", false, None);
+        assert!(!effective_gpu(&input(None, None, None), &p, "kaggle"));
+        assert!(effective_gpu(&input(None, None, Some("NvidiaL4")), &p, "kaggle"));
+        assert!(effective_gpu(&input(None, None, None), &project("kaggle", true, None), "kaggle"));
+        assert!(effective_gpu(&input(None, None, None), &p, "local"));
+        assert!(!effective_gpu(&input(None, Some(false), None), &p, "local"));
+    }
 }

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import clsx from "clsx";
-import { KeyRound, Loader2, Pencil, Plug, Plus, Search, Trash2 } from "lucide-react";
+import { KeyRound, Loader2, Pencil, Plug, Plus, Search, Star, Trash2 } from "lucide-react";
 import {
   api, errText, PROVIDER_PRESETS,
   type Provider, type ProviderPreset, type ProviderTest,
 } from "../../lib/api";
 import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Select, Toggle } from "../ui";
+import { LOCAL_AGENTS_ENABLED } from "../../lib/features";
 import { ExtLink, StatusIcon, providerUsable } from "./common";
 
 const PRESET_ORDER: ProviderPreset[] = ["nim", "openrouter", "groq", "together", "openai", "ollama", "lmstudio", "custom"];
@@ -162,8 +163,9 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
   return (
     <div className="space-y-4">
       <p className="text-xs text-fg-muted">
-        The built-in LabForge Agent talks to any OpenAI-compatible endpoint. Keys are stored in Windows Credential Manager, never in
-        the database. OpenCode, Codex and Pi can also be routed through these providers (Local agents).
+        The LabForge Agent can use any OpenAI-compatible model service. The <b className="font-medium text-fg">default</b> one is used by
+        every project unless a project or a chat picks another. Keys are kept in Windows Credential Manager, never in the database.
+        {LOCAL_AGENTS_ENABLED && " OpenCode, Codex and Pi can also be routed through these providers (Local agents)."}
       </p>
       <ErrorNote error={error} />
 
@@ -194,6 +196,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
                 onAskDelete={() => setConfirmDelete(p.id)}
                 onCancelDelete={() => setConfirmDelete(null)}
                 onDelete={() => void remove(p)}
+                onMakeDefault={() => void setDefault(p.id)}
               />
             ),
           )}
@@ -214,35 +217,16 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
         )
       )}
 
-      {providers.length > 0 && (
-        <Card title="Default provider for LabForge Agent">
-          <div className="flex items-center gap-3">
-            <Select
-              value={defaultId}
-              onChange={(e) => void setDefault(e.target.value)}
-              className="max-w-sm"
-              aria-label="Default provider for LabForge Agent"
-            >
-              <option value="">Automatic (first enabled provider)</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id} disabled={!p.enabled}>
-                  {p.name}{p.defaultModel ? ` · ${p.defaultModel}` : ""}{p.enabled ? "" : " (disabled)"}
-                </option>
-              ))}
-            </Select>
-            <span className="text-xs text-fg-muted">Used for new LabForge Agent chats; each chat can override it.</span>
-          </div>
-        </Card>
-      )}
     </div>
   );
 }
 
 function ProviderRow({
-  p, isDefault, contextOverride, busy, confirming, editingOther, onEdit, onToggle, onAskDelete, onCancelDelete, onDelete,
+  p, isDefault, contextOverride, busy, confirming, editingOther, onEdit, onToggle, onAskDelete, onCancelDelete, onDelete, onMakeDefault,
 }: {
   p: Provider; isDefault: boolean; contextOverride: number | null; busy: boolean; confirming: boolean; editingOther: boolean;
   onEdit: () => void; onToggle: (v: boolean) => void; onAskDelete: () => void; onCancelDelete: () => void; onDelete: () => void;
+  onMakeDefault: () => void;
 }) {
   const preset = PROVIDER_PRESETS[p.preset] ?? PROVIDER_PRESETS.custom;
   const keyTone = p.hasKey ? "good" : preset.needsKey ? "warn" : "neutral";
@@ -256,7 +240,7 @@ function ProviderRow({
             <span className="text-sm font-medium text-fg">{p.name}</span>
             <Badge>{preset.label}</Badge>
             <Badge tone={keyTone}><KeyRound className="size-3" /> {keyText}</Badge>
-            {isDefault && p.enabled && <Badge tone="info">Default</Badge>}
+            {isDefault && p.enabled && <Badge tone="info"><Star className="size-3" /> Default</Badge>}
           </div>
           <div className="truncate font-mono text-[11px] text-fg-subtle" title={p.baseUrl}>{p.baseUrl}</div>
           <div className="text-xs text-fg-muted">
@@ -278,6 +262,11 @@ function ProviderRow({
           ) : (
             <>
               {busy && <Loader2 className="size-3.5 animate-spin text-fg-subtle" />}
+              {!isDefault && p.enabled && (
+                <Button size="sm" variant="ghost" onClick={onMakeDefault} title="Use this provider for every project unless a project picks another">
+                  Make default
+                </Button>
+              )}
               <Toggle checked={p.enabled} onChange={onToggle} label={`${p.enabled ? "Disable" : "Enable"} ${p.name}`} />
               <Button size="sm" variant="ghost" onClick={onEdit} disabled={editingOther} aria-label={`Edit ${p.name}`}><Pencil className="size-3.5" /> Edit</Button>
               <Button size="sm" variant="ghost" onClick={onAskDelete} aria-label={`Delete ${p.name}`}><Trash2 className="size-3.5" /></Button>

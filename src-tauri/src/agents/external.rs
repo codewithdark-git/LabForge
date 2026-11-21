@@ -149,11 +149,12 @@ fn non_empty(s: Option<String>) -> Option<String> {
 /// - ask:  edits allowed, other tools need approval (headless = denied); sandboxed where the CLI supports it
 /// - auto: sandboxed autonomy (workspace-write sandbox / allowlisted tools)
 /// - full: no sandbox, no approvals. Only ever set explicitly by the user; never inferred.
+///   "yolo" (the app-wide name for this mode) is an alias.
 fn norm_perm(s: &str) -> Option<&'static str> {
     match s.trim() {
         "ask" | "default" | "acceptEdits" | "manual" => Some("ask"),
         "auto" => Some("auto"),
-        "full" => Some("full"),
+        "full" | "yolo" => Some("full"),
         "plan" | "read-only" | "readonly" => Some("plan"),
         _ => None,
     }
@@ -923,7 +924,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let playbook = crate::agents::playbook(
         &ctx.project,
         "You are running as a local CLI agent; edit files directly in the project folder.",
-    );
+    ) + &crate::agents::project_instructions(&ctx.project);
     let mut env = config_env(def.id, &cfg);
 
     let session = non_empty(ctx.chat.native_session_id.clone());
@@ -1745,7 +1746,7 @@ mod tests {
         assert_eq!(norm_perm("plan"), Some("plan"));
         assert_eq!(norm_perm("full"), Some("full"));
         assert_eq!(norm_perm("bypassPermissions"), None);
-        assert_eq!(norm_perm("yolo"), None);
+        assert_eq!(norm_perm("yolo"), Some("full"));
         assert_eq!(norm_perm("weird"), None);
     }
 }

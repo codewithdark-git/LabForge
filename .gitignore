@@ -28,3 +28,4 @@ src-tauri/gen/schemas
 # Maintainer Google OAuth client (embedded at build time, see docs/GOOGLE_OAUTH.md)
 src-tauri/google-oauth.json
 src-tauri/client_secret*.json
+__pycache__/

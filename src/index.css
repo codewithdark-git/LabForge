@@ -90,7 +90,7 @@ body {
 ::selection { background: color-mix(in oklab, var(--lf-accent) 28%, transparent); }
 
 /* Keyboard focus is always visible; mouse focus stays quiet. */
-:where(button, a, [role="switch"], [tabindex], summary):focus-visible {
+:where(button, a, [role="switch"], [tabindex], summary, tr[tabindex]):focus-visible {
   outline: 2px solid var(--lf-ring);
   outline-offset: 1px;
   border-radius: 6px;

@@ -6,6 +6,7 @@ import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
 import { Button, Card, ErrorNote, Field, Input, Tabs, Toggle } from "../ui";
 import SystemCheck from "./SystemCheck";
+import { GOOGLE_ENABLED } from "../../lib/features";
 import { Section, systemReportCache } from "./common";
 
 type Theme = "system" | "light" | "dark";
@@ -168,7 +169,7 @@ export function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
-/** Theme, Python interpreter, system check, re-run wizard, privacy note. */
+/** App-wide basics: theme, notifications, request rate, Python interpreter, system check, setup wizard, privacy. */
 export default function GeneralSettings() {
   const setView = useApp((s) => s.setView);
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
@@ -295,7 +296,7 @@ export default function GeneralSettings() {
         </Card>
       </Section>
 
-      <Section title="Agent" description="How LabForge tells you about background work, and how fast it may call your LLM provider.">
+      <Section title="Notifications and requests" description="How LabForge tells you about background work, and how often it may call your model provider.">
         <Card className="space-y-4">
           <NotificationsRow initial={settings["ui.notifications"] !== false} />
           <div className="border-t border-border" />
@@ -303,7 +304,7 @@ export default function GeneralSettings() {
         </Card>
       </Section>
 
-      <Section title="System" description="The Python interpreter used for local runs and package installs, and what LabForge found on this PC.">
+      <Section title="This PC" description="The Python used for runs on this PC, and what LabForge found here.">
         <Card>
           <form
             className="space-y-2"
@@ -349,9 +350,13 @@ export default function GeneralSettings() {
             <ShieldCheck className="mt-0.5 size-4 shrink-0 text-good" />
             <ul className="list-disc space-y-1 pl-4 text-xs text-fg-muted">
               <li>LabForge has no server and no telemetry. Projects, chats, runs and settings live in a local SQLite database in your app data folder.</li>
-              <li>API keys, Kaggle keys, Google tokens and agent secrets are stored in Windows Credential Manager, never in the database or plain files.</li>
-              <li>Data leaves this PC only when you use a service: prompts go to the LLM provider or agent you chose, Kaggle and Colab runs upload your project snapshot to your own accounts, and literature search queries arXiv.</li>
-              <li>Google access is limited to the drive.file scope: LabForge can see only the files it created in your Drive.</li>
+              <li>API keys{GOOGLE_ENABLED ? ", Kaggle keys and Google tokens are" : " and Kaggle keys are"} stored in Windows Credential Manager, never in the database or plain files.</li>
+              <li>
+                Data leaves this PC only when you use a service: prompts go to the model provider you chose,
+                {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
+                {" "}and literature search queries arXiv.
+              </li>
+              {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: LabForge can see only the files it created in your Drive.</li>}
             </ul>
           </div>
         </Card>

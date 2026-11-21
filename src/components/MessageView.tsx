@@ -1,18 +1,18 @@
 // Renders one chat message: user bubble, notice card (hidden notice deliveries), or assistant
 // parts (text, reasoning, grouped tool calls, errors). NOTHING_NEW replies collapse to one line.
-import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { memo, useState, type ComponentProps, type ReactNode } from "react";
 import clsx from "clsx";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle, Bell, Brain, Check, CheckCircle2, ChevronDown, ChevronRight, CircleMinus, FilePen, FileSearch, FileText,
-  FlaskConical, FolderTree, Globe, ListChecks, Search, ShieldQuestion, SquareTerminal, Wrench, X, XCircle,
+  FlaskConical, FolderTree, Globe, ListChecks, Search, ShieldQuestion, SquareTerminal, Wrench, XCircle,
 } from "lucide-react";
-import { api, errText, type Message, type Part, type ToolStatus } from "../lib/api";
+import type { Message, Part, ToolStatus } from "../lib/api";
 import { useApp } from "../lib/store";
 import { isNothingNew } from "../lib/notify";
-import { Badge, Button, ErrorNote, Kbd, formatClock, formatTime, useNow } from "./ui";
+import { Badge, ErrorNote, formatClock, formatTime, useNow } from "./ui";
 
 type ToolPart = Extract<Part, { type: "tool" }>;
 type NoticePart = Extract<Part, { type: "notice" }>;
@@ -93,7 +93,7 @@ function prettyInput(input: string): string {
 }
 
 const STATUS: Record<ToolStatus, { tone: "neutral" | "good" | "warn" | "bad" | "info"; label: string }> = {
-  pending_approval: { tone: "warn", label: "needs approval" },
+  pending_approval: { tone: "warn", label: "waiting for approval" },
   running: { tone: "info", label: "running" },
   done: { tone: "good", label: "done" },
   error: { tone: "bad", label: "error" },
@@ -111,23 +111,12 @@ function trackTiming(part: ToolPart) {
   }
 }
 
-// Only the oldest pending approval card answers Enter / Esc.
-const pendingOrder: string[] = [];
-
-function isTypingTarget(t: EventTarget | null) {
-  if (!(t instanceof HTMLElement)) return false;
-  if (t.isContentEditable) return true;
-  if (t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement) return t.value.trim().length > 0;
-  return false;
-}
-
-function ToolCard({ part, chatId }: { part: ToolPart; chatId: string }) {
-  const pending = part.status === "pending_approval";
+function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live?: boolean }) {
+  // Only a running turn can wait for approval; a card left pending by an interrupted turn never ran.
+  const stale = part.status === "pending_approval" && !live;
+  const pending = part.status === "pending_approval" && live;
   const running = part.status === "running";
-  const [userOpen, setOpen] = useState(false);
-  const open = userOpen || pending;
-  const [busy, setBusy] = useState<"yes" | "no" | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
   const Icon = toolIcon(part.name);
   const st = STATUS[part.status] ?? { tone: "neutral" as const, label: part.status };
   const summary = summarize(part.input);
@@ -137,86 +126,35 @@ function ToolCard({ part, chatId }: { part: ToolPart; chatId: string }) {
   const end = toolEnds.get(part.id);
   const elapsed = start ? (running ? now - start : end ? end - start : null) : null;
 
-  const decide = async (approved: boolean) => {
-    if (busy) return;
-    setBusy(approved ? "yes" : "no");
-    setErr(null);
-    try {
-      const ok = await api.approveTool(chatId, part.id, approved);
-      if (!ok) setErr("This approval request is no longer active (the turn may have ended or been stopped).");
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-  const decideRef = useRef(decide);
-  decideRef.current = decide;
-
-  useEffect(() => {
-    if (!pending) return;
-    const key = `${chatId}:${part.id}`;
-    pendingOrder.push(key);
-    const onKey = (e: KeyboardEvent) => {
-      if (pendingOrder[0] !== key || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
-      if (document.querySelector("[role=dialog]")) return;
-      const t = e.target as HTMLElement | null;
-      if (e.key === "Enter") {
-        if (isTypingTarget(t) || (t && t.closest("button, a, select") && !t.closest("[data-approval]"))) return;
-        e.preventDefault();
-        decideRef.current(true);
-      } else if (e.key === "Escape") {
-        if (t && t.closest("select")) return;
-        e.preventDefault();
-        decideRef.current(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      const i = pendingOrder.indexOf(key);
-      if (i >= 0) pendingOrder.splice(i, 1);
-    };
-  }, [pending, chatId, part.id]);
-
   return (
-    <div
-      data-approval={pending ? "" : undefined}
-      className={clsx(
-        "rounded-md border bg-surface text-xs",
-        pending ? "border-warn/60 ring-3 ring-warn/10" : "border-border",
-      )}
-    >
+    <div className={clsx("rounded-md text-xs", open ? "bg-surface" : "", pending && "ring-1 ring-warn/40")}>
       <button
         type="button"
         onClick={() => setOpen(!open)}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-surface-2"
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-surface-2"
       >
         {open ? <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-fg-subtle" />}
-        <Icon className={clsx("size-3.5 shrink-0", running ? "text-accent" : "text-fg-muted")} />
-        <span className="shrink-0 font-mono font-medium text-fg">{part.name}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-fg-muted" title={summary}>{summary}</span>
+        <Icon className={clsx("size-3.5 shrink-0", running ? "text-accent" : pending ? "text-warn" : "text-fg-subtle")} />
+        <span className="shrink-0 font-mono text-fg-muted">{part.name}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-fg-subtle" title={summary}>{summary}</span>
         {elapsed != null && elapsed >= 1000 && (
           <span className="tabular shrink-0 text-[11px] text-fg-subtle" title={running ? "Running for" : "Took"}>{formatClock(elapsed)}</span>
         )}
-        <Badge tone={st.tone} className="shrink-0">{st.label}</Badge>
+        {pending ? (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-warn">
+            <ShieldQuestion className="size-3.5" /> Waiting for your approval below
+          </span>
+        ) : stale ? (
+          <span className="shrink-0 text-[11px] text-fg-subtle">Not run (the turn ended before approval)</span>
+        ) : part.status === "done" ? (
+          <Check className="size-3.5 shrink-0 text-good" aria-label="done" />
+        ) : (
+          <Badge tone={st.tone} className="shrink-0">{st.label}</Badge>
+        )}
       </button>
-      {pending && (
-        <div className="flex flex-wrap items-center gap-2 border-t border-warn/30 bg-warn/5 px-2.5 py-2">
-          <ShieldQuestion className="size-4 shrink-0 text-warn" />
-          <span className="min-w-0 flex-1 text-fg">The agent wants to run this tool. Review the input below.</span>
-          <Button size="sm" variant="primary" loading={busy === "yes"} disabled={!!busy} onClick={() => decide(true)}>
-            <Check className="size-3.5" /> Approve <Kbd className="ml-0.5 border-accent-fg/30 bg-transparent text-accent-fg/80">Enter</Kbd>
-          </Button>
-          <Button size="sm" variant="danger" loading={busy === "no"} disabled={!!busy} onClick={() => decide(false)}>
-            <X className="size-3.5" /> Deny <Kbd className="ml-0.5 border-danger/30 bg-transparent text-danger/80">Esc</Kbd>
-          </Button>
-        </div>
-      )}
-      {err && <div className="px-2.5 pb-2"><ErrorNote error={err} /></div>}
       {open && (
-        <div className="space-y-2 border-t border-border px-2.5 py-2">
+        <div className="space-y-2 px-2 pb-2 pt-1">
           <div>
             <div className="mb-1 text-[11px] font-medium text-fg-subtle">Input</div>
             <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-2 p-2 font-mono text-[11px] text-fg">{prettyInput(part.input) || "(empty)"}</pre>
@@ -244,22 +182,22 @@ function StepGroup({ parts, chatId }: { parts: ToolPart[]; chatId: string }) {
   const icons = Array.from(new Set(parts.map((p) => toolIcon(p.name)))).slice(0, 5);
   const names = Array.from(new Set(parts.map((p) => p.name)));
   return (
-    <div className="rounded-md border border-border bg-surface text-xs">
+    <div className="text-xs">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-surface-2"
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-surface-2"
       >
         {open ? <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-fg-subtle" />}
-        <span className="flex shrink-0 items-center gap-1 text-fg-muted">{icons.map((I, i) => <I key={i} className="size-3.5" />)}</span>
-        <span className="shrink-0 font-medium text-fg">{parts.length} steps</span>
+        <span className="flex shrink-0 items-center gap-1 text-fg-subtle">{icons.map((I, i) => <I key={i} className="size-3.5" />)}</span>
+        <span className="shrink-0 font-medium text-fg-muted">{parts.length} steps</span>
         <span className="min-w-0 flex-1 truncate font-mono text-fg-subtle" title={names.join(", ")}>{names.join(", ")}</span>
         {errors > 0 && <Badge tone="bad" className="shrink-0">{errors} failed</Badge>}
         {denied > 0 && <Badge className="shrink-0">{denied} denied</Badge>}
       </button>
       {open && (
-        <div className="space-y-1.5 border-t border-border p-1.5">
+        <div className="ml-3 space-y-0.5 border-l border-border pl-2 pt-0.5">
           {parts.map((p, i) => <ToolCard key={p.id || i} part={p} chatId={chatId} />)}
         </div>
       )}
@@ -280,10 +218,10 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         <Brain className={clsx("size-3.5", live && "animate-pulse")} />
-        Thinking
+        {live ? "Thinking…" : "Thought process"}
       </button>
       {open && (
-        <div className="mt-1 whitespace-pre-wrap border-l-2 border-border pl-3 text-fg-muted">{text}</div>
+        <div className="mt-1 max-h-80 overflow-y-auto whitespace-pre-wrap border-l-2 border-border pl-3 leading-relaxed text-fg-subtle">{text}</div>
       )}
     </div>
   );
@@ -387,14 +325,14 @@ function segment(parts: Part[]): Segment[] {
 function AssistantParts({ message, chatId, live }: { message: Message; chatId: string; live: boolean }) {
   const lastIdx = message.parts.length - 1;
   return (
-    <div className="min-w-0 space-y-2">
+    <div className="min-w-0 space-y-2.5">
       {segment(message.parts).map((s) => {
         if (s.kind === "tools") {
           const fold = !live && s.parts.length >= 2 && !s.parts.some((p) => p.status === "pending_approval" || p.status === "running");
           if (fold) return <StepGroup key={`g${s.index}`} parts={s.parts} chatId={chatId} />;
           return (
-            <div key={`g${s.index}`} className="space-y-1.5">
-              {s.parts.map((p, i) => <ToolCard key={p.id || `${s.index}-${i}`} part={p} chatId={chatId} />)}
+            <div key={`g${s.index}`} className="space-y-0.5">
+              {s.parts.map((p, i) => <ToolCard key={p.id || `${s.index}-${i}`} part={p} chatId={chatId} live={live} />)}
             </div>
           );
         }

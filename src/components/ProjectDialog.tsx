@@ -1,10 +1,11 @@
-// Create / edit / delete a project (a folder plus a default run command and backend).
+// Create a project: a name, a folder, and optionally a run command and where runs go.
+// Everything else (agent defaults, instructions, removing the project) lives in Project settings.
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, Trash2, X } from "lucide-react";
-import { api, errText, type Backend, type Project } from "../lib/api";
-import { useApp } from "../lib/store";
-import { Button, ErrorNote, Field, Input, Select } from "./ui";
+import { Cloud, FolderOpen, Laptop, X } from "lucide-react";
+import clsx from "clsx";
+import { api, errText, type Backend, type Project, type ProjectSettings } from "../lib/api";
+import { Button, ErrorNote, Field, Input, Toggle } from "./ui";
 import { GOOGLE_ENABLED } from "../lib/features";
 
 /** Accessible modal shell: backdrop, Escape to close, focus moved inside, Tab kept inside, focus restored on close. */
@@ -59,18 +60,21 @@ export function Modal({
   );
 }
 
-const ALL_BACKENDS: { id: Backend; label: string }[] = [
-  { id: "local", label: "Local (this machine)" },
-  { id: "kaggle", label: "Kaggle notebook" },
-  { id: "colab", label: "Google Colab (via Drive)" },
+const ALL_BACKENDS: { id: Backend; label: string; blurb: string; icon: typeof Laptop }[] = [
+  { id: "local", label: "This PC", blurb: "Uses your Python and GPU", icon: Laptop },
+  { id: "kaggle", label: "Kaggle", blurb: "Free cloud notebooks", icon: Cloud },
+  { id: "colab", label: "Colab", blurb: "Through your Google Drive", icon: Cloud },
 ];
 const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
+
+const EMPTY_SETTINGS: ProjectSettings = { kaggleGpu: false, instructions: "" };
 
 function baseName(path: string) {
   const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts[parts.length - 1] || "";
 }
 
+/** New project (or quick edit of the basics when `project` is given; settings are kept). */
 export default function ProjectDialog({
   onClose, onSaved, project,
 }: { onClose: () => void; onSaved: (p: Project) => void; project?: Project }) {
@@ -79,9 +83,8 @@ export default function ProjectDialog({
   const [path, setPath] = useState(project?.path ?? "");
   const [runCommand, setRunCommand] = useState(project?.runCommand ?? "");
   const [backend, setBackend] = useState<Backend>(project?.defaultBackend ?? "local");
+  const [kaggleGpu, setKaggleGpu] = useState(project?.settings?.kaggleGpu ?? false);
   const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const browse = async () => {
@@ -101,33 +104,22 @@ export default function ProjectDialog({
     e?.preventDefault();
     const n = name.trim(), p = path.trim();
     if (!n) return setError("Give the project a name.");
-    if (!p) return setError("Choose the project folder (Browse…) or type its full path, e.g. C:\\research\\my-model.");
+    if (!p) return setError("Choose the project folder (Browse) or type its full path, for example C:\\research\\my-model.");
     setSaving(true);
     setError(null);
     try {
-      const saved = await api.saveProject({ id: project?.id, name: n, path: p, runCommand: runCommand.trim(), defaultBackend: backend });
+      const base = project?.settings ?? EMPTY_SETTINGS;
+      const settingsChanged = base.kaggleGpu !== kaggleGpu;
+      const saved = await api.saveProject({
+        id: project?.id, name: n, path: p, runCommand: runCommand.trim(), defaultBackend: backend,
+        // Omitting settings keeps the current ones; send them only when the GPU choice changed.
+        settings: settingsChanged ? { ...base, kaggleGpu } : undefined,
+      });
       onSaved(saved);
     } catch (err) {
       setError(errText(err));
     } finally {
       setSaving(false);
-    }
-  };
-
-  const doDelete = async () => {
-    if (!project) return;
-    setDeleting(true);
-    setError(null);
-    try {
-      await api.deleteProject(project.id);
-      const wasCurrent = useApp.getState().projectId === project.id;
-      onClose();
-      await useApp.getState().refreshProjects();
-      // The open chat/run belonged to the deleted project; let the next project pick its own.
-      if (wasCurrent) useApp.setState({ chatId: null, runId: null });
-    } catch (err) {
-      setError(errText(err));
-      setDeleting(false);
     }
   };
 
@@ -137,17 +129,6 @@ export default function ProjectDialog({
       onClose={onClose}
       footer={
         <>
-          {editing && (confirmDelete ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-danger">Delete project, its chats and runs? Files on disk are kept.</span>
-              <Button size="sm" variant="danger" loading={deleting} onClick={doDelete}>Delete</Button>
-              <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)} disabled={deleting}>Keep</Button>
-            </div>
-          ) : (
-            <Button size="sm" variant="ghost" className="text-danger hover:text-danger" onClick={() => setConfirmDelete(true)}>
-              <Trash2 className="size-3.5" /> Delete
-            </Button>
-          ))}
           <div className="flex-1" />
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="primary" loading={saving} onClick={() => submit()}>{editing ? "Save" : "Create project"}</Button>
@@ -155,23 +136,52 @@ export default function ProjectDialog({
       }
     >
       <form onSubmit={submit} className="space-y-4">
-        <Field label="Name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. nanoGPT ablations" autoFocus />
-        </Field>
-        <Field label="Folder" hint="Agents work inside this folder. Each run snapshots it.">
+        <Field label="Folder" hint="The agent works inside this folder. Each run copies it first, so your files stay as they are.">
           <div className="flex gap-2">
-            <Input value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\research\my-model" className="font-mono text-xs" spellCheck={false} />
-            <Button type="button" onClick={browse}><FolderOpen className="size-4" /> Browse…</Button>
+            <Input value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\research\my-model" className="font-mono text-xs" spellCheck={false} autoFocus={!editing} />
+            <Button type="button" onClick={browse}><FolderOpen className="size-4" /> Browse</Button>
           </div>
         </Field>
-        <Field label="Run command" hint={<>Default command for runs. Scripts should print metrics as <code className="font-mono">{'::lf:: {"step": 1, "loss": 0.9}'}</code>.</>}>
+        <Field label="Name">
+          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. nanoGPT ablations" autoFocus={editing} />
+        </Field>
+        <Field label="Run command (optional)" hint="What a run executes by default. You can change it for each run.">
           <Input value={runCommand} onChange={(e) => setRunCommand(e.target.value)} placeholder="python train.py" className="font-mono text-xs" spellCheck={false} />
         </Field>
-        <Field label="Default backend">
-          <Select value={backend} onChange={(e) => setBackend(e.target.value as Backend)}>
-            {BACKENDS.map((b) => <option key={b.id} value={b.id}>{b.label}</option>)}
-          </Select>
-        </Field>
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-fg-muted" id="lf-proj-where">Where runs go by default</div>
+          <div role="radiogroup" aria-labelledby="lf-proj-where" className={clsx("grid gap-2", BACKENDS.length === 3 ? "grid-cols-3" : "grid-cols-2")}>
+            {BACKENDS.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                role="radio"
+                aria-checked={backend === b.id}
+                onClick={() => setBackend(b.id)}
+                className={clsx(
+                  "flex min-w-0 items-start gap-2 rounded-md border px-3 py-2 text-left transition-colors",
+                  backend === b.id ? "border-accent bg-accent/10" : "border-border hover:bg-surface-2",
+                )}
+              >
+                <b.icon className={clsx("mt-0.5 size-4 shrink-0", backend === b.id ? "text-accent" : "text-fg-subtle")} aria-hidden />
+                <span className="min-w-0">
+                  <span className="block text-sm font-medium text-fg">{b.label}</span>
+                  <span className="block truncate text-[11px] text-fg-muted">{b.blurb}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+          {backend === "kaggle" && (
+            <label className="flex items-center justify-between gap-3 rounded-md bg-surface-2/70 px-3 py-2">
+              <span className="min-w-0">
+                <span className="block text-sm text-fg">Use a Kaggle GPU</span>
+                <span className="block text-[11px] text-fg-muted">GPU runs use your weekly Kaggle GPU time. You can pick the GPU type in Project settings.</span>
+              </span>
+              <Toggle checked={kaggleGpu} onChange={setKaggleGpu} label="Use a Kaggle GPU" />
+            </label>
+          )}
+          <p className="text-[11px] text-fg-subtle">You can change this later, and for each run.</p>
+        </div>
         <ErrorNote error={error} />
         {/* Enter in any field submits. */}
         <button type="submit" className="hidden" aria-hidden tabIndex={-1} />

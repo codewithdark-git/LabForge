@@ -1,4 +1,5 @@
 // Dependency-free SVG metric charts: one small multiple per metric key.
+// The scale helpers (niceStep, ticks, downsample, useWidth) are shared with ResourceChart.
 // Hover or arrow keys read exact step/value; long series are downsampled (min/max per bucket)
 // so extremes survive; an optional EMA smoothing line sits over the faint raw line.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
@@ -7,7 +8,7 @@ import { LineChart } from "lucide-react";
 import type { MetricPoint } from "../lib/api";
 import { Toggle } from "./ui";
 
-interface Pt { x: number; y: number }
+export interface Pt { x: number; y: number }
 interface Series {
   key: string;
   /** Finite points, sorted by x, downsampled to at most MAX_POINTS. */
@@ -26,7 +27,7 @@ const MAX_POINTS = 2000;
 const SMOOTH_WEIGHT = 0.6;
 const SMOOTH_KEY = "lf.metrics.smooth";
 
-function fmtMetric(v: number): string {
+export function fmtMetric(v: number): string {
   if (!Number.isFinite(v)) return String(v);
   const a = Math.abs(v);
   if (a === 0) return "0";
@@ -38,7 +39,7 @@ function fmtMetric(v: number): string {
 }
 
 /** "Nice" tick step (1, 2, 5 × 10^n) for about `count` intervals over [lo, hi]. */
-function niceStep(lo: number, hi: number, count: number) {
+export function niceStep(lo: number, hi: number, count: number) {
   const raw = (hi - lo) / Math.max(1, count);
   if (!(raw > 0) || !Number.isFinite(raw)) return 0;
   const mag = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -46,7 +47,7 @@ function niceStep(lo: number, hi: number, count: number) {
   return (norm > 5 ? 10 : norm > 2 ? 5 : norm > 1 ? 2 : 1) * mag;
 }
 
-function ticks(lo: number, hi: number, step: number): number[] {
+export function ticks(lo: number, hi: number, step: number): number[] {
   if (!(step > 0)) return [lo];
   const out: number[] = [];
   for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) {
@@ -57,7 +58,7 @@ function ticks(lo: number, hi: number, step: number): number[] {
 }
 
 /** Keep the first/last point and the min and max of each bucket, in x order. */
-function downsample(pts: Pt[], max: number): Pt[] {
+export function downsample(pts: Pt[], max: number): Pt[] {
   if (pts.length <= max) return pts;
   const buckets = Math.max(1, Math.floor((max - 2) / 2));
   const size = (pts.length - 2) / buckets;
@@ -125,7 +126,7 @@ function buildSeries(points: MetricPoint[]): Series[] {
   });
 }
 
-function useWidth<T extends HTMLElement>() {
+export function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [w, setW] = useState(0);
   useEffect(() => {

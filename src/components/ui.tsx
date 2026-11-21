@@ -322,3 +322,100 @@ export function Sparkline({
     </svg>
   );
 }
+
+// ---------- layout + data primitives (v0.3) ----------
+
+/** Small heading above a group of content: title, optional one-line description and actions. */
+export function SectionHeader({
+  title, description, actions, icon, className,
+}: { title: ReactNode; description?: ReactNode; actions?: ReactNode; icon?: ReactNode; className?: string }) {
+  return (
+    <div className={clsx("mb-3 flex items-end justify-between gap-3", className)}>
+      <div className="min-w-0">
+        <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+          {icon && <span className="text-fg-subtle">{icon}</span>}
+          {title}
+        </h2>
+        {description && <p className="mt-0.5 text-xs text-fg-muted">{description}</p>}
+      </div>
+      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+/** Surface container without a built-in title (use SectionHeader inside or above it). */
+export function Panel({ children, className, as: As = "section" }: { children: ReactNode; className?: string; as?: "section" | "div" | "article" }) {
+  return <As className={clsx("rounded-xl border border-border bg-surface", className)}>{children}</As>;
+}
+
+/** Empty state that always says what to do next; `action` is usually a Button. */
+export function EmptyState({
+  icon, title, children, action, compact, className,
+}: { icon?: ReactNode; title: string; children?: ReactNode; action?: ReactNode; compact?: boolean; className?: string }) {
+  return (
+    <div className={clsx("flex flex-col items-center justify-center text-center", compact ? "gap-1.5 py-6" : "gap-2.5 py-14", className)}>
+      {icon && <div className={clsx("flex items-center justify-center rounded-full bg-surface-2 text-fg-subtle", compact ? "size-8" : "size-11")}>{icon}</div>}
+      <div className="text-sm font-medium text-fg">{title}</div>
+      {children && <div className="max-w-md text-xs leading-relaxed text-fg-muted">{children}</div>}
+      {action && <div className="mt-1.5">{action}</div>}
+    </div>
+  );
+}
+
+/** Labelled value with a unit, for summary rows ("GPU time  4.2 h"). */
+export function Stat({ label, value, unit, hint, className }: { label: ReactNode; value: ReactNode; unit?: string; hint?: string; className?: string }) {
+  return (
+    <div className={clsx("min-w-0", className)} title={hint}>
+      <div className="truncate text-[11px] text-fg-subtle">{label}</div>
+      <div className="tabular truncate text-sm font-medium text-fg">
+        {value}{unit && <span className="ml-0.5 text-xs font-normal text-fg-muted">{unit}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** Label + value + bar, with an optional sparkline under it. `pct` is 0..100 or null. */
+export function Meter({
+  label, value, detail, pct, history, tone, sparkClass = "text-accent", className,
+}: {
+  label: ReactNode; value: ReactNode; detail?: ReactNode; pct: number | null | undefined;
+  history?: (number | null | undefined)[]; tone?: keyof typeof BAR_TONES; sparkClass?: string; className?: string;
+}) {
+  const auto = pct == null || !Number.isFinite(pct) ? "neutral" : pct >= 90 ? "bad" : pct >= 75 ? "warn" : "accent";
+  return (
+    <div className={clsx("space-y-1", className)}>
+      <div className="flex items-baseline gap-2 text-xs">
+        <span className="text-fg-muted">{label}</span>
+        <span className="tabular ml-auto font-medium text-fg">{value}</span>
+        {detail && <span className="tabular text-[11px] text-fg-subtle">{detail}</span>}
+      </div>
+      <ProgressBar value={pct ?? null} tone={tone ?? auto} label={typeof label === "string" ? label : undefined} />
+      {history && history.length > 1 && <Sparkline values={history} className={clsx("mt-0.5", sparkClass)} height={18} />}
+    </div>
+  );
+}
+
+/** Hours with one decimal ("4.2 h"); minutes under an hour ("25 min"). */
+export function formatHours(seconds?: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds)) return "n/a";
+  if (seconds < 60) return seconds <= 0 ? "0 min" : "< 1 min";
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  return `${(seconds / 3600).toFixed(1)} h`;
+}
+
+/** Megabytes as "812 MB" or "3.4 GB". */
+export function formatMb(mb?: number | null): string {
+  if (mb == null || !Number.isFinite(mb)) return "n/a";
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+}
+
+/** Relative time: "just now", "5 min ago", "3 h ago", "2 d ago", else a date. */
+export function timeAgo(ms?: number | null, now = Date.now()): string {
+  if (!ms) return "";
+  const s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  if (s < 86_400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 7 * 86_400) return `${Math.round(s / 86_400)} d ago`;
+  return new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" });
+}

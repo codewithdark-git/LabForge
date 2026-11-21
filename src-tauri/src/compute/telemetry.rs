@@ -2,10 +2,10 @@
 //! long-lived `nvidia-smi -l 2` child when present, active runs with clocks.
 //!
 //! Cadence: a sample is taken and broadcast as "compute://status" every 2 s while a
-//! LabForge window is focused or visible (not minimized) or a run is active, and
-//! every 30 s otherwise. The `nvidia-smi` child runs only in the fast mode (it is
-//! stopped after 30 s idle so a laptop's discrete GPU can sleep); idle samples use a
-//! one-shot query. Machines without `nvidia-smi` report gpu_source "none" and no GPU
+//! LOCAL run is active (this machine is doing the work), and every 30 s otherwise, so
+//! an idle app or a Kaggle-only workload costs almost no power. The `nvidia-smi` child
+//! runs only in the fast mode (it is stopped after 30 s idle so a laptop's discrete
+//! GPU can sleep); idle samples use a one-shot query. Machines without `nvidia-smi` report gpu_source "none" and no GPU
 //! rows: nothing is estimated or faked.
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::commands::CmdResult;
@@ -70,16 +70,20 @@ struct GpuState {
 static LATEST: Lazy<Mutex<Option<ComputeStatus>>> = Lazy::new(|| Mutex::new(None));
 static GPU: Lazy<Mutex<GpuState>> = Lazy::new(|| Mutex::new(GpuState::default()));
 static SMI: OnceCell<Option<PathBuf>> = OnceCell::new();
-/// Fast mode wanted (viewer present or run active); read by the nvidia-smi task.
-static FAST_MODE: AtomicBool = AtomicBool::new(true);
+/// Fast mode wanted (a local run is active); read by the nvidia-smi task.
+static FAST_MODE: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 pub async fn get_compute_status(state: State<'_, SharedState>) -> CmdResult<ComputeStatus> {
-    if let Some(s) = LATEST.lock().unwrap().clone() {
+    let st = state.inner().clone();
+    let cached = LATEST.lock().unwrap().clone();
+    if let Some(mut s) = cached {
+        // Machine metrics may be up to 30 s old in slow mode, but the run list must never be:
+        // re-query it so a poll cannot resurrect a finished run or hide a new one.
+        s.active_runs = active_runs(&st);
         return Ok(s);
     }
-    let st = state.inner().clone();
     let mut sys = sysinfo::System::new();
     sys.refresh_cpu_usage();
     tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(200))).await;
@@ -112,12 +116,33 @@ async fn sample_loop(app: AppHandle, st: SharedState) {
     let mut sys = sysinfo::System::new();
     sys.refresh_cpu_usage();
     let mut last_emit: Option<Instant> = None;
+    let mut was_fast = false;
+    let mut last_runs_sig: Option<Vec<(String, String)>> = None;
     loop {
         tokio::time::sleep(FAST).await;
-        let has_active = has_active_runs(&st);
-        let fast = has_active || viewer_present(&app).await;
+        let fast = has_active_local_runs(&st);
         FAST_MODE.store(fast, Ordering::SeqCst);
-        if !fast && last_emit.map(|t| t.elapsed() < SLOW).unwrap_or(false) {
+        // A local run just ended: emit once now so the panel does not lag 30 s behind.
+        let just_ended = was_fast && !fast;
+        was_fast = fast;
+        if !fast && !just_ended && last_emit.map(|t| t.elapsed() < SLOW).unwrap_or(false) {
+            // Slow mode: machine sampling waits, but the active run list (cheap DB query) is
+            // kept fresh. When it changes, re-emit the cached metrics with the new list.
+            let runs = active_runs(&st);
+            let sig = runs_signature(&runs);
+            if last_runs_sig.as_ref() != Some(&sig) {
+                let updated = {
+                    let mut guard = LATEST.lock().unwrap();
+                    guard.as_mut().map(|s| {
+                        s.active_runs = runs;
+                        s.clone()
+                    })
+                };
+                if let Some(s) = updated {
+                    let _ = app.emit("compute://status", &s);
+                }
+                last_runs_sig = Some(sig);
+            }
             continue;
         }
         if !fast {
@@ -128,10 +153,18 @@ async fn sample_loop(app: AppHandle, st: SharedState) {
             }
         }
         let s = sample(&mut sys, &st);
+        last_runs_sig = Some(runs_signature(&s.active_runs));
         *LATEST.lock().unwrap() = Some(s.clone());
         let _ = app.emit("compute://status", &s);
         last_emit = Some(Instant::now());
     }
+}
+
+/// Identity of the active run list: ids plus statuses, so a status change also counts.
+fn runs_signature(runs: &[crate::compute::Run]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = runs.iter().map(|r| (r.id.clone(), r.status.clone())).collect();
+    v.sort();
+    v
 }
 
 fn sample(sys: &mut sysinfo::System, st: &SharedState) -> ComputeStatus {
@@ -154,23 +187,16 @@ fn active_runs(st: &SharedState) -> Vec<crate::compute::Run> {
     crate::compute::list_runs(st, None).map(|v| v.into_iter().filter(|r| !r.is_terminal()).collect()).unwrap_or_default()
 }
 
-fn has_active_runs(st: &SharedState) -> bool {
+/// A local run is live: this machine's CPU/RAM/GPU are what matter right now.
+fn has_active_local_runs(st: &SharedState) -> bool {
     let db = st.db.lock().unwrap();
     let placeholders = crate::compute::TERMINAL.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
-    db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM runs WHERE status NOT IN ({placeholders}))"), [], |r| r.get::<_, i64>(0))
-        .map(|n| n != 0)
-        .unwrap_or(false)
-}
-
-/// Any LabForge window focused, or visible and not minimized.
-async fn viewer_present(app: &AppHandle) -> bool {
-    let app = app.clone();
-    tokio::task::spawn_blocking(move || {
-        app.webview_windows().values().any(|w| {
-            w.is_focused().unwrap_or(false) || (w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
-        })
-    })
-    .await
+    db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE backend='local' AND status NOT IN ({placeholders}))"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
     .unwrap_or(false)
 }
 
