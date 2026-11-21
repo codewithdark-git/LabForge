@@ -81,6 +81,7 @@ fn to_provider(r: Row) -> Provider {
 }
 
 fn load_rows(st: &SharedState) -> anyhow::Result<Vec<Row>> {
+    remember_state(st);
     let db = st.db.lock().unwrap();
     let mut stmt = db.prepare(&format!("SELECT {COLS} FROM providers ORDER BY created_at, rowid"))?;
     let v = stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -88,6 +89,7 @@ fn load_rows(st: &SharedState) -> anyhow::Result<Vec<Row>> {
 }
 
 fn load_row(st: &SharedState, id: &str) -> anyhow::Result<Option<Row>> {
+    remember_state(st);
     let db = st.db.lock().unwrap();
     Ok(db
         .query_row(&format!("SELECT {COLS} FROM providers WHERE id=?1"), [id], map_row)
@@ -347,11 +349,53 @@ pub struct ModelLimits {
     pub max_output_tokens: u32,
 }
 
-/// Limits for `model` on `provider` (known-model table, then a conservative default).
-/// (Implementation: agent-quality builder.)
+/// The app state, remembered the first time any provider lookup or request runs, so
+/// `model_limits` (which has no state parameter) can still read "llm.context.<model>".
+static APP_STATE: std::sync::OnceLock<std::sync::Weak<crate::state::AppState>> = std::sync::OnceLock::new();
+
+fn remember_state(st: &SharedState) {
+    let _ = APP_STATE.get_or_init(|| std::sync::Arc::downgrade(st));
+}
+
+/// Limits for `model` on `provider`: setting "llm.context.<model>" override, then the
+/// known-model table (exact id, then family prefix), then 32k/4k (8k/2k on local endpoints).
 pub fn model_limits(provider: &Provider, model: &str) -> ModelLimits {
-    let _ = (provider, model);
-    ModelLimits { context_tokens: 32_768, max_output_tokens: 4_096 }
+    match APP_STATE.get().and_then(|w| w.upgrade()) {
+        Some(st) => model_limits_for(&st, provider, model),
+        None => limits_from(provider, model, None),
+    }
+}
+
+/// `model_limits` with an explicit state (always sees the override setting).
+pub fn model_limits_for(st: &SharedState, provider: &Provider, model: &str) -> ModelLimits {
+    let ov = match db::get_setting::<Value>(st, &format!("llm.context.{model}")) {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    limits_from(provider, model, ov)
+}
+
+fn limits_from(provider: &Provider, model: &str, override_ctx: Option<f64>) -> ModelLimits {
+    let base = crate::llm_guard::lookup_limits(model).unwrap_or(if is_local_provider(provider) {
+        crate::llm_guard::LOCAL_DEFAULT_LIMITS
+    } else {
+        crate::llm_guard::DEFAULT_LIMITS
+    });
+    let (context_tokens, max_output_tokens) = crate::llm_guard::apply_context_override(base, override_ctx);
+    ModelLimits { context_tokens, max_output_tokens }
+}
+
+/// True while an LLM request waits on the shared limiter or a 429/503 backoff
+/// (for the "rate-limited" chat status).
+pub fn limiter_waiting() -> bool {
+    crate::llm_guard::limiter_waiting()
+}
+
+/// Per-endpoint (base URL + model) request and repair counters since app start.
+#[tauri::command]
+pub fn llm_diagnostics() -> Vec<crate::llm_guard::EndpointStats> {
+    crate::llm_guard::snapshot()
 }
 
 /// API key for a provider (None for keyless local endpoints).
@@ -396,7 +440,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// (repair tool calls leaked into content, re-ask once on an empty stop or invalid
 /// arguments, normalize ids), the shared request limiter, `max_tokens` from
 /// `model_limits`, and per-endpoint finish-reason counters.
-/// (Implementation: agent-quality builder. Today it delegates.)
+///
+/// Each kind of re-ask (empty reply, invalid arguments) happens at most once per call,
+/// so one guarded call makes at most three requests. Text from a discarded attempt
+/// has already been streamed to `on`; the returned `Completion` is the final attempt.
 pub async fn stream_chat_guarded(
     st: &SharedState,
     provider: &Provider,
@@ -404,9 +451,123 @@ pub async fn stream_chat_guarded(
     messages: &[Value],
     tools: &[Value],
     cancel: &CancellationToken,
-    on: impl FnMut(StreamEvent),
+    mut on: impl FnMut(StreamEvent),
 ) -> anyhow::Result<Completion> {
-    stream_chat(st, provider, model, messages, tools, cancel, on).await
+    use crate::llm_guard as g;
+    let endpoint = provider.base_url.as_str();
+    let known = g::tool_names(tools);
+    let mut msgs: Vec<Value> = messages.to_vec();
+    g::normalize_history(&mut msgs);
+    let mut empty_reasked = false;
+    let mut schema_reasked = false;
+    loop {
+        let mut c = stream_chat(st, provider, model, &msgs, tools, cancel, &mut on).await?;
+        let mut repairs: Vec<&str> = Vec::new();
+
+        // (1) tool calls leaked into content
+        if c.tool_calls.is_empty() && !known.is_empty() {
+            if let Some((calls, cleaned)) = g::extract_leaked_calls(&c.content, &known) {
+                c.tool_calls = calls;
+                c.content = cleaned;
+                c.finish_reason = Some("tool_calls".into());
+                repairs.push("leaked_calls");
+                g::bump(endpoint, model, g::Counter::LeakedRepaired);
+            }
+        }
+        // (4) ids: non-empty, unique across this turn's history
+        let mut used = g::history_call_ids(&msgs);
+        g::normalize_ids(&mut c.tool_calls, &mut used);
+
+        // (3) empty stop
+        let empty = c.tool_calls.is_empty()
+            && c.content.trim().is_empty()
+            && matches!(c.finish_reason.as_deref(), None | Some("stop") | Some("length") | Some("eos") | Some("end_turn"));
+        // (2) argument validation
+        let errors: Vec<(usize, String)> = if tools.is_empty() {
+            Vec::new()
+        } else {
+            c.tool_calls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, tc)| g::validate_call(tc, tools).err().map(|e| (i, e)))
+                .collect()
+        };
+
+        let will_reask_empty = empty && !empty_reasked;
+        let will_reask_schema = !errors.is_empty() && !schema_reasked;
+        if empty {
+            g::bump(endpoint, model, g::Counter::EmptyStop);
+            if will_reask_empty {
+                repairs.push("empty_reask");
+            }
+        }
+        if will_reask_schema {
+            repairs.push("schema_reask");
+            g::bump(endpoint, model, g::Counter::SchemaReask);
+        }
+        g::set_finish(endpoint, model, c.finish_reason.as_deref());
+        g::log_completion(st, endpoint, model, c.finish_reason.as_deref(), c.tool_calls.len(), &repairs);
+
+        if will_reask_empty {
+            empty_reasked = true;
+            msgs.push(json!({"role": "user", "content": "Your last reply was empty. Continue: either call a tool or answer."}));
+            continue;
+        }
+        if will_reask_schema {
+            schema_reasked = true;
+            push_schema_reask(&mut msgs, &c, &errors);
+            continue;
+        }
+        return Ok(c);
+    }
+}
+
+/// Append the invalid attempt plus a corrective message for each call.
+fn push_schema_reask(msgs: &mut Vec<Value>, c: &Completion, errors: &[(usize, String)]) {
+    let err_for = |i: usize| errors.iter().find(|(j, _)| *j == i).map(|(_, e)| e.as_str());
+    if !c.tools_unsupported {
+        let calls: Vec<Value> = c
+            .tool_calls
+            .iter()
+            .map(|t| json!({"id": t.id, "type": "function", "function": {"name": t.name, "arguments": t.arguments}}))
+            .collect();
+        let content = if c.content.trim().is_empty() { Value::Null } else { json!(c.content) };
+        msgs.push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
+        for (i, t) in c.tool_calls.iter().enumerate() {
+            let text = match err_for(i) {
+                Some(e) => format!(
+                    "Error: invalid arguments for `{}`: {e}. The call was not executed. Send the call again with arguments that match the tool's JSON schema.",
+                    t.name
+                ),
+                None => "Not executed because another call in the same reply was invalid. Send it again together with the corrected call.".to_string(),
+            };
+            msgs.push(json!({"role": "tool", "tool_call_id": t.id, "content": text}));
+        }
+    } else {
+        let rendered: Vec<String> = c.tool_calls.iter().map(|t| format!("{}({})", t.name, t.arguments)).collect();
+        let mut content = c.content.trim().to_string();
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&rendered.join("\n"));
+        msgs.push(json!({"role": "assistant", "content": content}));
+        let lines: Vec<String> = errors
+            .iter()
+            .filter_map(|(i, e)| c.tool_calls.get(*i).map(|t| format!("- `{}`: {e}", t.name)))
+            .collect();
+        msgs.push(json!({
+            "role": "user",
+            "content": format!("None of those tool calls were executed; these had invalid arguments:\n{}\nReply again with corrected calls whose arguments match the tool schemas.", lines.join("\n"))
+        }));
+    }
+}
+
+/// Which output-length parameter a provider accepts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TokenParam {
+    MaxTokens,
+    MaxCompletionTokens,
+    Omit,
 }
 
 pub async fn stream_chat(
@@ -418,18 +579,35 @@ pub async fn stream_chat(
     cancel: &CancellationToken,
     mut on: impl FnMut(StreamEvent),
 ) -> anyhow::Result<Completion> {
+    use crate::llm_guard as g;
+    remember_state(st);
     let mut use_tools = !tools.is_empty();
     let mut tools_unsupported = false;
+    let max_out = model_limits_for(st, provider, model).max_output_tokens;
+    let mut token_param = if provider.base_url.contains("api.openai.com") {
+        TokenParam::MaxCompletionTokens
+    } else {
+        TokenParam::MaxTokens
+    };
+    let mut retries: u32 = 0;
+    let mut waited = Duration::ZERO;
     loop {
         let mut body = json!({
             "model": model,
             "messages": messages,
             "stream": true,
         });
+        match token_param {
+            TokenParam::MaxTokens => body["max_tokens"] = json!(max_out),
+            TokenParam::MaxCompletionTokens => body["max_completion_tokens"] = json!(max_out),
+            TokenParam::Omit => {}
+        }
         if use_tools {
             body["tools"] = Value::Array(tools.to_vec());
             body["tool_choice"] = json!("auto");
         }
+        g::acquire(st, cancel).await?;
+        g::bump(&provider.base_url, model, g::Counter::Request);
         let url = format!("{}/chat/completions", provider.base_url);
         let mut req = st
             .http
@@ -452,11 +630,47 @@ pub async fn stream_chat(
         };
         let status = resp.status();
         if !status.is_success() {
+            let retry_after =
+                g::parse_retry_after(resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|h| h.to_str().ok()));
             let text = tokio::select! {
                 _ = cancel.cancelled() => bail!("cancelled"),
                 t = resp.text() => t.unwrap_or_default(),
             };
+            let code = status.as_u16();
+            if code == 429 || code == 503 {
+                if code == 429 {
+                    g::bump(&provider.base_url, model, g::Counter::Http429);
+                }
+                if let Some(d) = g::backoff_delay(retries, retry_after, waited, g::jitter()) {
+                    retries += 1;
+                    waited += d;
+                    eprintln!("[llm] {} returned HTTP {code}; retry {retries}/{} in {:.1} s", provider.name, g::MAX_RETRIES, d.as_secs_f64());
+                    g::backoff_sleep(d, cancel).await?;
+                    continue;
+                }
+                let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
+                if retries > 0 {
+                    msg.push_str(&format!(" (still failing after {retries} retries over {} s)", waited.as_secs()));
+                }
+                msg.push_str(if code == 429 {
+                    ". The provider is rate limiting. Wait a minute and try again, or lower the request rate (setting llm.rpm)."
+                } else {
+                    ". The provider is temporarily unavailable; try again in a few minutes."
+                });
+                bail!(msg);
+            }
             let lower = text.to_lowercase();
+            // Output-length parameter quirks: some endpoints want max_completion_tokens, some reject both.
+            if (code == 400 || code == 422) && token_param != TokenParam::Omit {
+                if token_param == TokenParam::MaxTokens && lower.contains("max_completion_tokens") {
+                    token_param = TokenParam::MaxCompletionTokens;
+                    continue;
+                }
+                if lower.contains("max_tokens") || lower.contains("max_completion_tokens") || lower.contains("max_new_tokens") {
+                    token_param = TokenParam::Omit;
+                    continue;
+                }
+            }
             let tool_related = lower.contains("tool") || lower.contains("function");
             if use_tools && (status.as_u16() == 400 || status.as_u16() == 422) && tool_related {
                 use_tools = false;
@@ -467,7 +681,6 @@ pub async fn stream_chat(
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
                 404 => msg.push_str(&format!(". Check the base URL and that the model '{model}' exists.")),
-                429 => msg.push_str(". The provider is rate limiting; wait a moment and try again."),
                 _ => {}
             }
             bail!(msg);
@@ -823,5 +1036,129 @@ mod tests {
         assert_eq!(c.tool_calls[0].id, "a");
         assert!(c.tool_calls[1].id.starts_with("call_"));
         assert_eq!(c.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    /// Minimal HTTP/1.1 mock: answers each request with the next scripted (status, extra headers, body)
+    /// and records request bodies.
+    async fn mock_server(script: Vec<(u16, &'static str, String)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            for (status, headers, body) in script {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..h]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            let v: Value = serde_json::from_slice(&buf[h + 4..h + 4 + len]).unwrap_or(Value::Null);
+                            seen2.lock().unwrap().push(v);
+                            break;
+                        }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), seen)
+    }
+
+    fn test_state() -> SharedState {
+        let dir = std::env::temp_dir().join(format!("lf-llm-test-{}", uuid::Uuid::new_v4().simple()));
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        let st: SharedState = std::sync::Arc::new(crate::state::AppState {
+            db: std::sync::Mutex::new(conn),
+            data_dir: dir,
+            http: reqwest::Client::new(),
+            turns: std::sync::Mutex::new(Default::default()),
+            run_watchers: std::sync::Mutex::new(Default::default()),
+            chat_status: std::sync::Mutex::new(Default::default()),
+        });
+        db::set_setting(&st, "llm.rpm", &json!(600)).unwrap();
+        st
+    }
+
+    fn msg_body(content: Value, tool_calls: Value, finish: &str) -> String {
+        json!({"choices":[{"message":{"role":"assistant","content":content,"tool_calls":tool_calls},"finish_reason":finish}]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn guarded_backoff_empty_leaked_and_schema_reask() {
+        let script = vec![
+            (429, "Retry-After: 0\r\n", r#"{"error":{"message":"slow down"}}"#.to_string()),
+            (200, "", msg_body(json!(""), Value::Null, "stop")),
+            (200, "", msg_body(json!("Reading.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call>"), Value::Null, "stop")),
+            (200, "", msg_body(Value::Null, json!([{"id":"","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.py\"}"}}]), "tool_calls")),
+        ];
+        let (base, seen) = mock_server(script).await;
+        let st = test_state();
+        let provider = Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "custom".into(), base_url: base.clone(),
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        };
+        let tools = vec![json!({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})];
+        let msgs = vec![json!({"role":"user","content":"look at a.py"})];
+        let cancel = CancellationToken::new();
+        let c = stream_chat_guarded(&st, &provider, "google/gemma-4-31b-it", &msgs, &tools, &cancel, |_| {}).await.unwrap();
+        assert_eq!(c.tool_calls.len(), 1);
+        assert_eq!(c.tool_calls[0].arguments, r#"{"path":"a.py"}"#);
+        assert!(!c.tool_calls[0].id.is_empty());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0]["max_tokens"], 8192);
+        let last_user = |v: &Value| v["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(last_user(&seen[2])["content"].as_str().unwrap().contains("Your last reply was empty"));
+        let tool_msg = last_user(&seen[3]);
+        assert_eq!(tool_msg["role"], "tool");
+        assert!(tool_msg["content"].as_str().unwrap().contains("missing required key `path`"));
+        let n = seen[3]["messages"].as_array().unwrap().len();
+        let attempt = &seen[3]["messages"][n - 2];
+        assert_eq!(attempt["content"], "Reading.");
+        assert_eq!(attempt["tool_calls"][0]["id"], tool_msg["tool_call_id"]);
+        let stats = crate::llm_guard::snapshot().into_iter().find(|s| s.endpoint == base).unwrap();
+        assert_eq!((stats.requests, stats.http_429, stats.empty_stops, stats.leaked_calls_repaired, stats.schema_reasks), (4, 1, 1, 1, 1));
+        let log = std::fs::read_to_string(st.data_dir.join("diagnostics").join("llm.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn guarded_gives_up_after_one_reask_and_cancel_stops_backoff() {
+        let script = vec![
+            (200, "", msg_body(json!(""), Value::Null, "stop")),
+            (200, "", msg_body(json!(""), Value::Null, "stop")),
+            (429, "Retry-After: 30\r\n", "{}".to_string()),
+        ];
+        let (base, _seen) = mock_server(script).await;
+        let st = test_state();
+        let provider = Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "custom".into(), base_url: base,
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        };
+        let cancel = CancellationToken::new();
+        let msgs = vec![json!({"role":"user","content":"hi"})];
+        let c = stream_chat_guarded(&st, &provider, "m", &msgs, &[], &cancel, |_| {}).await.unwrap();
+        assert!(c.content.is_empty() && c.tool_calls.is_empty());
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = stream_chat(&st, &provider, "m", &msgs, &[], &cancel, |_| {}).await.unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

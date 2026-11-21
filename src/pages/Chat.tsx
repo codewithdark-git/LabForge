@@ -7,11 +7,13 @@ import {
   ArrowDown, ArrowUp, Bot, FolderCog, Loader2, MessagesSquare, Plus, Settings2, Sparkles, Square, SquareTerminal, Trash2,
 } from "lucide-react";
 import {
-  AGENT_LABELS, api, errText, events, type AgentId, type AgentInfo, type Chat, type ExternalAgentId, type Message, type Provider,
+  AGENT_LABELS, api, errText, events, type AgentId, type AgentInfo, type Chat, type ChatStatus, type ExternalAgentId, type Message, type Provider,
 } from "../lib/api";
 import { useApp } from "../lib/store";
-import { Badge, Button, Empty, ErrorNote, Field, Input, Select, formatTime } from "../components/ui";
+import { isBusy, useChatStatus, useLive } from "../lib/status";
+import { Badge, Button, Empty, ErrorNote, Field, Input, Kbd, Select, formatTime } from "../components/ui";
 import MessageView from "../components/MessageView";
+import StatusBadge, { Dots } from "../components/StatusBadge";
 import ProjectDialog, { Modal } from "../components/ProjectDialog";
 
 const PERMISSION_LABELS: Record<string, string> = {
@@ -22,12 +24,21 @@ const PERMISSION_LABELS: Record<string, string> = {
 };
 const modesFor = (agent: AgentId) => (agent === "builtin" ? ["ask", "auto"] : ["ask", "auto", "full", "plan"]);
 
-const EXAMPLES = [
-  "Survey recent papers on parameter-efficient fine-tuning and propose 3 experiments for this repo",
-  "Read the code and explain the training loop, data pipeline and where the metrics are computed",
-  "Add ::lf:: metric logging to train.py and run a smoke test on local GPU",
-  "Run a learning-rate sweep (3 values) on Kaggle and compare final validation loss",
+const EXAMPLES: { title: string; prompt: string }[] = [
+  { title: "Run it in the background", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
+  { title: "Understand the code", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
+  { title: "Instrument and smoke-test", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
+  { title: "Compare a sweep", prompt: "Run a learning-rate sweep (3 values) on Kaggle and compare the final validation loss when they finish." },
+  { title: "Plan from the literature", prompt: "Survey recent papers on parameter-efficient fine-tuning and propose 3 experiments for this repo." },
+  { title: "Find what broke", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
 ];
+
+/** Run ids named by a hidden notice message (for the "No new findings from run X" line). */
+function runIdsOf(m?: Message): string[] | undefined {
+  if (!m?.hidden) return undefined;
+  const ids = m.parts.flatMap((p) => (p.type === "notice" && p.runId ? [p.runId] : []));
+  return ids.length ? Array.from(new Set(ids)) : undefined;
+}
 
 // ---------- new chat picker ----------
 
@@ -163,10 +174,10 @@ function NewChatDialog({
 // ---------- composer ----------
 
 function Composer({
-  running, disabled, onSend, onStop, draft, setDraft, focusKey,
+  running, disabled, onSend, onStop, draft, setDraft, focusKey, status, approvalPending,
 }: {
   running: boolean; disabled?: boolean; onSend: (t: string) => Promise<boolean>; onStop: () => void;
-  draft: string; setDraft: (s: string) => void; focusKey: string;
+  draft: string; setDraft: (s: string) => void; focusKey: string; status?: ChatStatus; approvalPending?: boolean;
 }) {
   const ta = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
@@ -194,18 +205,33 @@ function Composer({
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      // With an approval pending and nothing typed, let Enter reach the approval card.
+      if (approvalPending && !draft.trim()) return;
       e.preventDefault();
       send();
-    } else if (e.key === "Escape" && running) {
+    } else if (e.key === "Escape" && running && !approvalPending) {
       e.preventDefault();
       setStopping(true);
       onStop();
     }
   };
 
+  const showStatus = !!status && status.state !== "idle";
   return (
-    <div className="border-t border-border bg-surface px-4 py-3">
-      <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-lg border border-border bg-bg px-3 py-2 focus-within:ring-2 focus-within:ring-accent/40">
+    <div className="border-t border-border bg-surface px-4 pb-3 pt-2">
+      <div className="mx-auto mb-1.5 flex h-5 max-w-3xl items-center gap-2 text-[11px] text-fg-subtle">
+        {showStatus ? <StatusBadge status={status} showMessage /> : <span>Ready</span>}
+        <span className="ml-auto hidden items-center gap-1 sm:inline-flex">
+          {approvalPending ? (
+            <><Kbd>Enter</Kbd> approve <Kbd className="ml-1.5">Esc</Kbd> deny</>
+          ) : running ? (
+            <><Kbd>Esc</Kbd> stop</>
+          ) : (
+            <><Kbd>Enter</Kbd> send <Kbd className="ml-1.5">Shift</Kbd><Kbd>Enter</Kbd> new line</>
+          )}
+        </span>
+      </div>
+      <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-lg border border-border bg-bg px-3 py-2 transition-[border-color,box-shadow] focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/20">
         <textarea
           ref={ta}
           rows={1}
@@ -213,7 +239,7 @@ function Composer({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
           disabled={disabled}
-          placeholder={running ? "The agent is working… (Esc to stop)" : "Message the agent. Enter to send, Shift+Enter for a new line"}
+          placeholder={running ? "The agent is working. You can type your next message." : "Message the agent"}
           aria-label="Message"
           className="max-h-60 min-h-[24px] flex-1 resize-none bg-transparent py-1 text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
         />
@@ -261,7 +287,11 @@ export default function ChatPage() {
   const stick = useRef(true);
 
   const chat = useMemo(() => chats?.find((c) => c.id === chatId) ?? null, [chats, chatId]);
-  const isRunning = !!chatId && running.has(chatId);
+  const status = useChatStatus(chatId);
+  const statuses = useLive((s) => s.byChat);
+  const unseen = useLive((s) => s.unseen);
+  // A turn is running if we started it here or the backend says so (notice turns start on their own).
+  const isRunning = !!chatId && (running.has(chatId) || isBusy(status?.state));
 
   const loadChats = useCallback(async () => {
     if (!projectId) return;
@@ -349,7 +379,7 @@ export default function ChatPage() {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages, isRunning, turnError]);
+  }, [messages, isRunning, turnError, status?.state]);
 
   const onScroll = () => {
     const el = scroller.current;
@@ -431,6 +461,8 @@ export default function ChatPage() {
 
   const last = messages?.[messages.length - 1];
   const waitingFirstToken = isRunning && (!last || last.role === "user");
+  const approvalPending = status?.state === "waiting_approval"
+    || !!last?.parts.some((p) => p.type === "tool" && p.status === "pending_approval");
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => chatId && setDrafts((d) => ({ ...d, [chatId]: s }));
 
@@ -439,7 +471,7 @@ export default function ChatPage() {
       {/* chat list */}
       <aside className="flex w-64 shrink-0 flex-col border-r border-border bg-surface/50">
         <div className="flex items-center justify-between px-3 py-3">
-          <span className="truncate text-xs font-semibold uppercase tracking-wide text-fg-subtle" title={project?.name}>Chats</span>
+          <span className="truncate text-xs font-semibold text-fg-muted" title={project?.name}>Chats</span>
           <Button size="sm" variant="primary" onClick={openPicker}><Plus className="size-3.5" /> New chat</Button>
         </div>
         {listError && <div className="px-3 pb-2"><ErrorNote error={listError} /></div>}
@@ -458,10 +490,16 @@ export default function ChatPage() {
               )}
             >
               <span className="flex items-center gap-1.5">
-                {running.has(c.id) && <Loader2 className="size-3 shrink-0 animate-spin text-accent" />}
-                <span className="truncate text-sm text-fg">{c.title || "New chat"}</span>
+                <span className={clsx("min-w-0 flex-1 truncate text-sm", unseen[c.id] && c.id !== chatId ? "font-semibold text-fg" : "text-fg")}>{c.title || "New chat"}</span>
+                {statuses[c.id] && statuses[c.id].state !== "idle" ? (
+                  <StatusBadge status={statuses[c.id]} variant="icon" />
+                ) : running.has(c.id) ? (
+                  <StatusBadge status="thinking" variant="icon" />
+                ) : unseen[c.id] && c.id !== chatId ? (
+                  <span className="size-2 shrink-0 rounded-full bg-accent" role="status" aria-label="New report" title="New report" />
+                ) : null}
               </span>
-              <span className="truncate text-[11px] text-fg-subtle">{AGENT_LABELS[c.agent] ?? c.agent} · {formatTime(c.updatedAt)}</span>
+              <span className="truncate text-[11px] text-fg-subtle">{AGENT_LABELS[c.agent] ?? c.agent}, {formatTime(c.updatedAt)}</span>
             </button>
           ))}
         </nav>
@@ -480,7 +518,10 @@ export default function ChatPage() {
           <>
             <header className="flex items-center gap-3 border-b border-border px-5 py-2.5">
               <div className="min-w-0 flex-1">
-                <h1 className="truncate text-sm font-semibold text-fg" title={chat.title}>{chat.title || "New chat"}</h1>
+                <div className="flex min-w-0 items-center gap-2">
+                  <h1 className="truncate text-sm font-semibold text-fg" title={chat.title}>{chat.title || "New chat"}</h1>
+                  <StatusBadge status={status ?? (isRunning ? "thinking" : null)} className="shrink-0" />
+                </div>
                 <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-fg-muted">
                   <Badge tone={chat.agent === "builtin" ? "info" : "neutral"}>
                     {chat.agent === "builtin" ? <Sparkles className="size-3" /> : <Bot className="size-3" />}
@@ -520,7 +561,7 @@ export default function ChatPage() {
             </header>
 
             <div className="relative min-h-0 flex-1">
-              <div ref={scroller} onScroll={onScroll} className="absolute inset-0 overflow-y-auto">
+              <div ref={scroller} onScroll={onScroll} className="lf-transcript absolute inset-0 overflow-y-auto">
                 <div className="mx-auto max-w-3xl space-y-5 px-5 py-5">
                   {agentUnavailable && (
                     <div className="flex items-center gap-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-fg">
@@ -544,29 +585,46 @@ export default function ChatPage() {
                   )}
                   {messages && messages.length === 0 && !isRunning && (
                     <div className="py-10">
-                      <div className="mb-4 text-center">
-                        <div className="text-sm font-medium text-fg">What should we research?</div>
-                        <div className="mt-1 text-xs text-fg-muted">Pick an example or write your own. The agent works in {project?.name ?? "this project"}.</div>
+                      <div className="mb-5">
+                        <div className="text-base font-semibold text-fg">What should we work on?</div>
+                        <div className="mt-1 text-xs text-fg-muted">
+                          The agent works in {project?.name ?? "this project"}. Long runs keep going after the reply: when one finishes, the result is reported here.
+                        </div>
                       </div>
                       <div className="grid gap-2 sm:grid-cols-2">
                         {EXAMPLES.map((ex) => (
                           <button
-                            key={ex}
+                            key={ex.prompt}
                             type="button"
-                            onClick={() => setDraft(ex)}
-                            className="rounded-lg border border-border bg-surface px-3 py-2.5 text-left text-xs text-fg-muted transition-colors hover:border-accent/40 hover:text-fg"
+                            onClick={() => setDraft(ex.prompt)}
+                            className="group rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-accent/40 hover:bg-surface-2/50"
                           >
-                            {ex}
+                            <span className="block text-xs font-medium text-fg">{ex.title}</span>
+                            <span className="mt-0.5 block text-xs text-fg-muted group-hover:text-fg">{ex.prompt}</span>
                           </button>
                         ))}
                       </div>
                     </div>
                   )}
                   {messages?.map((m, i) => (
-                    <MessageView key={m.id} message={m} chatId={chat.id} live={isRunning && i === messages.length - 1} />
+                    <MessageView
+                      key={m.id}
+                      message={m}
+                      chatId={chat.id}
+                      live={isRunning && i === messages.length - 1}
+                      noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
+                    />
                   ))}
                   {waitingFirstToken && (
-                    <div className="flex items-center gap-2 text-xs text-fg-subtle"><Loader2 className="size-3.5 animate-spin" /> Working…</div>
+                    <div className="flex h-5 items-center gap-2 text-xs text-fg-subtle" role="status">
+                      <Dots /> {status?.message?.trim() || "Working"}
+                    </div>
+                  )}
+                  {!isRunning && status?.state === "waiting_run" && (
+                    <div className="flex items-center gap-2 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg-muted" role="status">
+                      <StatusBadge status="waiting_run" />
+                      <span className="min-w-0 flex-1">{status.message?.trim() || "The agent will report back here when the run finishes. You can close this chat."}</span>
+                    </div>
                   )}
                   <ErrorNote error={turnError} />
                   <ErrorNote error={actionError} />
@@ -576,9 +634,9 @@ export default function ChatPage() {
                 <button
                   type="button"
                   onClick={jumpToBottom}
-                  className="absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-surface px-3 py-1 text-xs text-fg-muted shadow-sm hover:text-fg"
+                  className="animate-lf-fade absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 text-xs text-fg-muted shadow-pop hover:text-fg"
                 >
-                  <ArrowDown className="size-3.5" /> Jump to latest
+                  {isRunning ? <Dots /> : <ArrowDown className="size-3.5" />} Jump to latest
                 </button>
               )}
             </div>
@@ -590,6 +648,8 @@ export default function ChatPage() {
               draft={draft}
               setDraft={setDraft}
               focusKey={chat.id}
+              status={status ?? (isRunning ? { chatId: chat.id, state: "thinking", message: "Working", updatedAt: 0 } : undefined)}
+              approvalPending={approvalPending}
             />
           </>
         )}

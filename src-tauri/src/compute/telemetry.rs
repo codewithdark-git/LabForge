@@ -1,13 +1,29 @@
 //! Live compute profile for the side panel: CPU/RAM (sysinfo), NVIDIA GPU via a
-//! long-lived `nvidia-smi` sampler when present, active runs with clocks.
-//! Broadcast as "compute://status" every ~2 s while sampling. (Implementation: compute builder.)
+//! long-lived `nvidia-smi -l 2` child when present, active runs with clocks.
+//!
+//! Cadence: a sample is taken and broadcast as "compute://status" every 2 s while a
+//! LabForge window is focused or visible (not minimized) or a run is active, and
+//! every 30 s otherwise. The `nvidia-smi` child runs only in the fast mode (it is
+//! stopped after 30 s idle so a laptop's discrete GPU can sleep); idle samples use a
+//! one-shot query. Machines without `nvidia-smi` report gpu_source "none" and no GPU
+//! rows: nothing is estimated or faked.
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::commands::CmdResult;
+use crate::db;
+use crate::proc;
 use crate::state::SharedState;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuSample {
     pub name: String,
@@ -34,13 +50,330 @@ pub struct ComputeStatus {
     pub sampled_at: i64,
 }
 
-#[tauri::command]
-pub async fn get_compute_status(state: State<'_, SharedState>) -> CmdResult<ComputeStatus> {
-    let _ = state;
-    Ok(ComputeStatus { gpu_source: "none".into(), ..Default::default() })
+const FAST: Duration = Duration::from_secs(2);
+const SLOW: Duration = Duration::from_secs(30);
+/// Stop the long-lived nvidia-smi child after this long without a viewer or active run.
+const GPU_IDLE_STOP: Duration = Duration::from_secs(30);
+const SMI_ONESHOT_TIMEOUT: Duration = Duration::from_secs(10);
+const SMI_MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const QUERY: &str = "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu";
+const FORMAT: &str = "--format=csv,noheader,nounits";
+
+#[derive(Debug, Clone, Default)]
+struct GpuState {
+    /// true once nvidia-smi answered with at least one GPU
+    nvidia: bool,
+    gpus: Vec<GpuSample>,
+    at: Option<Instant>,
 }
 
-/// Start the background sampler (call once at startup).
+static LATEST: Lazy<Mutex<Option<ComputeStatus>>> = Lazy::new(|| Mutex::new(None));
+static GPU: Lazy<Mutex<GpuState>> = Lazy::new(|| Mutex::new(GpuState::default()));
+static SMI: OnceCell<Option<PathBuf>> = OnceCell::new();
+/// Fast mode wanted (viewer present or run active); read by the nvidia-smi task.
+static FAST_MODE: AtomicBool = AtomicBool::new(true);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub async fn get_compute_status(state: State<'_, SharedState>) -> CmdResult<ComputeStatus> {
+    if let Some(s) = LATEST.lock().unwrap().clone() {
+        return Ok(s);
+    }
+    let st = state.inner().clone();
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_usage();
+    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(200))).await;
+    if gpu_snapshot().at.is_none() {
+        refresh_gpu_oneshot().await;
+    }
+    let s = sample(&mut sys, &st);
+    *LATEST.lock().unwrap() = Some(s.clone());
+    Ok(s)
+}
+
+/// Start the background sampler (call once at startup). Also starts the Kaggle quota refresher.
 pub fn spawn_sampler(app: AppHandle, st: SharedState) {
-    let _ = (app, st);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    super::quota::spawn_refresher(st.clone());
+    tauri::async_runtime::spawn(async move {
+        let smi = tokio::task::spawn_blocking(find_nvidia_smi).await.ok().flatten();
+        let _ = SMI.set(smi.clone());
+        if let Some(path) = smi {
+            refresh_gpu_oneshot().await;
+            tauri::async_runtime::spawn(gpu_loop(path));
+        }
+        sample_loop(app, st).await;
+    });
+}
+
+async fn sample_loop(app: AppHandle, st: SharedState) {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_usage();
+    let mut last_emit: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(FAST).await;
+        let has_active = has_active_runs(&st);
+        let fast = has_active || viewer_present(&app).await;
+        FAST_MODE.store(fast, Ordering::SeqCst);
+        if !fast && last_emit.map(|t| t.elapsed() < SLOW).unwrap_or(false) {
+            continue;
+        }
+        if !fast {
+            // The long-lived child may be stopped; take one fresh reading instead.
+            let stale = gpu_snapshot().at.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true);
+            if stale && SMI.get().map(|s| s.is_some()).unwrap_or(false) {
+                refresh_gpu_oneshot().await;
+            }
+        }
+        let s = sample(&mut sys, &st);
+        *LATEST.lock().unwrap() = Some(s.clone());
+        let _ = app.emit("compute://status", &s);
+        last_emit = Some(Instant::now());
+    }
+}
+
+fn sample(sys: &mut sysinfo::System, st: &SharedState) -> ComputeStatus {
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    let g = gpu_snapshot();
+    let cpu = sys.global_cpu_usage() as f64;
+    ComputeStatus {
+        cpu_pct: if cpu.is_finite() { cpu.clamp(0.0, 100.0) } else { 0.0 },
+        ram_used_mb: sys.used_memory() as f64 / 1_048_576.0,
+        ram_total_mb: sys.total_memory() as f64 / 1_048_576.0,
+        gpus: if g.nvidia { g.gpus } else { Vec::new() },
+        gpu_source: if g.nvidia { "nvidia-smi" } else { "none" }.into(),
+        active_runs: active_runs(st),
+        sampled_at: db::now_ms(),
+    }
+}
+
+fn active_runs(st: &SharedState) -> Vec<crate::compute::Run> {
+    crate::compute::list_runs(st, None).map(|v| v.into_iter().filter(|r| !r.is_terminal()).collect()).unwrap_or_default()
+}
+
+fn has_active_runs(st: &SharedState) -> bool {
+    let db = st.db.lock().unwrap();
+    let placeholders = crate::compute::TERMINAL.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
+    db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM runs WHERE status NOT IN ({placeholders}))"), [], |r| r.get::<_, i64>(0))
+        .map(|n| n != 0)
+        .unwrap_or(false)
+}
+
+/// Any LabForge window focused, or visible and not minimized.
+async fn viewer_present(app: &AppHandle) -> bool {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app.webview_windows().values().any(|w| {
+            w.is_focused().unwrap_or(false) || (w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+// ---------- nvidia-smi ----------
+
+fn find_nvidia_smi() -> Option<PathBuf> {
+    proc::which("nvidia-smi").or_else(|| {
+        let mut cands = vec![PathBuf::from("C:/Windows/System32/nvidia-smi.exe")];
+        if let Some(pf) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")) {
+            cands.push(PathBuf::from(pf).join("NVIDIA Corporation").join("NVSMI").join("nvidia-smi.exe"));
+        }
+        cands.into_iter().find(|p| p.is_file())
+    })
+}
+
+fn gpu_snapshot() -> GpuState {
+    GPU.lock().unwrap().clone()
+}
+
+fn set_gpus(gpus: Vec<GpuSample>) {
+    let mut g = GPU.lock().unwrap();
+    g.nvidia = !gpus.is_empty();
+    g.gpus = gpus;
+    g.at = Some(Instant::now());
+}
+
+/// One `nvidia-smi` query (no -l). Updates the shared GPU state; returns the GPU count.
+async fn refresh_gpu_oneshot() -> usize {
+    let Some(Some(smi)) = SMI.get().cloned() else { return 0 };
+    let fut = proc::command(&smi)
+        .args([QUERY, FORMAT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let gpus = match tokio::time::timeout(SMI_ONESHOT_TIMEOUT, fut).await {
+        Ok(Ok(out)) if out.status.success() => parse_smi_output(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    };
+    let n = gpus.len();
+    set_gpus(gpus);
+    n
+}
+
+/// Keeps ONE `nvidia-smi ... -l 2` child alive while in fast mode; restarts it with backoff.
+async fn gpu_loop(smi: PathBuf) {
+    let mut backoff = FAST;
+    loop {
+        while !FAST_MODE.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let n = refresh_gpu_oneshot().await;
+        if n == 0 {
+            // Driver not answering (or no NVIDIA GPU after all): report none, retry later.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(SMI_MAX_BACKOFF);
+            continue;
+        }
+        let started = Instant::now();
+        let stopped_for_idle = run_smi_child(&smi, n).await;
+        if stopped_for_idle {
+            backoff = FAST;
+            continue;
+        }
+        backoff = if started.elapsed() > Duration::from_secs(60) { FAST } else { (backoff * 2).min(SMI_MAX_BACKOFF) };
+        tokio::time::sleep(backoff).await;
+    }
+}
+
+/// Run the looping child until it exits (false) or the app has been idle long enough (true).
+async fn run_smi_child(smi: &PathBuf, n: usize) -> bool {
+    let mut cmd = proc::command(smi);
+    cmd.args([QUERY, FORMAT, "-l", "2"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return false;
+    };
+    let mut lines = BufReader::new(stdout).lines();
+    let mut batch: Vec<GpuSample> = Vec::with_capacity(n);
+    let mut idle_since: Option<Instant> = None;
+    let idle = loop {
+        if FAST_MODE.load(Ordering::SeqCst) {
+            idle_since = None;
+        } else if idle_since.get_or_insert_with(Instant::now).elapsed() > GPU_IDLE_STOP {
+            break true;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+            Err(_) => continue,
+            Ok(Ok(Some(line))) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match parse_smi_line(&line) {
+                    Some(g) => {
+                        batch.push(g);
+                        if batch.len() == n {
+                            set_gpus(std::mem::replace(&mut batch, Vec::with_capacity(n)));
+                        }
+                    }
+                    None => batch.clear(),
+                }
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => break false,
+        }
+    };
+    let _ = child.kill().await;
+    idle
+}
+
+fn parse_smi_output(text: &str) -> Vec<GpuSample> {
+    text.lines().filter(|l| !l.trim().is_empty()).filter_map(parse_smi_line).collect()
+}
+
+/// One CSV line: name, util %, mem used MiB, mem total MiB, power W, power limit W, temp °C.
+/// Parsed from the right so a name containing a comma still works.
+fn parse_smi_line(line: &str) -> Option<GpuSample> {
+    let parts: Vec<&str> = line.trim().rsplitn(7, ',').map(str::trim).collect();
+    if parts.len() != 7 {
+        return None;
+    }
+    let name = parts[6].to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let nums: Vec<Option<f64>> = parts[..6].iter().rev().map(|v| smi_num(v)).collect();
+    // A line where every field is unreadable is an error message, not a GPU.
+    if nums.iter().all(|v| v.is_none()) && !parts[..6].iter().all(|v| is_na(v)) {
+        return None;
+    }
+    Some(GpuSample {
+        name,
+        util_pct: nums[0],
+        mem_used_mb: nums[1],
+        mem_total_mb: nums[2],
+        power_w: nums[3],
+        power_limit_w: nums[4],
+        temp_c: nums[5],
+    })
+}
+
+fn is_na(v: &str) -> bool {
+    let t = v.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    matches!(t.as_str(), "n/a" | "not supported" | "unknown error" | "insufficient permissions" | "")
+}
+
+fn smi_num(v: &str) -> Option<f64> {
+    if is_na(v) {
+        return None;
+    }
+    let t = v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%' || c == ' ');
+    t.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_line() {
+        let g = parse_smi_line("NVIDIA GeForce RTX 4090, 37, 2048, 24564, 61.52, 450.00, 44").unwrap();
+        assert_eq!(g.name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(g.util_pct, Some(37.0));
+        assert_eq!(g.mem_used_mb, Some(2048.0));
+        assert_eq!(g.mem_total_mb, Some(24564.0));
+        assert_eq!(g.power_w, Some(61.52));
+        assert_eq!(g.power_limit_w, Some(450.0));
+        assert_eq!(g.temp_c, Some(44.0));
+    }
+
+    #[test]
+    fn parses_na_fields() {
+        let g = parse_smi_line("NVIDIA GeForce MX150, 0, 39, 2048, [N/A], [Not Supported], 41").unwrap();
+        assert_eq!(g.power_w, None);
+        assert_eq!(g.power_limit_w, None);
+        assert_eq!(g.temp_c, Some(41.0));
+        let g = parse_smi_line("Tesla T4, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A]").unwrap();
+        assert_eq!(g.util_pct, None);
+        assert_eq!(g.name, "Tesla T4");
+    }
+
+    #[test]
+    fn name_with_comma_and_units() {
+        let g = parse_smi_line("Quadro RTX, Max-Q, 5 %, 100 MiB, 4096 MiB, 10.5 W, 80.00 W, 50").unwrap();
+        assert_eq!(g.name, "Quadro RTX, Max-Q");
+        assert_eq!(g.util_pct, Some(5.0));
+        assert_eq!(g.mem_used_mb, Some(100.0));
+        assert_eq!(g.power_w, Some(10.5));
+    }
+
+    #[test]
+    fn rejects_errors() {
+        assert!(parse_smi_line("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.").is_none());
+        assert!(parse_smi_line("").is_none());
+        assert!(parse_smi_line("a, b, c, d, e, f, g").is_none());
+        let out = parse_smi_output("GPU A, 1, 2, 3, 4, 5, 6\n\nNo devices were found\nGPU B, 7, 8, 9, [N/A], 11, 12\n");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].name, "GPU B");
+        assert_eq!(out[1].power_w, None);
+    }
 }

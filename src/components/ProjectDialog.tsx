@@ -1,5 +1,5 @@
 // Create / edit / delete a project (a folder plus a default run command and backend).
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Trash2, X } from "lucide-react";
 import { api, errText, type Backend, type Project } from "../lib/api";
@@ -7,29 +7,47 @@ import { useApp } from "../lib/store";
 import { Button, ErrorNote, Field, Input, Select } from "./ui";
 import { GOOGLE_ENABLED } from "../lib/features";
 
-/** Minimal accessible modal shell: backdrop, Escape to close, initial focus inside. */
+/** Accessible modal shell: backdrop, Escape to close, focus moved inside, Tab kept inside, focus restored on close. */
 export function Modal({
   title, onClose, children, footer, width = "max-w-lg",
 }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: string }) {
   const panel = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   // Keep the latest onClose so the Escape listener (registered once) never calls a stale closure.
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); closeRef.current(); } };
+    const before = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      Array.from(panel.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) ?? []).filter((el) => el.offsetParent !== null || el === document.activeElement);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); closeRef.current(); return; }
+      if (e.key !== "Tab" || !panel.current) return;
+      const list = focusables();
+      if (!list.length) return;
+      const first = list[0], last = list[list.length - 1];
+      const inside = panel.current.contains(document.activeElement);
+      if (e.shiftKey && (document.activeElement === first || !inside)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (document.activeElement === last || !inside)) { e.preventDefault(); first.focus(); }
+    };
     window.addEventListener("keydown", onKey);
-    const el = panel.current?.querySelector<HTMLElement>("input, select, textarea, button[data-autofocus]");
+    const el = panel.current?.querySelector<HTMLElement>("[autofocus], input, select, textarea, button[data-autofocus]");
     el?.focus();
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (before && document.contains(before)) before.focus();
+    };
   }, []);
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 animate-lf-fade"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div ref={panel} role="dialog" aria-modal="true" className={`w-full ${width} rounded-lg border border-border bg-surface shadow-xl`}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} className={`w-full ${width} rounded-lg border border-border bg-surface shadow-pop`}>
         <div className="flex items-center justify-between border-b border-border px-5 py-3">
-          <h2 className="text-sm font-semibold text-fg">{title}</h2>
+          <h2 id={titleId} className="text-sm font-semibold text-fg">{title}</h2>
           <button type="button" onClick={onClose} aria-label="Close" className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg">
             <X className="size-4" />
           </button>

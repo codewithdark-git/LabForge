@@ -1,6 +1,7 @@
 // Shared UI kit. Pages must use these instead of ad-hoc styling so the app looks consistent.
 import clsx from "clsx";
 import { Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes } from "react";
 
 export function Button({
@@ -13,9 +14,9 @@ export function Button({
       {...rest}
       disabled={disabled || loading}
       className={clsx(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap",
+        "inline-flex select-none items-center justify-center gap-1.5 rounded-md font-medium transition-[background-color,border-color,color,opacity] duration-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap",
         size === "sm" ? "h-7 px-2.5 text-xs" : "h-9 px-3.5 text-sm",
-        variant === "primary" && "bg-accent text-accent-fg hover:bg-accent/90",
+        variant === "primary" && "bg-accent text-accent-fg hover:bg-accent/90 active:bg-accent/80",
         variant === "secondary" && "bg-surface-2 text-fg border border-border hover:bg-surface-3",
         variant === "ghost" && "text-fg-muted hover:text-fg hover:bg-surface-2",
         variant === "danger" && "bg-danger/10 text-danger border border-danger/30 hover:bg-danger/20",
@@ -33,7 +34,7 @@ export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputEleme
     <input
       {...rest}
       className={clsx(
-        "h-9 rounded-md border border-border bg-surface px-3 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus:ring-2 focus:ring-accent/40",
+        "h-9 rounded-md border border-border bg-surface px-3 text-sm text-fg placeholder:text-fg-subtle transition-[border-color,box-shadow] duration-100 focus:outline-none focus:border-accent/50 focus:ring-2 focus:ring-accent/25",
         !/(^|\s)w-/.test(className ?? "") && "w-full",
         className,
       )}
@@ -46,7 +47,7 @@ export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
     <textarea
       {...rest}
       className={clsx(
-        "w-full rounded-md border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus:ring-2 focus:ring-accent/40",
+        "w-full rounded-md border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle transition-[border-color,box-shadow] duration-100 focus:outline-none focus:border-accent/50 focus:ring-2 focus:ring-accent/25",
         className,
       )}
     />
@@ -58,7 +59,7 @@ export function Select({ className, children, ...rest }: SelectHTMLAttributes<HT
     <select
       {...rest}
       className={clsx(
-        "h-9 rounded-md border border-border bg-surface px-2.5 text-sm text-fg focus:outline-none focus:ring-2 focus:ring-accent/40",
+        "h-9 rounded-md border border-border bg-surface px-2.5 text-sm text-fg transition-[border-color,box-shadow] duration-100 focus:outline-none focus:border-accent/50 focus:ring-2 focus:ring-accent/25",
         !/(^|\s)w-/.test(className ?? "") && "w-full",
         className,
       )}
@@ -155,7 +156,7 @@ export function Tabs<T extends string>({ value, onChange, items }: { value: T; o
           key={it.id}
           onClick={() => onChange(it.id)}
           className={clsx(
-            "rounded px-3 py-1 text-xs font-medium transition-colors",
+            "rounded px-3 py-1 text-xs font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45",
             value === it.id ? "bg-surface text-fg shadow-sm" : "text-fg-muted hover:text-fg",
           )}
         >
@@ -174,7 +175,7 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
       aria-checked={checked}
       aria-label={label}
       onClick={() => onChange(!checked)}
-      className={clsx("relative h-5 w-9 shrink-0 rounded-full transition-colors", checked ? "bg-accent" : "bg-surface-3")}
+      className={clsx("relative h-5 w-9 shrink-0 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45", checked ? "bg-accent" : "bg-surface-3")}
     >
       <span className={clsx("absolute top-0.5 size-4 rounded-full bg-white shadow transition-all", checked ? "left-[18px]" : "left-0.5")} />
     </button>
@@ -195,4 +196,129 @@ export function formatDuration(start?: number | null, end?: number | null) {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+/** Compact elapsed clock: 42s, 3:07, 1:02:09. */
+export function formatClock(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  if (h) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  if (m) return `${m}:${String(r).padStart(2, "0")}`;
+  return `${r}s`;
+}
+
+/** Current time, re-rendering every `intervalMs` while `active` (for ticking clocks). */
+export function useNow(active = true, intervalMs = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(t);
+  }, [active, intervalMs]);
+  return now;
+}
+
+/** Square icon-only button. `label` is required: it is the accessible name and the tooltip. */
+export function IconButton({
+  label, className, children, active, ...rest
+}: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; active?: boolean }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      {...rest}
+      className={clsx(
+        "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 disabled:opacity-40",
+        active ? "bg-surface-3 text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg",
+        className,
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** Hover/focus tooltip. Prefer `title` for plain text; use this when the tip needs formatting. */
+export function Tooltip({
+  content, children, side = "top", align = "center", className,
+}: { content: ReactNode; children: ReactNode; side?: "top" | "bottom"; align?: "center" | "end"; className?: string }) {
+  if (content == null || content === "") return <>{children}</>;
+  return (
+    <span className={clsx("lf-tip", className)} data-side={side} data-align={align}>
+      {children}
+      <span role="tooltip" className="rounded-md border border-border bg-surface px-2 py-1 text-[11px] leading-snug text-fg shadow-pop">
+        {content}
+      </span>
+    </span>
+  );
+}
+
+export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <kbd className={clsx("inline-flex h-4 min-w-4 items-center justify-center rounded border border-border bg-surface-2 px-1 font-sans text-[10px] font-medium leading-none text-fg-muted", className)}>
+      {children}
+    </kbd>
+  );
+}
+
+export function Skeleton({ className }: { className?: string }) {
+  return <div aria-hidden className={clsx("lf-skeleton rounded", className ?? "h-3 w-full")} />;
+}
+
+const BAR_TONES = { accent: "bg-accent", good: "bg-good", warn: "bg-warn", bad: "bg-danger", neutral: "bg-fg-subtle" } as const;
+
+/** Horizontal meter. `value` and `max` may be null/NaN: the bar then renders empty and `aria-valuenow` is omitted. */
+export function ProgressBar({
+  value, max = 100, tone = "accent", className, label,
+}: { value?: number | null; max?: number | null; tone?: keyof typeof BAR_TONES; className?: string; label?: string }) {
+  const ok = value != null && Number.isFinite(value) && max != null && Number.isFinite(max) && max > 0;
+  const pct = ok ? Math.min(100, Math.max(0, (value! / max!) * 100)) : 0;
+  return (
+    <div
+      role="meter"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={ok ? max! : undefined}
+      aria-valuenow={ok ? value! : undefined}
+      className={clsx("h-1.5 w-full overflow-hidden rounded-full bg-surface-3", className)}
+    >
+      <div className={clsx("h-full rounded-full transition-[width] duration-500 ease-out", BAR_TONES[tone])} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+/** Tiny pure-SVG trend line. Values are clamped to [min, max]; nulls break the line. */
+export function Sparkline({
+  values, min = 0, max = 100, width = 120, height = 24, className, label,
+}: { values: (number | null | undefined)[]; min?: number; max?: number; width?: number; height?: number; className?: string; label?: string }) {
+  const n = values.length;
+  const span = max - min || 1;
+  const pts: string[] = [];
+  let seg: string[] = [];
+  const flush = () => { if (seg.length) pts.push((seg.length === 1 ? seg.concat(seg) : seg).join(" ")); seg = []; };
+  values.forEach((v, i) => {
+    if (v == null || !Number.isFinite(v)) return flush();
+    const x = n <= 1 ? width : (i / (n - 1)) * width;
+    const y = height - 1 - ((Math.min(max, Math.max(min, v)) - min) / span) * (height - 2);
+    seg.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  });
+  flush();
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      width="100%"
+      height={height}
+      preserveAspectRatio="none"
+      role="img"
+      aria-label={label ?? "trend"}
+      className={clsx("block overflow-visible", className)}
+    >
+      <line x1="0" x2={width} y1={height - 0.5} y2={height - 0.5} stroke="currentColor" strokeOpacity="0.15" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+      {pts.map((p, i) => (
+        <polyline key={i} points={p} fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+      ))}
+    </svg>
+  );
 }

@@ -1,13 +1,167 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { FolderOpen, Laptop, Loader2, Moon, RotateCcw, ShieldCheck, Sun } from "lucide-react";
+import { Bell, FolderOpen, Gauge, Laptop, Loader2, Moon, RotateCcw, ShieldCheck, Sun } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
-import { Button, Card, ErrorNote, Field, Input, Tabs } from "../ui";
+import { Button, Card, ErrorNote, Field, Input, Tabs, Toggle } from "../ui";
 import SystemCheck from "./SystemCheck";
 import { Section, systemReportCache } from "./common";
 
 type Theme = "system" | "light" | "dark";
+
+const RPM_DEFAULT = 30;
+const RPM_MIN = 1;
+const RPM_MAX = 600;
+
+function readRpm(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.trim()) : NaN;
+  return Number.isFinite(n) ? Math.min(RPM_MAX, Math.max(RPM_MIN, Math.round(n))) : RPM_DEFAULT;
+}
+
+/** Desktop notifications on/off (setting "ui.notifications", default on) with a test button. */
+function NotificationsRow({ initial }: { initial: boolean }) {
+  const [on, setOn] = useState(initial);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  const permit = async () => {
+    try {
+      if (await isPermissionGranted()) return true;
+      return (await requestPermission()) === "granted";
+    } catch {
+      return false;
+    }
+  };
+
+  const change = async (v: boolean) => {
+    setOn(v);
+    setError(null);
+    setMsg(null);
+    try {
+      await api.setSetting("ui.notifications", v);
+      if (v && !(await permit())) setMsg("Windows has notifications for LabForge turned off. Allow them in Settings → System → Notifications.");
+    } catch (e) {
+      setOn(!v);
+      setError(`Could not save the notification setting: ${errText(e)}`);
+    }
+  };
+
+  const test = async () => {
+    setTesting(true);
+    setError(null);
+    setMsg(null);
+    try {
+      if (!(await permit())) {
+        setMsg("Windows has notifications for LabForge turned off. Allow them in Settings → System → Notifications, then try again.");
+        return;
+      }
+      sendNotification({ title: "LabForge", body: "Notifications work. You will see one when a run report arrives while LabForge is in the background." });
+      setMsg("Sent. If nothing appeared, check Focus assist / Do not disturb in Windows.");
+    } catch (e) {
+      setError(`Could not send a test notification: ${errText(e)}`);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex min-w-0 gap-3">
+          <Bell className="mt-0.5 size-4 shrink-0 text-fg-muted" aria-hidden />
+          <div className="min-w-0">
+            <div className="text-sm text-fg">Desktop notifications</div>
+            <div className="text-xs text-fg-muted">
+              While LabForge is in the background: a run report arrived in a chat, an agent is waiting for your approval, or a run failed.
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button size="sm" variant="ghost" onClick={() => void test()} loading={testing} disabled={!on}>Send test</Button>
+          <Toggle checked={on} onChange={(v) => void change(v)} label="Desktop notifications" />
+        </div>
+      </div>
+      {msg && <p className="pl-7 text-xs text-fg-muted">{msg}</p>}
+      {error && <div className="pl-7"><ErrorNote error={error} /></div>}
+    </div>
+  );
+}
+
+/** Shared LLM request rate (setting "llm.rpm", 1–600, default 30). */
+function RpmRow({ initial }: { initial: number }) {
+  const [saved, setSaved] = useState(initial);
+  const [text, setText] = useState(String(initial));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const parsed = Number(text.trim());
+  const valid = text.trim() !== "" && Number.isInteger(parsed) && parsed >= RPM_MIN && parsed <= RPM_MAX;
+
+  const save = async (value: number) => {
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await api.setSetting("llm.rpm", value);
+      setSaved(value);
+      setText(String(value));
+      setMsg("Saved. Applies to the next request.");
+    } catch (e) {
+      setError(`Could not save the request rate: ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(e: FormEvent) => { e.preventDefault(); if (valid && parsed !== saved) void save(parsed); }}
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex min-w-0 gap-3">
+          <Gauge className="mt-0.5 size-4 shrink-0 text-fg-muted" aria-hidden />
+          <div className="min-w-0">
+            <label htmlFor="lf-rpm" className="text-sm text-fg">LLM requests per minute</label>
+            <div id="lf-rpm-help" className="text-xs text-fg-muted">
+              One limit shared by every chat and background report. NVIDIA NIM's free tier allows about 40 requests per minute, so the
+              default of 30 leaves headroom. Raise it for paid or local endpoints. When a provider still answers 429, LabForge waits and retries.
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Input
+            id="lf-rpm"
+            type="number"
+            inputMode="numeric"
+            min={RPM_MIN}
+            max={RPM_MAX}
+            step={1}
+            value={text}
+            onChange={(e) => { setText(e.target.value); setMsg(null); }}
+            aria-describedby="lf-rpm-help"
+            aria-invalid={!valid}
+            className={`tabular w-20 text-right ${valid ? "" : "border-danger/60"}`}
+          />
+          <Button type="submit" size="sm" variant="primary" loading={busy} disabled={!valid || parsed === saved}>Save</Button>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 pl-7 text-xs">
+        {!valid && <span className="text-danger">Enter a whole number from {RPM_MIN} to {RPM_MAX}.</span>}
+        {valid && msg && <span className="text-fg-muted">{msg}</span>}
+        {saved !== RPM_DEFAULT && (
+          <button type="button" className="text-accent hover:underline" onClick={() => void save(RPM_DEFAULT)} disabled={busy}>
+            Reset to {RPM_DEFAULT}
+          </button>
+        )}
+      </div>
+      <ErrorNote error={error} />
+    </form>
+  );
+}
 
 export function applyTheme(theme: Theme) {
   if (theme === "system") delete document.documentElement.dataset.theme;
@@ -138,6 +292,14 @@ export default function GeneralSettings() {
             />
           </div>
           {themeError && <div className="mt-3"><ErrorNote error={themeError} /></div>}
+        </Card>
+      </Section>
+
+      <Section title="Agent" description="How LabForge tells you about background work, and how fast it may call your LLM provider.">
+        <Card className="space-y-4">
+          <NotificationsRow initial={settings["ui.notifications"] !== false} />
+          <div className="border-t border-border" />
+          <RpmRow initial={readRpm(settings["llm.rpm"])} />
         </Card>
       </Section>
 

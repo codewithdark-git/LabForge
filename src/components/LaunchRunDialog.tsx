@@ -1,12 +1,14 @@
 // Launch a tracked run from a snapshot of the project folder.
 import { useEffect, useState, type FormEvent } from "react";
-import { CircleAlert, CircleCheck, Info, Rocket } from "lucide-react";
+import clsx from "clsx";
+import { CircleAlert, CircleCheck, Cpu, Info, Loader2, Rocket, Zap } from "lucide-react";
 import {
   api, errText, type Backend, type GoogleStatus, type KaggleStatus, type Project, type Run, type SystemReport,
 } from "../lib/api";
 import { useApp } from "../lib/store";
-import { Button, ErrorNote, Field, Input, Toggle } from "./ui";
+import { Button, ErrorNote, Field, Input } from "./ui";
 import { Modal } from "./ProjectDialog";
+import { QuotaMeter, quotaInfo, useKaggleQuota } from "./setup/ComputeSetup";
 import { GOOGLE_ENABLED } from "../lib/features";
 
 type FixTab = "compute" | "google" | "general";
@@ -33,6 +35,7 @@ export default function LaunchRunDialog({
   const [kaggle, setKaggle] = useState<KaggleStatus | null>(null);
   const [google, setGoogle] = useState<GoogleStatus | null>(null);
   const [checking, setChecking] = useState(true);
+  const quota = useKaggleQuota(backend === "kaggle" && !!kaggle?.configured);
 
   useEffect(() => {
     let alive = true;
@@ -65,13 +68,23 @@ export default function LaunchRunDialog({
       if (!kaggle?.configured) hints.push({ tone: "warn", text: "Kaggle is not connected. Add your username and API key first.", fix: { label: "Connect Kaggle", tab: "compute" } });
       else if (!kaggle.cliInstalled) hints.push({ tone: "warn", text: "The kaggle CLI is not installed. Install it from Settings → Compute.", fix: { label: "Open Compute", tab: "compute" } });
       else hints.push({ tone: "good", text: `Kaggle ready as ${kaggle.username ?? "your account"}.` });
-      hints.push({ tone: "info", text: "Kaggle runs as a private notebook. Logs and metrics arrive when the run finishes; the project must be under 400 MB." });
+      if (kaggle?.configured && gpu && quota.quota) {
+        const q = quotaInfo(quota.quota);
+        if (q.level === "out") hints.push({ tone: "warn", text: "Your Kaggle GPU quota for this week is used up. The notebook will fail to get a GPU; turn GPU off or wait for the reset." });
+        else if (q.level === "low") hints.push({ tone: "warn", text: `Only about ${q.leftH! < 1 ? `${Math.round(q.leftH! * 60)} min` : `${q.leftH!.toFixed(1)} h`} of Kaggle GPU time is left this week. A long run may be stopped when it runs out.` });
+      }
+      hints.push({ tone: "info", text: "Kaggle runs as a private notebook. Logs and metrics arrive when the run finishes, and LabForge reports back in the chat that launched it. The project must be under 400 MB." });
     } else if (backend === "colab") {
       if (!google?.signedIn) hints.push({ tone: "warn", text: "Sign in with Google first: Colab runs are synced through your Google Drive.", fix: { label: "Google sign-in", tab: "google" } });
       else hints.push({ tone: "good", text: `Drive: ${google.email ?? "signed in"}.` });
       hints.push({ tone: "info", text: "Colab will open in your browser. Pick a GPU runtime there, then press Runtime → Run all. Status updates every ~15 s." });
     }
   }
+
+  const cudaName = sys?.gpus.find((g) => g.cuda)?.name;
+  const gpuBlurb = backend === "kaggle"
+    ? "Kaggle T4 ×2 or P100, uses weekly quota"
+    : checking ? "Checking this PC…" : cudaName ? cudaName : "No NVIDIA GPU found: falls back to CPU";
 
   const blocking = !checking && ((backend === "kaggle" && !kaggle?.configured) || (backend === "colab" && !google?.signedIn));
 
@@ -133,12 +146,43 @@ export default function LaunchRunDialog({
         <Field label="Note" hint="What this run tests. Shown in the runs list and to the agent.">
           <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="baseline, lr=3e-4" />
         </Field>
-        <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-          <div>
-            <div className="text-sm text-fg">Use a GPU</div>
-            <div className="text-[11px] text-fg-muted">{backend === "local" ? "Exposes CUDA devices to the run." : "Requests a GPU accelerator for the notebook."}</div>
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-fg-muted" id="lf-accel">Accelerator</div>
+          <div role="radiogroup" aria-labelledby="lf-accel" className="grid grid-cols-2 gap-2">
+            {([
+              { on: true, icon: Zap, label: "GPU", blurb: gpuBlurb },
+              { on: false, icon: Cpu, label: "CPU only", blurb: backend === "kaggle" ? "No GPU quota used" : "CUDA hidden from the run" },
+            ] as const).map((o) => (
+              <button
+                key={o.label}
+                type="button"
+                role="radio"
+                aria-checked={gpu === o.on}
+                onClick={() => setGpu(o.on)}
+                className={clsx(
+                  "flex items-start gap-2 rounded-md border px-3 py-2 text-left transition-colors",
+                  gpu === o.on ? "border-accent bg-accent/10" : "border-border hover:bg-surface-2",
+                )}
+              >
+                <o.icon className={clsx("mt-0.5 size-4 shrink-0", gpu === o.on ? "text-accent" : "text-fg-subtle")} aria-hidden />
+                <span className="min-w-0">
+                  <span className="block text-sm font-medium text-fg">{o.label}</span>
+                  <span className="block truncate text-[11px] text-fg-muted">{o.blurb}</span>
+                </span>
+              </button>
+            ))}
           </div>
-          <Toggle checked={gpu} onChange={setGpu} label="Use a GPU" />
+          {backend === "kaggle" && kaggle?.configured && (
+            <div className="rounded-md border border-border bg-surface-2/60 px-3 py-2">
+              {quota.loading && !quota.quota ? (
+                <div className="flex items-center gap-2 text-xs text-fg-muted"><Loader2 className="size-3.5 animate-spin" /> Reading your Kaggle GPU quota…</div>
+              ) : quota.quota ? (
+                <QuotaMeter quota={quota.quota} compact />
+              ) : (
+                <div className="text-xs text-fg-muted">{quota.error ?? "GPU quota unknown."}</div>
+              )}
+            </div>
+          )}
         </div>
         <div className="space-y-1.5">
           {checking && <div className="text-xs text-fg-subtle">Checking backend readiness…</div>}

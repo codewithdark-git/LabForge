@@ -16,56 +16,61 @@
   --color-danger: var(--lf-danger);
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+  --shadow-pop: 0 1px 2px rgb(0 0 0 / 0.06), 0 6px 20px -6px rgb(0 0 0 / 0.18);
+  --animate-lf-fade: lf-fade 140ms ease-out;
 }
 
+/* Light: cool paper greys, ink-blue accent. */
 :root {
-  --lf-bg: #f6f6f4;
+  --lf-bg: #f5f6f7;
   --lf-surface: #ffffff;
-  --lf-surface-2: #f0efec;
-  --lf-surface-3: #e4e2dd;
-  --lf-border: #e2e0db;
-  --lf-fg: #1d1c1a;
-  --lf-fg-muted: #5c5a55;
-  --lf-fg-subtle: #94918a;
-  --lf-accent: #3b5bdb;
+  --lf-surface-2: #eef0f2;
+  --lf-surface-3: #e1e4e8;
+  --lf-border: #dfe2e6;
+  --lf-fg: #1a1d21;
+  --lf-fg-muted: #555b63;
+  --lf-fg-subtle: #8a9099;
+  --lf-accent: #3657d6;
   --lf-accent-fg: #ffffff;
-  --lf-good: #2f9e44;
-  --lf-warn: #e67700;
-  --lf-danger: #e03131;
+  --lf-good: #23864a;
+  --lf-warn: #b86200;
+  --lf-danger: #d1303a;
+  --lf-ring: color-mix(in oklab, var(--lf-accent) 45%, transparent);
   color-scheme: light;
 }
 
+/* Dark: graphite, not pure black; accent lifted for contrast. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --lf-bg: #141413;
-    --lf-surface: #1c1c1a;
-    --lf-surface-2: #252523;
-    --lf-surface-3: #31302d;
-    --lf-border: #2f2e2b;
-    --lf-fg: #ecebe7;
-    --lf-fg-muted: #a5a39c;
-    --lf-fg-subtle: #6f6d67;
-    --lf-accent: #6d8bff;
-    --lf-accent-fg: #0d1020;
-    --lf-good: #51cf66;
-    --lf-warn: #fcc419;
+    --lf-bg: #131416;
+    --lf-surface: #1a1b1e;
+    --lf-surface-2: #222428;
+    --lf-surface-3: #2d3035;
+    --lf-border: #2a2c31;
+    --lf-fg: #e8e9eb;
+    --lf-fg-muted: #a2a6ad;
+    --lf-fg-subtle: #6c717a;
+    --lf-accent: #7b93ff;
+    --lf-accent-fg: #0c1024;
+    --lf-good: #4cc97a;
+    --lf-warn: #f0b429;
     --lf-danger: #ff6b6b;
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --lf-bg: #141413;
-  --lf-surface: #1c1c1a;
-  --lf-surface-2: #252523;
-  --lf-surface-3: #31302d;
-  --lf-border: #2f2e2b;
-  --lf-fg: #ecebe7;
-  --lf-fg-muted: #a5a39c;
-  --lf-fg-subtle: #6f6d67;
-  --lf-accent: #6d8bff;
-  --lf-accent-fg: #0d1020;
-  --lf-good: #51cf66;
-  --lf-warn: #fcc419;
+  --lf-bg: #131416;
+  --lf-surface: #1a1b1e;
+  --lf-surface-2: #222428;
+  --lf-surface-3: #2d3035;
+  --lf-border: #2a2c31;
+  --lf-fg: #e8e9eb;
+  --lf-fg-muted: #a2a6ad;
+  --lf-fg-subtle: #6c717a;
+  --lf-accent: #7b93ff;
+  --lf-accent-fg: #0c1024;
+  --lf-good: #4cc97a;
+  --lf-warn: #f0b429;
   --lf-danger: #ff6b6b;
   color-scheme: dark;
 }
@@ -77,22 +82,102 @@ body {
   color: var(--lf-fg);
   font-family: var(--font-sans);
   font-size: 14px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "ss01", "cv11";
 }
-* { scrollbar-width: thin; scrollbar-color: var(--lf-surface-3) transparent; }
+::selection { background: color-mix(in oklab, var(--lf-accent) 28%, transparent); }
 
-.prose-lf { line-height: 1.6; overflow-wrap: anywhere; }
-.prose-lf p { margin: 0.4em 0; }
-.prose-lf ul, .prose-lf ol { margin: 0.4em 0; padding-left: 1.4em; }
+/* Keyboard focus is always visible; mouse focus stays quiet. */
+:where(button, a, [role="switch"], [tabindex], summary):focus-visible {
+  outline: 2px solid var(--lf-ring);
+  outline-offset: 1px;
+  border-radius: 6px;
+}
+
+/* Scrollbars: thin, low-contrast, darker on hover. */
+* { scrollbar-width: thin; scrollbar-color: var(--lf-surface-3) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--lf-surface-3);
+  border-radius: 8px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--lf-fg-subtle); }
+
+/* Numbers that tick (clocks, metrics, percentages) should not jitter. */
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* Thinking indicator: three dots that breathe in sequence. */
+.lf-dots { display: inline-flex; gap: 2px; align-items: center; }
+.lf-dots > span {
+  width: 3px; height: 3px; border-radius: 999px; background: currentColor;
+  animation: lf-dot 1.2s infinite ease-in-out both;
+}
+.lf-dots > span:nth-child(2) { animation-delay: 0.15s; }
+.lf-dots > span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes lf-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-1px); }
+}
+@keyframes lf-fade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+
+/* Skeleton shimmer for loading states. */
+.lf-skeleton {
+  background: linear-gradient(90deg, var(--lf-surface-2) 0%, var(--lf-surface-3) 50%, var(--lf-surface-2) 100%);
+  background-size: 200% 100%;
+  animation: lf-shimmer 1.4s linear infinite;
+}
+@keyframes lf-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Streaming transcript: keep the reading position stable while content grows. */
+.lf-transcript { overflow-anchor: none; }
+
+/* Tooltip (pure CSS; see Tooltip in ui.tsx). */
+.lf-tip { position: relative; display: inline-flex; }
+.lf-tip > [role="tooltip"] {
+  pointer-events: none; position: absolute; z-index: 50; left: 50%; bottom: calc(100% + 6px);
+  transform: translateX(-50%) translateY(2px); opacity: 0; white-space: normal; width: max-content; max-width: 260px;
+  transition: opacity 120ms ease, transform 120ms ease; transition-delay: 0ms;
+}
+.lf-tip[data-side="bottom"] > [role="tooltip"] { bottom: auto; top: calc(100% + 6px); transform: translateX(-50%) translateY(-2px); }
+.lf-tip[data-align="end"] > [role="tooltip"] { left: auto; right: 0; transform: translateY(2px); }
+.lf-tip[data-side="bottom"][data-align="end"] > [role="tooltip"] { transform: translateY(-2px); }
+.lf-tip:hover > [role="tooltip"], .lf-tip:focus-within > [role="tooltip"] {
+  opacity: 1; transform: translateX(-50%) translateY(0); transition-delay: 350ms;
+}
+.lf-tip[data-align="end"]:hover > [role="tooltip"], .lf-tip[data-align="end"]:focus-within > [role="tooltip"] { transform: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .lf-dots > span { opacity: 0.8; }
+}
+
+.prose-lf { line-height: 1.62; overflow-wrap: anywhere; }
+.prose-lf > :first-child { margin-top: 0; }
+.prose-lf > :last-child { margin-bottom: 0; }
+.prose-lf p { margin: 0.45em 0; }
+.prose-lf ul, .prose-lf ol { margin: 0.45em 0; padding-left: 1.4em; }
 .prose-lf ul { list-style: disc; }
 .prose-lf ol { list-style: decimal; }
-.prose-lf h1, .prose-lf h2, .prose-lf h3 { font-weight: 600; margin: 0.8em 0 0.3em; }
+.prose-lf li + li { margin-top: 0.15em; }
+.prose-lf h1, .prose-lf h2, .prose-lf h3 { font-weight: 600; margin: 0.9em 0 0.3em; letter-spacing: -0.005em; }
 .prose-lf h1 { font-size: 1.2em; } .prose-lf h2 { font-size: 1.1em; } .prose-lf h3 { font-size: 1em; }
-.prose-lf a { color: var(--lf-accent); text-decoration: underline; }
-.prose-lf code { font-family: var(--font-mono); font-size: 0.88em; background: var(--lf-surface-2); padding: 0.1em 0.35em; border-radius: 4px; }
-.prose-lf pre { background: var(--lf-surface-2); border: 1px solid var(--lf-border); padding: 0.75em; border-radius: 6px; overflow-x: auto; margin: 0.5em 0; }
+.prose-lf a { color: var(--lf-accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+.prose-lf code { font-family: var(--font-mono); font-size: 0.86em; background: var(--lf-surface-2); padding: 0.1em 0.35em; border-radius: 4px; }
+.prose-lf pre { background: var(--lf-surface-2); border: 1px solid var(--lf-border); padding: 0.75em; border-radius: 6px; overflow-x: auto; margin: 0.6em 0; line-height: 1.5; }
 .prose-lf pre code { background: none; padding: 0; }
-.prose-lf table { border-collapse: collapse; margin: 0.5em 0; font-size: 0.92em; display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; }
+.prose-lf table { border-collapse: collapse; margin: 0.6em 0; font-size: 0.92em; display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
 .prose-lf td a, .prose-lf td code { white-space: nowrap; }
 .prose-lf th, .prose-lf td { border: 1px solid var(--lf-border); padding: 0.3em 0.6em; }
+.prose-lf th { background: var(--lf-surface-2); font-weight: 600; text-align: left; }
 .prose-lf blockquote { border-left: 3px solid var(--lf-border); padding-left: 0.8em; color: var(--lf-fg-muted); }
+.prose-lf hr { border: 0; border-top: 1px solid var(--lf-border); margin: 1em 0; }

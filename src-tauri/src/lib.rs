@@ -8,6 +8,7 @@ pub mod db;
 pub mod kaggle_auth;
 pub mod lit;
 pub mod llm;
+pub mod llm_guard;
 pub mod outbox;
 pub mod proc;
 pub mod secrets;
@@ -68,6 +69,7 @@ pub fn run() {
             compute::quota::get_kaggle_quota,
             compute::quota::refresh_kaggle_quota,
             compute::telemetry::get_compute_status,
+            llm::llm_diagnostics,
             commands::launch_run,
             commands::list_runs,
             commands::get_run,

@@ -105,10 +105,119 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         readers.push(tauri::async_runtime::spawn(pump(err, 1, tx.clone())));
     }
     drop(tx);
-    let stop_batcher = CancellationToken::new();
-    let batcher = tauri::async_runtime::spawn(batch_logs(app.clone(), st.clone(), run.id.clone(), rx, stop_batcher.clone()));
+    supervise(app, st, run.id.clone(), child, pid, token, rx, readers);
+    Ok(())
+}
 
-    let run_id = run.id.clone();
+/// Output chunks from a child: (stream index 0 = stdout / 1 = stderr, bytes).
+pub type OutputRx = mpsc::UnboundedReceiver<(usize, Vec<u8>)>;
+
+/// Take over a command that `run_shell` started and that outlived its timeout: register
+/// it as a LOCAL run of `chat_id` (status running, handle {pid}), log what it printed so
+/// far, then stream the rest of its output into the run log and finalize it like any
+/// local run (receipts + `update_run`, so the chat gets a terminal notice).
+///
+/// `rx` must carry the child's remaining output (fed by [`pump`] tasks, whose handles
+/// are `readers`). On failure the process tree is stopped and an error is returned.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_background(
+    app: &AppHandle,
+    st: &SharedState,
+    project: &Project,
+    chat_id: &str,
+    command: &str,
+    child: tokio::process::Child,
+    rx: OutputRx,
+    readers: Vec<tauri::async_runtime::JoinHandle<()>>,
+    started_at: i64,
+    output_so_far: &str,
+) -> anyhow::Result<Run> {
+    let pid = child.id().unwrap_or(0);
+    let run = Run {
+        id: db::new_id("run"),
+        project_id: project.id.clone(),
+        chat_id: Some(chat_id.to_string()),
+        backend: "local".into(),
+        command: command.to_string(),
+        status: "submitting".into(),
+        exit_code: None,
+        external_url: None,
+        handle: serde_json::json!({ "pid": pid, "background": true }),
+        metrics: Default::default(),
+        note: Some(background_note(command)),
+        gpu: true,
+        created_at: started_at,
+        started_at: None,
+        ended_at: None,
+    };
+    if let Err(e) = compute::insert_run(st, &run) {
+        for r in &readers {
+            r.abort();
+        }
+        if pid != 0 {
+            proc::kill_tree(pid);
+        }
+        return Err(e).context("could not register the command as a background run, so it was stopped");
+    }
+    let _ = tauri::Emitter::emit(app, "run://update", &run);
+    let token = compute::watcher_token(st, &run.id);
+    let dir = compute::run_dir(st, &run.id);
+    let mut header = format!(
+        "[labforge] background command from chat {chat_id} (moved out of run_shell after its timeout): {command}\n[labforge] cwd: {}\n",
+        project.path
+    );
+    if !output_so_far.is_empty() {
+        header.push_str("[labforge] --- output before it moved to the background ---\n");
+        header.push_str(output_so_far);
+        if !output_so_far.ends_with('\n') {
+            header.push('\n');
+        }
+        header.push_str("[labforge] --- background output ---\n");
+    }
+    compute::append_log(app, st, &run.id, &header);
+    if let Err(e) = write_atomic(
+        &dir.join("started"),
+        &serde_json::json!({ "started_at": started_at as f64 / 1000.0, "run_id": run.id, "pid": pid }).to_string(),
+    ) {
+        compute::append_log(app, st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
+    }
+    if let Err(e) = compute::update_run(app, st, &run.id, RunPatch {
+        status: Some("running".into()),
+        started_at: Some(started_at),
+        ..Default::default()
+    }) {
+        compute::append_log(app, st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n"));
+    }
+    supervise(app.clone(), st.clone(), run.id.clone(), child, pid, token, rx, readers);
+    Ok(compute::get_run(st, &run.id).unwrap_or(run))
+}
+
+/// Note for a background run: "background: <command>" (command shortened).
+fn background_note(command: &str) -> String {
+    let one_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = if one_line.chars().count() > 80 {
+        format!("{}…", one_line.chars().take(80).collect::<String>())
+    } else {
+        one_line
+    };
+    format!("background: {short}")
+}
+
+/// Batch the child's output into the run log, wait for it to exit (or stop its tree when
+/// the run is abandoned/deleted via `token`), then write `exit.json` and finalize the run.
+#[allow(clippy::too_many_arguments)]
+fn supervise(
+    app: AppHandle,
+    st: SharedState,
+    run_id: String,
+    mut child: tokio::process::Child,
+    pid: u32,
+    token: CancellationToken,
+    rx: OutputRx,
+    readers: Vec<tauri::async_runtime::JoinHandle<()>>,
+) {
+    let stop_batcher = CancellationToken::new();
+    let batcher = tauri::async_runtime::spawn(batch_logs(app.clone(), st.clone(), run_id.clone(), rx, stop_batcher.clone()));
     tauri::async_runtime::spawn(async move {
         // Wait for exit, or for abandon/delete (token) → stop the process tree.
         let status = tokio::select! {
@@ -161,7 +270,6 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         });
         st.run_watchers.lock().unwrap().remove(&run_id);
     });
-    Ok(())
 }
 
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
@@ -264,7 +372,8 @@ fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, idx: usize, tx: mpsc::UnboundedSender<(usize, Vec<u8>)>) {
+/// Forward a child's output stream as (idx, bytes) chunks until EOF.
+pub async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, idx: usize, tx: mpsc::UnboundedSender<(usize, Vec<u8>)>) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         match r.read(&mut buf).await {
@@ -389,5 +498,14 @@ mod tests {
         assert_eq!(final_status(0, false), "succeeded");
         assert_eq!(final_status(2, false), "failed");
         assert_eq!(final_status(0, true), "cancelled");
+    }
+
+    #[test]
+    fn background_note_is_short_and_single_line() {
+        assert_eq!(background_note("python  train.py\n--x 1"), "background: python train.py --x 1");
+        let long = "a".repeat(200);
+        let n = background_note(&long);
+        assert!(n.starts_with("background: "));
+        assert!(n.chars().count() <= "background: ".len() + 81);
     }
 }

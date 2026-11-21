@@ -233,13 +233,34 @@ pub fn start_turn_with(
 ");
     let mut chat = db::get_chat(&state, chat_id)?;
     let project = db::get_project(&state, &chat.project_id)?;
+    // Reserve the chat's turn slot atomically: a user send and a notice delivery that
+    // race must not both start. Released below on any setup error.
+    let turn_id = db::new_id("turn");
+    let cancel = CancellationToken::new();
     {
-        let turns = state.turns.lock().unwrap();
+        let mut turns = state.turns.lock().unwrap();
         if turns.contains_key(chat_id) {
             anyhow::bail!("A turn is already running in this chat");
         }
+        turns.insert(
+            chat_id.to_string(),
+            TurnHandle { turn_id: turn_id.clone(), cancel: cancel.clone(), approvals: Default::default() },
+        );
     }
-    let history = db::list_messages(&state, chat_id)?;
+    let setup = (|| -> anyhow::Result<_> {
+        let history = db::list_messages(&state, chat_id)?;
+        if let TurnOrigin::Notice { notice_ids } = &origin {
+            db::mark_notices_delivered(&state, notice_ids, &turn_id)?;
+        }
+        Ok(history)
+    })();
+    let history = match setup {
+        Ok(h) => h,
+        Err(e) => {
+            state.turns.lock().unwrap().remove(chat_id);
+            return Err(e);
+        }
+    };
     let now = db::now_ms();
     let user = Message {
         id: db::new_id("msg"),
@@ -249,12 +270,15 @@ pub fn start_turn_with(
         created_at: now,
         hidden,
     };
-    db::save_message(&state, &user)?;
+    if let Err(e) = db::save_message(&state, &user) {
+        state.turns.lock().unwrap().remove(chat_id);
+        return Err(e.into());
+    }
     let _ = app.emit("chat://update", &user);
     if origin == TurnOrigin::User && (chat.title.trim().is_empty() || chat.title == "New chat") {
         chat.title = text.lines().next().unwrap_or("").chars().take(60).collect();
         chat.updated_at = now;
-        db::upsert_chat(&state, &chat)?;
+        let _ = db::upsert_chat(&state, &chat); // title only; never block the turn
     }
     let assistant = Message {
         id: db::new_id("msg"),
@@ -264,10 +288,6 @@ pub fn start_turn_with(
         created_at: now + 1,
         hidden: false,
     };
-    let turn_id = db::new_id("turn");
-    if let TurnOrigin::Notice { notice_ids } = &origin {
-        db::mark_notices_delivered(&state, notice_ids, &turn_id)?;
-    }
     db::log_turn_start(&state, &turn_id, chat_id, origin.label());
     emit_status(
         &app,
@@ -275,11 +295,6 @@ pub fn start_turn_with(
         chat_id,
         "thinking",
         if matches!(origin, TurnOrigin::Notice { .. }) { "Reviewing new results" } else { "Thinking" },
-    );
-    let cancel = CancellationToken::new();
-    state.turns.lock().unwrap().insert(
-        chat_id.to_string(),
-        TurnHandle { turn_id: turn_id.clone(), cancel: cancel.clone(), approvals: Default::default() },
     );
     let mut sink = TurnSink::new(app.clone(), state.clone(), assistant);
     sink.flush(true);

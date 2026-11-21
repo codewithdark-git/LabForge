@@ -11,6 +11,20 @@ import { ExtLink, StatusIcon, providerUsable } from "./common";
 const PRESET_ORDER: ProviderPreset[] = ["nim", "openrouter", "groq", "together", "openai", "ollama", "lmstudio", "custom"];
 const PRESET_LABELS = new Set(Object.values(PROVIDER_PRESETS).map((p) => p.label));
 
+/** Setting "llm.context.<model>": a context-window override in tokens (the agent budgets history with it). */
+const ctxKey = (model: string) => `llm.context.${model}`;
+
+function readCtx(settings: Record<string, unknown>, model?: string | null): number | null {
+  if (!model) return null;
+  const v = settings[ctxKey(model)];
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.trim()) : NaN;
+  return Number.isFinite(n) && n >= 1 ? Math.round(n) : null;
+}
+
+function fmtTokens(n: number) {
+  return n >= 1000 ? `${Math.round(n / 1024) === n / 1024 ? n / 1024 : Math.round(n / 100) / 10}k` : String(n);
+}
+
 interface Draft {
   id?: string;
   preset: ProviderPreset;
@@ -47,6 +61,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<Record<string, unknown>>({});
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -71,6 +86,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
     try {
       const [list, settings] = await Promise.all([api.listProviders(), api.getSettings()]);
       publish(list);
+      setSettings(settings);
       const d = settings["builtin.providerId"];
       setDefaultId(typeof d === "string" ? d : "");
     } catch (e) {
@@ -82,6 +98,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
   const refreshList = async () => {
     const [list, settings] = await Promise.all([api.listProviders(), api.getSettings()]);
     publish(list);
+    setSettings(settings);
     const d = settings["builtin.providerId"];
     setDefaultId(typeof d === "string" ? d : "");
   };
@@ -168,6 +185,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
                 key={p.id}
                 p={p}
                 isDefault={effectiveDefault === p.id}
+                contextOverride={readCtx(settings, p.defaultModel)}
                 busy={busyId === p.id}
                 confirming={confirmDelete === p.id}
                 editingOther={!!draft}
@@ -186,6 +204,7 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
         <Editor
           key={editorKey}
           initial={draft}
+          settings={settings}
           onClose={closeEditor}
           onSaved={async (id) => { setEditingId(id); await refreshList(); }}
         />
@@ -220,9 +239,9 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
 }
 
 function ProviderRow({
-  p, isDefault, busy, confirming, editingOther, onEdit, onToggle, onAskDelete, onCancelDelete, onDelete,
+  p, isDefault, contextOverride, busy, confirming, editingOther, onEdit, onToggle, onAskDelete, onCancelDelete, onDelete,
 }: {
-  p: Provider; isDefault: boolean; busy: boolean; confirming: boolean; editingOther: boolean;
+  p: Provider; isDefault: boolean; contextOverride: number | null; busy: boolean; confirming: boolean; editingOther: boolean;
   onEdit: () => void; onToggle: (v: boolean) => void; onAskDelete: () => void; onCancelDelete: () => void; onDelete: () => void;
 }) {
   const preset = PROVIDER_PRESETS[p.preset] ?? PROVIDER_PRESETS.custom;
@@ -242,6 +261,11 @@ function ProviderRow({
           <div className="truncate font-mono text-[11px] text-fg-subtle" title={p.baseUrl}>{p.baseUrl}</div>
           <div className="text-xs text-fg-muted">
             {p.defaultModel ? <>Model <span className="font-mono text-fg">{p.defaultModel}</span></> : <span className="text-warn">No default model: edit and run Test to pick one.</span>}
+            {p.defaultModel && (
+              <span className="ml-2 text-fg-subtle" title="Context window the agent budgets its history against">
+                {contextOverride ? `context ${fmtTokens(contextOverride)} tokens (set by you)` : "context: auto"}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -265,8 +289,23 @@ function ProviderRow({
   );
 }
 
-function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => void; onSaved: (id: string) => Promise<void> }) {
+function Editor({
+  initial, settings, onClose, onSaved,
+}: { initial: Draft; settings: Record<string, unknown>; onClose: () => void; onSaved: (id: string) => Promise<void> }) {
   const [d, setD] = useState<Draft>(initial);
+  const initialCtx = readCtx(settings, initial.defaultModel);
+  const [ctx, setCtx] = useState(initialCtx ? String(initialCtx) : "");
+  const ctxNum = Number(ctx.trim());
+  const ctxValid = ctx.trim() === "" || (Number.isInteger(ctxNum) && ctxNum >= 1024 && ctxNum <= 10_000_000);
+  // The override belongs to a model: show the saved value of whichever model is picked.
+  const modelForCtx = d.defaultModel.trim();
+  const lastModel = useRef(initial.defaultModel.trim());
+  useEffect(() => {
+    if (modelForCtx === lastModel.current) return;
+    lastModel.current = modelForCtx;
+    const v = readCtx(settings, modelForCtx);
+    setCtx(v ? String(v) : "");
+  }, [modelForCtx, settings]);
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const preset = PROVIDER_PRESETS[d.preset] ?? PROVIDER_PRESETS.custom;
@@ -291,6 +330,17 @@ function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => 
       apiKey: d.apiKey.trim() || undefined, defaultModel: d.defaultModel.trim() || null, enabled: d.enabled,
     });
     setD((prev) => ({ ...prev, id: saved.id, hasKey: saved.hasKey, apiKey: "", baseUrl: saved.baseUrl }));
+    const model = d.defaultModel.trim();
+    if (model) {
+      const next = ctx.trim() ? ctxNum : null;
+      if (next !== readCtx(settings, model)) {
+        try {
+          await api.setSetting(ctxKey(model), next);
+        } catch (e) {
+          throw new Error(`Saved the provider, but not the context window: ${errText(e)}`);
+        }
+      }
+    }
     await onSaved(saved.id);
     return saved;
   };
@@ -298,6 +348,7 @@ function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => 
   const saveAndTest = async (e?: FormEvent) => {
     e?.preventDefault();
     setError(null);
+    if (!ctxValid) { setError("Context window must be a whole number of tokens from 1024 to 10,000,000, or blank for automatic."); return; }
     if (preset.needsKey && !d.hasKey && !d.apiKey.trim()) {
       setError(`${preset.label} needs an API key.${preset.keyUrl ? " Create one with the link next to the field." : ""}`);
       return;
@@ -322,6 +373,7 @@ function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => 
 
   const saveAndClose = async () => {
     setError(null);
+    if (!ctxValid) { setError("Context window must be a whole number of tokens from 1024 to 10,000,000, or blank for automatic."); return; }
     setBusy("save");
     try {
       await persist();
@@ -380,6 +432,26 @@ function Editor({ initial, onClose, onSaved }: { initial: Draft; onClose: () => 
 
         <Field label="Default model" hint={preset.hint}>
           <ModelPicker models={d.models} value={d.defaultModel} onChange={(m) => set({ defaultModel: m })} />
+        </Field>
+
+        <Field
+          label="Context window (optional)"
+          hint={d.defaultModel.trim()
+            ? <>Tokens the agent may use for <span className="font-mono">{d.defaultModel.trim()}</span>. Leave blank to use LabForge's built-in table for known models (32k otherwise, 8k for local servers). Set it when a model has a smaller or larger window than LabForge assumes.</>
+            : "Pick a default model first."}
+        >
+          <Input
+            type="number"
+            inputMode="numeric"
+            min={1024}
+            step={1024}
+            value={ctx}
+            onChange={(e) => setCtx(e.target.value)}
+            placeholder="Automatic"
+            disabled={!d.defaultModel.trim()}
+            aria-invalid={!ctxValid}
+            className={clsx("tabular w-40", !ctxValid && "border-danger/60")}
+          />
         </Field>
 
         <label className="flex items-center gap-2 text-xs text-fg-muted">

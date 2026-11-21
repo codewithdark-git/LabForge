@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Cloud, Cpu, Download, Loader2, RefreshCw, Server } from "lucide-react";
-import { api, errText, type GoogleStatus, type KaggleStatus, type SystemReport } from "../../lib/api";
-import { Badge, Button, Card, ErrorNote, Field, Input, Textarea } from "../ui";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import clsx from "clsx";
+import { Cloud, Cpu, Download, Gauge, Loader2, RefreshCw, Server } from "lucide-react";
+import { api, errText, type GoogleStatus, type KaggleQuota, type KaggleStatus, type SystemReport } from "../../lib/api";
+import { Badge, Button, Card, ErrorNote, Field, Input, ProgressBar, Textarea } from "../ui";
 import { ExtLink, Note, StatusIcon, formatMb, gpuSummary, systemReportCache } from "./common";
 import { GOOGLE_ENABLED } from "../../lib/features";
 
@@ -81,6 +82,149 @@ function LocalCard() {
         </div>
       )}
     </Card>
+  );
+}
+
+// ---------------- kaggle quota (shared with the launch dialog and the Runs page) ----------------
+
+export type QuotaLevel = "ok" | "low" | "out" | "unknown";
+
+/** Remaining GPU hours and how worried to be. "low" is under 3 h or 10% of the week. */
+export function quotaInfo(q: KaggleQuota | null | undefined): { level: QuotaLevel; usedH: number | null; totalH: number | null; leftH: number | null } {
+  const used = q?.usedS, total = q?.totalS;
+  if (!q || q.source === "unavailable" || used == null || total == null || !Number.isFinite(used) || !Number.isFinite(total) || total <= 0) {
+    return { level: "unknown", usedH: used != null && Number.isFinite(used) ? used / 3600 : null, totalH: null, leftH: null };
+  }
+  const left = Math.max(0, total - used);
+  const level: QuotaLevel = left <= 60 ? "out" : left < 3 * 3600 || left < total * 0.1 ? "low" : "ok";
+  return { level, usedH: used / 3600, totalH: total / 3600, leftH: left / 3600 };
+}
+
+function fmtHours(h: number) {
+  if (h < 1) return `${Math.round(h * 60)} min`;
+  return `${h < 10 ? h.toFixed(1).replace(/\.0$/, "") : Math.round(h)} h`;
+}
+
+function fmtReset(iso?: string | null) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const days = (d.getTime() - Date.now()) / 86_400_000;
+  const when = days < 6.5
+    ? d.toLocaleDateString([], { weekday: "short" }) + " " + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `resets ${when}`;
+}
+
+function fmtAgo(ms: number) {
+  const m = Math.round((Date.now() - ms) / 60_000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
+
+/** Load the cached quota once; `refresh()` asks Kaggle again (runs the CLI, can take a few seconds). */
+export function useKaggleQuota(enabled = true) {
+  const [quota, setQuota] = useState<KaggleQuota | null>(null);
+  const [loading, setLoading] = useState(enabled);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    if (!enabled) { setLoading(false); return () => { alive.current = false; }; }
+    setLoading(true);
+    api.getKaggleQuota()
+      .then((q) => { if (alive.current) { setQuota(q); setError(null); } })
+      .catch((e) => { if (alive.current) setError(`Could not read the Kaggle quota: ${errText(e)}`); })
+      .finally(() => { if (alive.current) setLoading(false); });
+    return () => { alive.current = false; };
+  }, [enabled]);
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const q = await api.refreshKaggleQuota();
+      if (alive.current) setQuota(q);
+    } catch (e) {
+      if (alive.current) setError(`Could not refresh the Kaggle quota: ${errText(e)}`);
+    } finally {
+      if (alive.current) setRefreshing(false);
+    }
+  }, []);
+  return { quota, loading, refreshing, error, refresh };
+}
+
+/** Weekly GPU quota: a meter plus used / total / reset. `compact` is a single line for dialogs and the run header. */
+export function QuotaMeter({ quota, compact, className }: { quota: KaggleQuota; compact?: boolean; className?: string }) {
+  const info = quotaInfo(quota);
+  const reset = fmtReset(quota.refreshAt);
+  const estimated = quota.source === "estimate";
+  if (info.level === "unknown") {
+    return (
+      <div className={clsx("text-xs text-fg-muted", className)}>
+        {quota.detail || "Kaggle did not report a GPU quota."}
+      </div>
+    );
+  }
+  const tone = info.level === "out" ? "bad" : info.level === "low" ? "warn" : "accent";
+  const summary = (
+    <>
+      <span className={clsx("tabular font-medium", info.level === "out" ? "text-danger" : info.level === "low" ? "text-warn" : "text-fg")}>
+        {fmtHours(info.leftH!)} left
+      </span>
+      <span className="tabular text-fg-muted"> of {fmtHours(info.totalH!)} this week</span>
+    </>
+  );
+  if (compact) {
+    return (
+      <div className={clsx("flex min-w-0 items-center gap-2 text-xs", className)} title={quota.detail ?? undefined}>
+        <Gauge className="size-3.5 shrink-0 text-fg-subtle" aria-hidden />
+        <span className="min-w-0 truncate">
+          GPU quota: {summary}
+          {reset && <span className="text-fg-subtle">, {reset}</span>}
+        </span>
+        <ProgressBar value={info.usedH} max={info.totalH} tone={tone} className="w-16 shrink-0" label="Kaggle GPU quota used" />
+        {estimated && <Badge className="shrink-0">estimated</Badge>}
+      </div>
+    );
+  }
+  return (
+    <div className={clsx("space-y-1.5", className)}>
+      <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
+        <span>{summary}</span>
+        <span className="tabular text-xs text-fg-subtle">{fmtHours(info.usedH!)} used{reset ? `, ${reset}` : ""}</span>
+        {estimated && <Badge>estimated</Badge>}
+      </div>
+      <ProgressBar value={info.usedH} max={info.totalH} tone={tone} label="Kaggle GPU quota used" />
+      <div className="text-[11px] text-fg-subtle">
+        {estimated
+          ? `Estimated from LabForge's own Kaggle runs, so notebooks you ran elsewhere are not counted${quota.detail ? `: ${quota.detail}` : "."}`
+          : quota.detail || `From kaggle quota, checked ${fmtAgo(quota.fetchedAt)}.`}
+      </div>
+    </div>
+  );
+}
+
+function QuotaSection() {
+  const { quota, loading, refreshing, error, refresh } = useKaggleQuota();
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <div className="flex items-center gap-2">
+        <Gauge className="size-4 text-fg-muted" aria-hidden />
+        <span className="text-sm text-fg">Weekly GPU quota</span>
+        <Button size="sm" variant="ghost" className="ml-auto" onClick={() => void refresh()} loading={refreshing} disabled={loading} aria-label="Refresh the Kaggle GPU quota">
+          {!refreshing && <RefreshCw className="size-3.5" />} {refreshing ? "Asking Kaggle…" : "Refresh"}
+        </Button>
+      </div>
+      <ErrorNote error={error} />
+      {loading && !quota ? (
+        <div className="flex items-center gap-2 text-xs text-fg-muted"><Loader2 className="size-3.5 animate-spin" /> Reading the quota…</div>
+      ) : quota ? (
+        <QuotaMeter quota={quota} />
+      ) : null}
+    </div>
   );
 }
 
@@ -280,6 +424,8 @@ function KaggleCard({ onChange }: { onChange?: () => void }) {
             </form>
           )}
           {!showForm && <ErrorNote error={error} />}
+
+          {configured && <QuotaSection />}
 
           <div className="space-y-2 border-t border-border pt-3">
             <div className="flex items-center gap-2">

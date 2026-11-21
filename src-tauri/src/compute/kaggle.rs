@@ -190,25 +190,122 @@ async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay:
         };
         match poll_once(app, st, &run).await {
             Ok(Some((state, failure))) => {
+                report_recovered(app, st, &run, failures);
                 finalize(app, st, &run, state, failure, tok).await;
+                if !tok.is_cancelled() {
+                    super::quota::refresh_in_background(st);
+                }
                 return;
             }
             Ok(None) => {
+                report_recovered(app, st, &run, failures);
                 failures = 0;
                 delay = POLL_EVERY;
             }
             Err(e) => {
                 failures += 1;
                 delay = (POLL_EVERY * 2u32.saturating_pow(failures.min(5))).min(MAX_BACKOFF);
-                if failures == 3 {
-                    let _ = compute::update_run(app, st, run_id, RunPatch {
-                        note: Some(format!("{STATUS_FAIL_NOTE} ({e}); retrying every few minutes")),
-                        ..Default::default()
-                    });
+                if failures == ATTENTION_AFTER {
+                    report_attention(app, st, &run, &redact_secrets(st, &format!("{e:#}")), failures);
                 }
             }
         }
     }
+}
+
+/// Consecutive failed status checks before the chat is told (one notice per outage).
+const ATTENTION_AFTER: u32 = 3;
+
+/// Outage bookkeeping lives in the run handle so it survives an app restart:
+/// `outages` counts outages reported so far, `attentionOpen` is set until recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct OutageState {
+    outages: u64,
+    open: bool,
+}
+
+fn outage_state(run: &Run) -> OutageState {
+    OutageState {
+        outages: run.handle.get("outages").and_then(|v| v.as_u64()).unwrap_or(0),
+        open: run.handle.get("attentionOpen").and_then(|v| v.as_bool()).unwrap_or(false),
+    }
+}
+
+fn with_outage(handle: &serde_json::Value, o: OutageState) -> serde_json::Value {
+    let mut h = handle.as_object().cloned().unwrap_or_default();
+    h.insert("outages".into(), serde_json::json!(o.outages));
+    h.insert("attentionOpen".into(), serde_json::json!(o.open));
+    serde_json::Value::Object(h)
+}
+
+fn outage_payload(run: &Run, kind: &str, outage_n: u64, error: Option<&str>, failures: u32) -> serde_json::Value {
+    let message = if kind == "attention" {
+        format!(
+            "LabForge has failed to check this Kaggle run {failures} times in a row and keeps retrying with backoff (up to every {} min). \
+             The notebook itself may still be running on Kaggle.",
+            MAX_BACKOFF.as_secs() / 60
+        )
+    } else {
+        "LabForge can check this Kaggle run again; tracking continues normally.".to_string()
+    };
+    serde_json::json!({
+        "runId": run.id,
+        "backend": run.backend,
+        "command": run.command,
+        "status": run.status,
+        "externalUrl": run.external_url,
+        "outage": outage_n,
+        "consecutiveFailures": failures,
+        "error": error,
+        "message": message,
+    })
+}
+
+fn report_attention(app: &AppHandle, st: &SharedState, run: &Run, error: &str, failures: u32) {
+    let prev = outage_state(run);
+    // After a restart mid-outage the open outage is reused rather than counted again.
+    let o = if prev.open { prev } else { OutageState { outages: prev.outages + 1, open: true } };
+    let _ = compute::update_run(app, st, &run.id, RunPatch {
+        note: Some(format!("{STATUS_FAIL_NOTE} ({error}); retrying every few minutes")),
+        handle: Some(with_outage(&run.handle, o)),
+        ..Default::default()
+    });
+    if let Some(chat_id) = &run.chat_id {
+        let payload = outage_payload(run, "attention", o.outages, Some(error), failures);
+        let _ = compute::add_notice(app, st, chat_id, Some(&run.id), "attention", payload, &format!("attention:{}:{}", run.id, o.outages));
+    }
+}
+
+/// Called after a successful status check; reports the end of an open outage once.
+fn report_recovered(app: &AppHandle, st: &SharedState, run: &Run, failures: u32) {
+    // Re-read: report_attention may have changed the handle since `run` was loaded.
+    let run = compute::get_run(st, &run.id).unwrap_or_else(|_| run.clone());
+    let o = outage_state(&run);
+    if !o.open {
+        return;
+    }
+    let _ = compute::update_run(app, st, &run.id, RunPatch {
+        handle: Some(with_outage(&run.handle, OutageState { open: false, ..o })),
+        ..Default::default()
+    });
+    if let Some(chat_id) = &run.chat_id {
+        let payload = outage_payload(&run, "recovered", o.outages, None, failures);
+        let _ = compute::add_notice(app, st, chat_id, Some(&run.id), "recovered", payload, &format!("recovered:{}:{}", run.id, o.outages));
+    }
+}
+
+/// Strip the stored Kaggle key and any access token from text shown to the agent.
+fn redact_secrets(st: &SharedState, text: &str) -> String {
+    let mut s = text.to_string();
+    if let Some((_, key)) = kaggle_auth::credentials(st) {
+        if key.len() >= 4 {
+            s = s.replace(&key, "***");
+        }
+    }
+    if let Ok(re) = regex::Regex::new(r"KGAT_[A-Za-z0-9_\-]+") {
+        s = re.replace_all(&s, "KGAT_***").into_owned();
+    }
+    s.chars().take(600).collect()
 }
 
 /// One status check. Ok(Some) when Kaggle reports a terminal state.
@@ -467,14 +564,16 @@ fn last_line(text: &str) -> String {
     l.chars().take(400).collect()
 }
 
-struct CliOutput {
-    ok: bool,
-    text: String,
+pub(crate) struct CliOutput {
+    pub ok: bool,
+    pub text: String,
 }
 
 /// Run the Kaggle CLI with a timeout; the whole process tree is killed on timeout.
-async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, String)], timeout: Duration) -> anyhow::Result<CliOutput> {
+pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, String)], timeout: Duration) -> anyhow::Result<CliOutput> {
     let mut c = proc::command_for(cli);
+    // Credentials come only from `env`; an inherited token would override them.
+    c.env_remove("KAGGLE_API_TOKEN");
     c.args(args)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
