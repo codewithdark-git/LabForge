@@ -397,7 +397,7 @@ export function Meter({
 
 /** Hours with one decimal ("4.2 h"); minutes under an hour ("25 min"). */
 export function formatHours(seconds?: number | null): string {
-  if (seconds == null || !Number.isFinite(seconds)) return "n/a";
+  if (seconds == null || !Number.isFinite(seconds)) return "–";
   if (seconds < 60) return seconds <= 0 ? "0 min" : "< 1 min";
   if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
   return `${(seconds / 3600).toFixed(1)} h`;
@@ -405,7 +405,7 @@ export function formatHours(seconds?: number | null): string {
 
 /** Megabytes as "812 MB" or "3.4 GB". */
 export function formatMb(mb?: number | null): string {
-  if (mb == null || !Number.isFinite(mb)) return "n/a";
+  if (mb == null || !Number.isFinite(mb)) return "–";
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
 }
 

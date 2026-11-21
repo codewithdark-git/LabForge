@@ -258,7 +258,7 @@ function ApprovalItem({
           <X className="size-3.5" /> Deny <Kbd className="ml-0.5">Esc</Kbd>
         </Button>
         <Button size="sm" variant="primary" loading={busy === "yes"} disabled={!!busy} onClick={() => decide(true)}>
-          <Check className="size-3.5" /> Approve <Kbd className="ml-0.5 border-accent-fg/30 bg-transparent text-accent-fg/80">Enter</Kbd>
+          <Check className="size-3.5" /> Approve <Kbd className="ml-0.5 border-accent-fg/50 bg-accent-fg/10 text-accent-fg">Enter</Kbd>
         </Button>
       </div>
     </div>

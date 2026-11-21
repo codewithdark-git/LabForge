@@ -18,7 +18,7 @@ import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
 import { ErrorNote, IconButton, Kbd, Meter, Skeleton, Sparkline, formatClock, formatMb, timeAgo, useNow } from "./ui";
 
 const fmt = (v: number | null | undefined, digits = 0, unit = "") =>
-  v == null || !Number.isFinite(v) ? "n/a" : `${v.toFixed(digits)}${unit}`;
+  v == null || !Number.isFinite(v) ? "–" : `${v.toFixed(digits)}${unit}`;
 
 export function BackendIcon({ backend, className }: { backend: Backend; className?: string }) {
   const Icon = backend === "kaggle" || backend === "colab" ? Cloud : Monitor;
@@ -97,7 +97,7 @@ function GpuBlock({ gpu, history }: { gpu: GpuSample; history: (number | null)[]
     <div className="space-y-2 rounded-lg bg-surface-2/60 p-2.5">
       <div className="truncate text-[11px] font-medium text-fg-muted" title={gpu.name}>{gpu.name || "GPU"}</div>
       <Meter label="GPU" value={fmt(gpu.utilPct, 0, "%")} pct={gpu.utilPct ?? null} history={history} />
-      <Meter label="GPU memory" value={gpu.memUsedMb == null ? "n/a" : `${formatMb(gpu.memUsedMb)} / ${formatMb(gpu.memTotalMb)}`} pct={memPct} />
+      <Meter label="GPU memory" value={gpu.memUsedMb == null ? "–" : `${formatMb(gpu.memUsedMb)} / ${formatMb(gpu.memTotalMb)}`} pct={memPct} />
       {(gpu.powerW != null || gpu.tempC != null) && (
         <div className="tabular flex justify-between text-[10px] text-fg-subtle">
           <span>{gpu.powerW != null ? `${Math.round(gpu.powerW)} W${gpu.powerLimitW ? ` of ${Math.round(gpu.powerLimitW)}` : ""}` : ""}</span>
@@ -124,7 +124,7 @@ function ThisPcSection({ useGpu }: { useGpu: boolean }) {
           <Meter label="CPU" value={fmt(compute.cpuPct, 0, "%")} pct={compute.cpuPct} history={cpuHist} />
           <Meter
             label="Memory"
-            value={ramPct == null ? "n/a" : `${ramPct.toFixed(0)}%`}
+            value={ramPct == null ? "–" : `${ramPct.toFixed(0)}%`}
             detail={compute.ramTotalMb > 0 ? `${formatMb(compute.ramUsedMb)} of ${formatMb(compute.ramTotalMb)}` : undefined}
             pct={ramPct}
             history={ramHist}

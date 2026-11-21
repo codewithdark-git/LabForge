@@ -127,15 +127,15 @@ function ProjectSettingsForm({ project }: { project: Project }) {
 
   useEffect(() => {
     let alive = true;
-    Promise.allSettled([api.listProviders(), api.getSettings(), api.kaggleStatus()]).then(([p, s, k]) => {
+    // Load each independently: the Kaggle check can take seconds (it runs the CLI)
+    // and must not hold back the model list.
+    api.listProviders().then((p) => { if (alive) setProviders(p); }, () => { if (alive) setProviders([]); });
+    api.getSettings().then((s) => {
       if (!alive) return;
-      setProviders(p.status === "fulfilled" ? p.value : []);
-      if (s.status === "fulfilled") {
-        const d = s.value["builtin.providerId"];
-        setAppDefaultProvider(typeof d === "string" && d ? d : null);
-      }
-      if (k.status === "fulfilled") setKaggle(k.value);
-    });
+      const d = s["builtin.providerId"];
+      setAppDefaultProvider(typeof d === "string" && d ? d : null);
+    }, () => {});
+    api.kaggleStatus().then((k) => { if (alive) setKaggle(k); }, () => {});
     return () => { alive = false; };
   }, []);
 

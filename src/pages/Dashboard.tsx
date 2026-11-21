@@ -232,7 +232,7 @@ function LocalCard({ names, projectNames }: { names: Record<string, string>; pro
       ) : (
         <>
         <div className="mb-2 text-[11px] font-medium text-fg-subtle">Recent runs</div>
-        <table className="tabular w-full text-xs">
+        <table className="tabular w-full whitespace-nowrap text-xs">
           <thead>
             <tr className="text-left text-[11px] text-fg-subtle">
               <th className="pb-1.5 pr-3 font-normal">Run</th>
@@ -244,12 +244,12 @@ function LocalCard({ names, projectNames }: { names: Record<string, string>; pro
           <tbody>
             {recent.map((r) => (
               <tr key={r.runId} className="border-t border-border/70">
-                <td className="max-w-[14rem] py-1.5 pr-3">
+                <td className="w-full max-w-0 py-1.5 pr-3">
                   <span className="block truncate text-fg">{names[r.runId] ?? "Run"}</span>
                   <span className="block truncate text-[10px] text-fg-subtle">{projectNames[r.projectId] ?? "Project"}{r.endedAt ? ` · ${timeAgo(r.endedAt)}` : ""}</span>
                 </td>
-                <td className="py-1.5 pr-3 text-right text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "n/a"}</td>
-                <td className="py-1.5 pr-3 text-right text-fg">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "n/a"}</td>
+                <td className="py-1.5 pr-3 text-right text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
+                <td className="py-1.5 pr-3 text-right text-fg">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "–"}</td>
                 <td className="py-1.5 text-right text-fg-muted">{formatMb(r.summary.peakRamMb)}</td>
               </tr>
             ))}
@@ -404,7 +404,7 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
           <ErrorNote error={runsError} />
         </section>
 
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,22rem)]">
+        <div className="space-y-8">
           <section aria-label="Compute" className="min-w-0 space-y-4">
             <SectionHeader title="Compute" description="Only the compute your projects actually use." />
             {overviewError && !overview && <ErrorNote error={overviewError} />}

@@ -10,7 +10,13 @@ import {
   api, errText, events, type Backend, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus,
 } from "../lib/api";
 import { useApp } from "../lib/store";
-import { acceleratorLabel, findChat, openChatAnywhere, useChatStatus } from "../lib/status";
+import { acceleratorLabel, findChat, openChatAnywhere, useChatStatus, useLive } from "../lib/status";
+
+/** A run "uses a GPU" only on Kaggle with GPU on, or locally when this PC has one. */
+function useRunGpu(r: { backend: string; gpu: boolean }): boolean {
+  const localGpus = useLive((s) => s.compute?.gpus?.length ?? 0);
+  return r.gpu && (r.backend === "kaggle" || localGpus > 0);
+}
 import {
   Button, Card, Empty, ErrorNote, Kbd, PageHeader, Skeleton, Tabs, Toggle, formatClock, formatDuration, formatTime, useNow,
 } from "../components/ui";
@@ -443,6 +449,7 @@ function ResourcesPanel({ run, now }: { run: Run; now: number }) {
 }
 
 function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void }) {
+  const usesGpu = useRunGpu(run);
   const [points, setPoints] = useState<MetricPoint[]>([]);
   const [metricsLoaded, setMetricsLoaded] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -500,8 +507,8 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
                 <RunStatusPill status={run.status} />
                 <span className="inline-flex items-center gap-1"><BackendIcon b={run.backend} className="size-3.5" /> {BACKEND_LABEL[run.backend] ?? run.backend}</span>
                 <span className="inline-flex items-center gap-1">
-                  {run.gpu ? <Zap className="size-3.5" aria-hidden /> : <Cpu className="size-3.5" aria-hidden />}
-                  {run.gpu ? runAccelerator(run) ?? "GPU" : "CPU only"}
+                  {usesGpu ? <Zap className="size-3.5" aria-hidden /> : <Cpu className="size-3.5" aria-hidden />}
+                  {usesGpu ? runAccelerator(run) ?? "GPU" : "CPU only"}
                 </span>
                 {run.exitCode != null && <span className={clsx("tabular", run.exitCode === 0 ? "text-good" : "text-danger")}>exit {run.exitCode}</span>}
                 <CopyId id={run.id} />
@@ -601,6 +608,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 // ---------- list ----------
 
 function RunRow({ r, selected, now, onOpen }: { r: Run; selected: boolean; now: number; onOpen: () => void }) {
+  const usesGpu = useRunGpu(r);
   const km = keyMetrics(r.metrics);
   const note = r.note?.trim();
   const live = isLive(r.status);
@@ -621,7 +629,7 @@ function RunRow({ r, selected, now, onOpen }: { r: Run; selected: boolean; now: 
       <div className="flex items-center gap-2">
         <RunStatusPill status={r.status} />
         <BackendIcon b={r.backend} className="size-3.5 shrink-0 text-fg-subtle" />
-        {r.gpu && <Zap className="size-3 shrink-0 text-fg-subtle" aria-label="GPU" />}
+        {usesGpu && <Zap className="size-3 shrink-0 text-fg-subtle" aria-label="GPU" />}
         {r.chatId && <MessagesSquare className="size-3 shrink-0 text-fg-subtle" aria-label="Launched from a chat" />}
         <span className="flex-1" />
         <span className={clsx("tabular shrink-0 text-[11px]", live ? "font-medium text-accent" : "text-fg-subtle")} title={live ? "Elapsed" : "Duration"}>

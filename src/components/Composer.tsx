@@ -101,10 +101,10 @@ export default function Composer({
       : <><Kbd>Enter</Kbd> to send · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> new line</>;
 
   return (
-    <div data-composer className="bg-bg px-4 pb-4 pt-1">
+    <div data-composer className="@container bg-bg px-4 pb-4 pt-1">
       <div className="mx-auto max-w-3xl">
         <div className="flex h-6 items-center gap-2 px-1 text-[11px] text-fg-subtle" aria-live="polite">
-          {busyState && <StatusBadge status={status} showMessage className="min-w-0" />}
+          {busyState && !approvalPending && <StatusBadge status={status} showMessage className="min-w-0" />}
           {status?.state === "waiting_run" && !running && (
             <span className="truncate">The result will be reported here when the run finishes. You can leave this chat.</span>
           )}
@@ -152,7 +152,7 @@ export default function Composer({
               pendingCount={pending.length}
             />
             <div className="flex-1" />
-            {hint && <span className="mr-2 hidden items-center gap-1 text-[11px] text-fg-subtle md:inline-flex">{hint}</span>}
+            {hint && <span className="mr-2 hidden items-center gap-1 whitespace-nowrap text-[11px] text-fg-subtle @3xl:inline-flex">{hint}</span>}
             {running ? (
               <Button size="sm" variant="secondary" loading={stopping} onClick={stop} aria-label="Stop">
                 <Square className="size-3" /> Stop

@@ -39,7 +39,7 @@ export function KaggleQuotaBar({
   return (
     <div className={clsx("space-y-1.5", className)}>
       <div className="flex items-baseline gap-1.5">
-        <span className="tabular text-sm font-semibold text-fg">{usedS == null ? "n/a" : (usedS / 3600).toFixed(1)}</span>
+        <span className="tabular text-sm font-semibold text-fg">{usedS == null ? "–" : (usedS / 3600).toFixed(1)}</span>
         <span className="tabular text-xs text-fg-muted">{totalS ? `of ${(totalS / 3600).toFixed(0)} h GPU used this week` : "h GPU used this week"}</span>
         <span className="ml-auto flex items-center gap-1">
           {src && (
@@ -115,7 +115,7 @@ function LiveGpuRow({ run, now }: { run: Run; now: number }) {
         ) : (
           <div className="mt-2 grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1">
             <div className="tabular flex flex-wrap gap-x-3 text-[11px] text-fg-muted">
-              <span>GPU <span className="font-medium text-fg">{num(last.gpuUtil) ? `${Math.round(last.gpuUtil)}%` : "n/a"}</span></span>
+              <span>GPU <span className="font-medium text-fg">{num(last.gpuUtil) ? `${Math.round(last.gpuUtil)}%` : "–"}</span></span>
               {num(last.powerW) && <span><span className="font-medium text-fg">{Math.round(last.powerW)}</span> W</span>}
               {num(last.gpuMemMb) && (
                 <span>
@@ -141,9 +141,9 @@ export function LiveGpuRuns({ runs, now }: { runs: Run[]; now: number }) {
 
 // ---------- recent GPU runs ----------
 
-const pct0 = (v?: number | null) => (v == null || !Number.isFinite(v) ? "n/a" : `${Math.round(v)}%`);
-const watts = (v?: number | null) => (v == null || !Number.isFinite(v) ? "n/a" : `${Math.round(v)} W`);
-const wh = (v?: number | null) => (v == null || !Number.isFinite(v) ? "n/a" : v >= 1000 ? `${(v / 1000).toFixed(2)} kWh` : `${v.toFixed(v < 10 ? 1 : 0)} Wh`);
+const pct0 = (v?: number | null) => (v == null || !Number.isFinite(v) ? "–" : `${Math.round(v)}%`);
+const watts = (v?: number | null) => (v == null || !Number.isFinite(v) ? "–" : `${Math.round(v)} W`);
+const wh = (v?: number | null) => (v == null || !Number.isFinite(v) ? "–" : v >= 1000 ? `${(v / 1000).toFixed(2)} kWh` : `${v.toFixed(v < 10 ? 1 : 0)} Wh`);
 
 function Trend({ runId }: { runId: string }) {
   const [data, setData] = useState<RunResources | null>(null);
@@ -200,7 +200,7 @@ export default function GpuActivity({
   return (
     <div className="space-y-3">
       <div className="overflow-x-auto">
-        <table className="tabular w-full min-w-[520px] text-xs">
+        <table className="tabular w-full whitespace-nowrap text-xs">
           <thead>
             <tr className="text-left text-[11px] text-fg-subtle">
               <th className="pb-1.5 pr-3 font-normal">Run</th>
@@ -216,14 +216,14 @@ export default function GpuActivity({
             {list.map((r) => {
               const s = r.summary;
               const active = current?.runId === r.runId;
-              const mem = s.peakGpuMemMb != null ? `${formatMb(s.peakGpuMemMb)}${s.gpuMemTotalMb ? ` / ${formatMb(s.gpuMemTotalMb)}` : ""}` : "n/a";
+              const mem = s.peakGpuMemMb != null ? `${formatMb(s.peakGpuMemMb)}${s.gpuMemTotalMb ? ` / ${formatMb(s.gpuMemTotalMb)}` : ""}` : "–";
               return (
                 <tr
                   key={r.runId}
                   onClick={() => setSelected(r.runId)}
                   className={clsx("cursor-pointer border-t border-border/70 transition-colors", active ? "bg-surface-2" : "hover:bg-surface-2/60")}
                 >
-                  <td className="max-w-[14rem] py-1.5 pl-1 pr-3">
+                  <td className="w-full max-w-0 py-1.5 pl-1 pr-3">
                     <button
                       type="button"
                       onClick={(e) => { e.stopPropagation(); setSelected(r.runId); }}
@@ -239,7 +239,7 @@ export default function GpuActivity({
                     </button>
                   </td>
                   <td className="py-1.5 pr-3 text-fg-muted">{acceleratorLabel(r.accelerator)}</td>
-                  <td className="py-1.5 pr-3 text-right text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "n/a"}</td>
+                  <td className="py-1.5 pr-3 text-right text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
                   <td className="py-1.5 pr-3 text-right text-fg">{pct0(s.avgGpuUtil)}</td>
                   <td className="py-1.5 pr-3 text-right text-fg-muted">{mem}</td>
                   <td className="py-1.5 pr-3 text-right text-fg-muted">{watts(s.avgPowerW)}</td>

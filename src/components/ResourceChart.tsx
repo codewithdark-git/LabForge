@@ -167,7 +167,7 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
           >
             <div className="text-fg-subtle">at {clock(base[h].x - t0)}</div>
             {hoverVals.map((h) => (
-              <div key={h.label}>{multi && <span className="text-fg-subtle">{h.label} </span>}{h.v != null ? spec.fmt(h.v) : "n/a"}</div>
+              <div key={h.label}>{multi && <span className="text-fg-subtle">{h.label} </span>}{h.v != null ? spec.fmt(h.v) : "–"}</div>
             ))}
           </div>
         )}
