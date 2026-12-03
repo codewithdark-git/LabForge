@@ -1418,7 +1418,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
         f("hf_search", "Search the Hugging Face Hub: models, datasets, papers (Daily Papers / arXiv) or spaces.",
           json!({"type": "object", "properties": {
               "kind": {"type": "string", "enum": ["models", "datasets", "papers", "spaces"]},
-              "query": {"type": "string"},
+              "query": {"type": "string", "description": "Short keywords. For models and datasets the Hub matches them inside repo ids (e.g. distilbert, imdb, llama)"},
+              "task": {"type": "string", "description": "Optional task filter for models and datasets, e.g. text-classification, image-classification, automatic-speech-recognition"},
               "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Default 10"}
           }, "required": ["kind", "query"]})),
         f("hf_dataset_info", "Inspect a Hub dataset before using it: configs, splits, features (column names and types), row count and the first rows.",
@@ -1654,7 +1655,7 @@ impl Tools {
             "hf_search" => {
                 let kind = require(args, "kind")?;
                 let q = require(args, "query")?;
-                crate::hf::search(&self.st, kind, q, arg_u64(args, "limit").unwrap_or(10) as usize).await.map_err(|e| format!("{e:#}"))
+                crate::hf::search(&self.st, kind, q, arg_str(args, "task"), arg_u64(args, "limit").unwrap_or(10) as usize).await.map_err(|e| format!("{e:#}"))
             }
             "hf_dataset_info" => crate::hf::dataset_info(&self.st, require(args, "dataset")?, arg_str(args, "config"), arg_str(args, "split"))
                 .await

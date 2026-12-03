@@ -153,6 +153,15 @@ const OWN_FILES: &[&str] = &[
     "live.json", "kaggle", "remote", "hf", "pid", "resources.json",
 ];
 
+fn human_size(b: u64) -> String {
+    match b {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1_048_576 => format!("{:.1} KB", b as f64 / 1024.0),
+        b if b < 1_073_741_824 => format!("{:.1} MB", b as f64 / 1_048_576.0),
+        b => format!("{:.2} GB", b as f64 / 1_073_741_824.0),
+    }
+}
+
 fn dir_size(p: &Path) -> u64 {
     walkdir::WalkDir::new(p).into_iter().filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
@@ -276,7 +285,7 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
     let staged = tokio::task::spawn_blocking(move || stage(&st3, &run3, &proj3, with_outputs)).await??;
     let size = dir_size(&staged);
     let path_in_repo = format!("runs/{}", run.id);
-    compute::append_log(app, st, &run.id, &format!("[labforge] pushing to huggingface.co/{repo}/{path_in_repo} ({:.1} MB)\n", size as f64 / 1_048_576.0));
+    compute::append_log(app, st, &run.id, &format!("[labforge] pushing to huggingface.co/{repo}/{path_in_repo} ({})\n", human_size(size)));
     let private = db::get_setting::<bool>(st, "hf.private").unwrap_or(true);
     let msg = format!("LabForge run {} ({})", run.id, compute::run_label(&run).unwrap_or_else(|| run.status.clone()));
     let mut c = proc::command(&py);
@@ -363,8 +372,59 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// hf_search tool: models | datasets | papers | spaces.
-pub async fn search(st: &SharedState, kind: &str, query: &str, limit: usize) -> anyhow::Result<String> {
+/// Hub task tags the search recognizes in plain-English queries ("text classification models").
+const TASKS: &[&str] = &[
+    "text-classification", "token-classification", "question-answering", "text-generation", "text2text-generation",
+    "summarization", "translation", "fill-mask", "sentence-similarity", "feature-extraction", "zero-shot-classification",
+    "image-classification", "object-detection", "image-segmentation", "image-to-text", "text-to-image",
+    "automatic-speech-recognition", "text-to-speech", "audio-classification", "image-text-to-text", "depth-estimation",
+    "tabular-classification", "tabular-regression", "time-series-forecasting", "reinforcement-learning",
+];
+
+/// Words that carry no search meaning on the Hub (repo-id substring search).
+const FILLER: &[&str] = &[
+    "a", "an", "the", "for", "of", "on", "in", "with", "and", "or", "to", "small", "tiny", "little", "large", "big",
+    "best", "good", "popular", "top", "fast", "model", "models", "dataset", "datasets", "space", "spaces", "pretrained",
+    "finetuned", "fine-tuned", "base", "some", "few",
+];
+
+/// Split a free-text query into a Hub task tag (if one is named) and the remaining keywords.
+fn parse_query(query: &str, task: Option<&str>) -> (Option<String>, Vec<String>) {
+    let mut q = format!(" {} ", query.trim().to_lowercase().replace(['_', ','], " "));
+    let mut found = task.map(|t| t.trim().to_lowercase().replace(' ', "-")).filter(|t| !t.is_empty());
+    for t in TASKS {
+        for form in [t.to_string(), t.replace('-', " ")] {
+            let pat = format!(" {form} ");
+            if q.contains(&pat) {
+                q = q.replace(&pat, " ");
+                found.get_or_insert_with(|| t.to_string());
+            }
+        }
+    }
+    let words = q.split_whitespace().filter(|w| !FILLER.contains(w)).map(str::to_string).collect();
+    (found, words)
+}
+
+fn list_repos(v: &Value, out: &mut String) {
+    for m in v.as_array().cloned().unwrap_or_default() {
+        let id = m["id"].as_str().unwrap_or("");
+        let dl = m["downloads"].as_i64().unwrap_or(0);
+        let likes = m["likes"].as_i64().unwrap_or(0);
+        let task = m["pipeline_tag"].as_str().unwrap_or("");
+        let gated = m["gated"].as_bool().unwrap_or(false) || m["gated"].is_string();
+        out.push_str(&format!(
+            "- {id}{}{} · {dl} downloads · {likes} likes{}\n",
+            if task.is_empty() { String::new() } else { format!(" [{task}]") },
+            if m["private"].as_bool() == Some(true) { " (private)" } else { "" },
+            if gated { " · gated" } else { "" }
+        ));
+    }
+}
+
+/// hf_search tool: models | datasets | papers | spaces. For repos the Hub matches the query as a
+/// substring of the repo id, so a plain-English query is split into a task filter plus keywords,
+/// and when the full keyword string finds nothing each keyword is tried alone.
+pub async fn search(st: &SharedState, kind: &str, query: &str, task: Option<&str>, limit: usize) -> anyhow::Result<String> {
     let limit = limit.clamp(1, 20);
     let q = enc(query.trim());
     let mut out = String::new();
@@ -382,19 +442,35 @@ pub async fn search(st: &SharedState, kind: &str, query: &str, limit: usize) -> 
         }
         "datasets" | "models" | "spaces" => {
             let sort = if kind == "spaces" { "likes" } else { "downloads" };
-            let v = get_json(st, &format!("{HUB}/api/{kind}?search={q}&sort={sort}&direction=-1&limit={limit}")).await?;
-            for m in v.as_array().cloned().unwrap_or_default() {
-                let id = m["id"].as_str().unwrap_or("");
-                let dl = m["downloads"].as_i64().unwrap_or(0);
-                let likes = m["likes"].as_i64().unwrap_or(0);
-                let task = m["pipeline_tag"].as_str().unwrap_or("");
-                let gated = m["gated"].as_bool().unwrap_or(false) || m["gated"].is_string();
-                out.push_str(&format!(
-                    "- {id}{}{} · {dl} downloads · {likes} likes{}\n",
-                    if task.is_empty() { String::new() } else { format!(" [{task}]") },
-                    if m["private"].as_bool() == Some(true) { " (private)" } else { "" },
-                    if gated { " · gated" } else { "" }
-                ));
+            let (task, words) = parse_query(query, task);
+            let filter = match (&task, kind) {
+                (Some(t), "models") => format!("&pipeline_tag={}", enc(t)),
+                (Some(t), "datasets") => format!("&filter={}", enc(&format!("task_categories:{t}"))),
+                _ => String::new(),
+            };
+            // Full keyword string first, then each keyword alone (longest first), then the task alone.
+            let mut tries: Vec<String> = vec![words.join(" ")];
+            let mut single = words.clone();
+            single.sort_by_key(|w| std::cmp::Reverse(w.len()));
+            if words.len() > 1 {
+                tries.extend(single);
+            }
+            tries.retain(|t| !t.is_empty());
+            if !filter.is_empty() {
+                tries.push(String::new());
+            }
+            for (i, t) in tries.iter().enumerate() {
+                let search = if t.is_empty() { String::new() } else { format!("&search={}", enc(t)) };
+                let v = get_json(st, &format!("{HUB}/api/{kind}?sort={sort}&direction=-1&limit={limit}{search}{filter}")).await?;
+                list_repos(&v, &mut out);
+                if !out.is_empty() {
+                    if i > 0 || task.is_some() {
+                        let what = if t.is_empty() { "no keyword".to_string() } else { format!("\"{t}\"") };
+                        let tag = task.as_deref().map(|t| format!(", task {t}")).unwrap_or_default();
+                        out = format!("Matched {what}{tag} (the Hub searches repo ids, so use short keywords), most downloaded first:\n{out}");
+                    }
+                    break;
+                }
             }
         }
         other => bail!("unknown kind \"{other}\" (use models, datasets, papers or spaces)"),
@@ -423,6 +499,17 @@ pub async fn dataset_info(st: &SharedState, dataset: &str, config: Option<&str>,
     if let Ok(size) = get_json(st, &format!("{base}/size?dataset={d}")).await {
         if let Some(n) = size["size"]["dataset"]["num_rows"].as_i64() {
             out.push_str(&format!("Rows (all splits): {n}\n"));
+        }
+        let per: Vec<String> = size["size"]["splits"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .take(30)
+            .filter_map(|s| Some(format!("{}/{}: {}", s["config"].as_str()?, s["split"].as_str()?, s["num_rows"].as_i64()?)))
+            .collect();
+        if !per.is_empty() {
+            out.push_str(&format!("Rows per split: {}\n", per.join(", ")));
         }
     }
     let rows = get_json(st, &format!("{base}/first-rows?dataset={d}&config={}&split={}", enc(&cfg), enc(&sp))).await?;
@@ -454,5 +541,26 @@ mod tests {
         assert!(!valid_repo_id("user"));
         assert!(!valid_repo_id("a/b/c"));
         assert!(!valid_repo_id("u/has space"));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn query_splits_into_task_and_keywords() {
+        let (t, w) = parse_query("small text classification models", None);
+        assert_eq!(t.as_deref(), Some("text-classification"));
+        assert!(w.is_empty());
+        let (t, w) = parse_query("distilbert text-classification", None);
+        assert_eq!(t.as_deref(), Some("text-classification"));
+        assert_eq!(w, vec!["distilbert"]);
+        let (t, w) = parse_query("imdb sentiment", Some("Text Classification"));
+        assert_eq!(t.as_deref(), Some("text-classification"));
+        assert_eq!(w, vec!["imdb", "sentiment"]);
+        let (t, w) = parse_query("llama", None);
+        assert!(t.is_none());
+        assert_eq!(w, vec!["llama"]);
     }
 }
