@@ -46,6 +46,19 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     }
     let dir = compute::run_dir(&st, &run.id);
 
+    // Archive the code as it is at launch (the run itself works in the project folder), so the
+    // run can be pushed to the Hub with its code and AutoResearch can restore it later. A failed
+    // snapshot does not stop the run.
+    let (proj_dir, snap) = (cwd.clone(), dir.join("snapshot.zip"));
+    match tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_file(dir.join("snapshot.zip"));
+            compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e:#}\n"));
+        }
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e}\n")),
+    }
+
     let mut cmd = shell_command(&run.command);
     cmd.current_dir(&cwd)
         .env("LF_RUN_ID", &run.id)

@@ -403,6 +403,13 @@ const SKIP_DIRS: &[&str] = &[
 const MAX_FILE: u64 = 50 * 1024 * 1024;
 const MAX_TOTAL: u64 = 400 * 1024 * 1024;
 
+/// The code snapshot a run started from: `snapshot.zip` in the run folder (local and Colab runs),
+/// or the one packed for Kaggle under `kaggle/`. None for runs launched before snapshots were kept.
+pub fn snapshot_path(st: &SharedState, id: &str) -> Option<PathBuf> {
+    let dir = run_dir(st, id);
+    [dir.join("snapshot.zip"), dir.join("kaggle").join("snapshot.zip")].into_iter().find(|p| p.is_file())
+}
+
 /// Zip the project folder (code snapshot) into `dest`. Returns (files, bytes).
 pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
     use zip::write::SimpleFileOptions;

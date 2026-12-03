@@ -452,10 +452,9 @@ pub fn tool_restore(st: &SharedState, project: &Project, args: &Value) -> Result
     if run.project_id != project.id {
         bail!("run {id} belongs to another project");
     }
-    let snap = compute::run_dir(st, id).join("snapshot.zip");
-    if !snap.is_file() {
+    let Some(snap) = compute::snapshot_path(st, id) else {
         bail!("run {id} has no code snapshot on this PC");
-    }
+    };
     let root = std::path::PathBuf::from(&project.path);
     let f = std::fs::File::open(&snap)?;
     let mut z = zip::ZipArchive::new(f)?;

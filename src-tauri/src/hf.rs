@@ -170,9 +170,13 @@ fn run_card(st: &SharedState, run: &Run, project: &Project) -> String {
         (Some(a), Some(b)) if b > a => format!("{:.1} min", (b - a) as f64 / 60000.0),
         _ => "-".into(),
     };
-    let _ = st;
+    let reproduce = if compute::snapshot_path(st, &run.id).is_some() {
+        format!("```bash\nunzip code.zip -d code && cd code\n{}\n```", run.command)
+    } else {
+        format!("This run was launched before LabForge kept code snapshots, so `code.zip` is missing. Command:\n\n```bash\n{}\n```", run.command)
+    };
     format!(
-        "# {project} · {id}\n\n{label}\n\n| | |\n|---|---|\n| Status | {status} |\n| Backend | {backend} ({acc}) |\n| Command | `{cmd}` |\n| Duration | {dur} |\n| LabForge | v{ver} |\n\n## Metrics (last values)\n\n| metric | value |\n|---|---|\n{metrics}\n\n## Reproduce\n\n```bash\nunzip code.zip -d code && cd code\n{cmd}\n```\n\n`metrics.jsonl` has every `::lf::` metric line, `run.log` the full log, and `outputs/` the files the run wrote to `$LF_OUT` (checkpoints).\n",
+        "# {project} · {id}\n\n{label}\n\n| | |\n|---|---|\n| Status | {status} |\n| Backend | {backend} ({acc}) |\n| Command | `{cmd}` |\n| Duration | {dur} |\n| LabForge | v{ver} |\n\n## Metrics (last values)\n\n| metric | value |\n|---|---|\n{metrics}\n\n## Reproduce\n\n{reproduce}\n\n`metrics.jsonl` has every `::lf::` metric line, `run.log` the full log, and `outputs/` the files the run wrote to `$LF_OUT` (checkpoints).\n",
         project = project.name,
         id = run.id,
         status = run.status,
@@ -196,7 +200,10 @@ fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> 
         "started_at": run.started_at, "ended_at": run.ended_at, "labforge": env!("CARGO_PKG_VERSION"),
     });
     std::fs::write(stage.join("run.json"), serde_json::to_string_pretty(&meta)?)?;
-    for (src, dst) in [("snapshot.zip", "code.zip"), ("metrics.jsonl", "metrics.jsonl"), ("run.log", "run.log")] {
+    if let Some(snap) = compute::snapshot_path(st, &run.id) {
+        std::fs::copy(&snap, stage.join("code.zip")).context("could not copy the code snapshot")?;
+    }
+    for (src, dst) in [("metrics.jsonl", "metrics.jsonl"), ("run.log", "run.log")] {
         let p = dir.join(src);
         if p.is_file() {
             std::fs::copy(&p, stage.join(dst)).with_context(|| format!("could not copy {src}"))?;
