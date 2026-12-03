@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import clsx from "clsx";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
-  Ban, Check, Cloud, Copy, Cpu, ExternalLink, FlaskConical, FolderOpen, MessagesSquare, Plus, Search, Square, Trash2, TriangleAlert, X, Zap,
+  Ban, Check, Cloud, Copy, Cpu, ExternalLink, FlaskConical, FolderOpen, MessagesSquare, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X, Zap,
 } from "lucide-react";
 import {
   api, errText, events, type Backend, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus,
@@ -502,6 +502,10 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
   };
 
   const title = runLabel(run);
+  const hubRaw = (run.handle as { hf?: { url?: unknown; repo?: unknown } }).hf;
+  const hub = hubRaw && typeof hubRaw.url === "string" && /^https:\/\/huggingface\.co\//.test(hubRaw.url)
+    ? { url: hubRaw.url, repo: String(hubRaw.repo ?? "") }
+    : null;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -541,6 +545,21 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               <Button size="sm" loading={busy === "folder"} disabled={!!busy} onClick={openFolder}>
                 <FolderOpen className="size-3.5" /> Folder
               </Button>
+              {hub ? (
+                <Button size="sm" onClick={() => void act("hub", () => openUrl(hub.url))} title={`Pushed to ${hub.repo}`}>
+                  <span aria-hidden>🤗</span> On the Hub
+                </Button>
+              ) : !live && (
+                <Button
+                  size="sm"
+                  loading={busy === "push"}
+                  disabled={!!busy}
+                  title="Upload the code snapshot, run card, metrics, log and outputs to the project's Hugging Face repo"
+                  onClick={() => act("push", async () => { await api.hfPushRun(run.id); onChanged(await api.getRun(run.id)); })}
+                >
+                  <UploadCloud className="size-3.5" /> Push to Hub
+                </Button>
+              )}
             </div>
           </div>
           {title && <code className="block break-all rounded-md bg-surface-2 px-2.5 py-1.5 font-mono text-xs text-fg">{run.command}</code>}

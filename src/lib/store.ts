@@ -2,8 +2,8 @@ import { create } from "zustand";
 import { api, type Project, type Run } from "./api";
 
 /** "dashboard" is global (all projects). "chat" | "runs" | "project-settings" are inside the current project. */
-export type View = "onboarding" | "dashboard" | "chat" | "runs" | "project-settings" | "literature" | "settings";
-export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents";
+export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "project-settings" | "literature" | "skills" | "settings";
+export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
 interface AppStore {
   view: View;

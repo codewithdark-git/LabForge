@@ -6,6 +6,7 @@ import GoogleSetup from "../components/setup/GoogleSetup";
 import { KaggleAccount } from "../components/setup/ComputeSetup";
 import ProvidersSetup from "../components/setup/ProvidersSetup";
 import AgentsSetup from "../components/setup/AgentsSetup";
+import HuggingFaceSetup from "../components/setup/HuggingFaceSetup";
 import { GOOGLE_ENABLED, LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 // Tab ids are fixed by the store ("compute" is the Kaggle account tab, "providers" the Models tab).
@@ -13,6 +14,7 @@ const ALL_TABS: { id: SettingsTab; label: string }[] = [
   { id: "general", label: "General" },
   { id: "providers", label: "Models" },
   { id: "compute", label: "Kaggle account" },
+  { id: "huggingface", label: "Hugging Face" },
   { id: "google", label: "Google" },
   { id: "agents", label: "Local agents" },
 ];
@@ -35,6 +37,7 @@ export default function Settings() {
           {current.id === "general" && <GeneralSettings />}
           {current.id === "providers" && <ProvidersSetup />}
           {current.id === "compute" && <KaggleAccount />}
+          {current.id === "huggingface" && <HuggingFaceSetup />}
           {GOOGLE_ENABLED && current.id === "google" && <GoogleSetup />}
           {LOCAL_AGENTS_ENABLED && current.id === "agents" && <AgentsSetup />}
         </div>

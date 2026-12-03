@@ -7,16 +7,16 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Check, Cloud, FolderOpen, Laptop, Trash2 } from "lucide-react";
 import {
-  api, errText, KAGGLE_ACCELERATORS, PERMISSION_INFO,
-  type Backend, type KaggleStatus, type PermissionMode, type Project, type ProjectSettings as Settings, type Provider,
+  api, EFFORT_INFO, errText, KAGGLE_ACCELERATORS, PERMISSION_INFO,
+  type Backend, type Effort, type HfStatus, type KaggleStatus, type PermissionMode, type Project, type ProjectSettings as Settings, type Provider,
 } from "../lib/api";
 import { useApp } from "../lib/store";
 import { Button, ErrorNote, Field, Input, PageHeader, Select, Textarea, Toggle } from "../components/ui";
 import { GOOGLE_ENABLED } from "../lib/features";
 
 const ALL_BACKENDS: { id: Backend; label: string; blurb: string; icon: typeof Laptop }[] = [
-  { id: "local", label: "This PC", blurb: "Your Python, and your GPU if you have one", icon: Laptop },
-  { id: "kaggle", label: "Kaggle", blurb: "A private notebook in your Kaggle account", icon: Cloud },
+  { id: "local", label: "This PC", blurb: "Your Python, and your GPU if you have one. The agent may run commands here.", icon: Laptop },
+  { id: "kaggle", label: "Kaggle", blurb: "Private notebooks in your Kaggle account. Nothing runs on this PC.", icon: Cloud },
   { id: "colab", label: "Colab", blurb: "Through your Google Drive", icon: Cloud },
 ];
 const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
@@ -36,6 +36,9 @@ interface Form {
   model: string;
   permission: PermissionMode;
   instructions: string;
+  effort: Effort;
+  hfRepo: string;
+  hfAutoPush: boolean;
 }
 
 function toForm(p: Project): Form {
@@ -51,6 +54,9 @@ function toForm(p: Project): Form {
     model: s.defaultProviderId ? `${s.defaultProviderId}${SEP}${s.defaultModel ?? ""}` : "",
     permission: perm,
     instructions: s.instructions ?? "",
+    effort: s.defaultEffort ?? "medium",
+    hfRepo: s.hfRepo ?? "",
+    hfAutoPush: !!s.hfAutoPush,
   };
 }
 
@@ -65,6 +71,9 @@ function toSettings(f: Form, prev: Settings | undefined): Settings {
     // Keep the accelerator even when GPU is off, so turning GPU back on restores the choice.
     kaggleAccelerator: f.accelerator || null,
     instructions: f.instructions.trim(),
+    defaultEffort: f.effort,
+    hfRepo: f.hfRepo.trim() || null,
+    hfAutoPush: f.hfAutoPush,
   };
 }
 
@@ -152,13 +161,15 @@ function ProjectSettingsForm({ project }: { project: Project }) {
     setSaving(true);
     setError(null);
     try {
+      // The research goal is edited on the Research page and by the agent: take the stored one.
+      const fresh = (await api.listProjects().catch(() => [])).find((x) => x.id === project.id);
       const p = await api.saveProject({
         id: project.id,
         name: form.name.trim(),
         path: form.path.trim(),
         runCommand: form.runCommand.trim(),
         defaultBackend: form.backend,
-        settings: toSettings(form, project.settings),
+        settings: { ...toSettings(form, project.settings), goal: fresh ? fresh.settings?.goal ?? null : project.settings?.goal ?? null },
       });
       // Refresh the sidebar and everyone reading the project; keep this form in sync.
       useApp.setState((s) => ({ projects: s.projects.map((x) => (x.id === p.id ? p : x)) }));
@@ -191,6 +202,7 @@ function ProjectSettingsForm({ project }: { project: Project }) {
             <BasicsSection form={form} set={set} nameError={nameError} pathError={pathError} savedPath={saved.path} />
             <ComputeSection form={form} set={set} kaggle={kaggle} />
             <AgentSection form={form} set={set} providers={providers} appDefaultProvider={appDefaultProvider} />
+            <HubSection form={form} set={set} projectName={form.name} />
             <Section title="Instructions" description="Added to the agent's instructions in this project. Describe the goal, conventions, datasets or what not to touch.">
               <Textarea
                 rows={7}
@@ -279,7 +291,10 @@ function BasicsSection({
 function ComputeSection({ form, set, kaggle }: { form: Form; set: SetForm; kaggle: KaggleStatus | null }) {
   const isKaggle = form.backend === "kaggle";
   return (
-    <Section title="Compute" description="Where this project's runs go unless you choose otherwise when launching one.">
+    <Section
+      title="Environment"
+      description="Where this project runs. With Kaggle, nothing runs on this PC: the agent gets no local shell and every run, check and install happens in a Kaggle notebook."
+    >
       <div role="radiogroup" aria-label="Where runs go by default" className={clsx("grid gap-2", BACKENDS.length === 3 ? "grid-cols-3" : "grid-cols-2")}>
         {BACKENDS.map((b) => (
           <RadioCard key={b.id} checked={form.backend === b.id} onClick={() => set({ backend: b.id })} icon={b.icon} label={b.label} blurb={b.blurb} />
@@ -350,10 +365,62 @@ function AgentSection({
             <RadioCard key={m} checked={form.permission === m} onClick={() => set({ permission: m })} label={PERMISSION_INFO[m].label} blurb={PERMISSION_INFO[m].hint} />
           ))}
         </div>
+        <div className="space-y-1.5 pt-2">
+          <div className="text-xs font-medium text-fg-muted" id="lf-effort">Effort</div>
+          <div role="radiogroup" aria-labelledby="lf-effort" className="flex flex-wrap gap-1.5">
+            {(Object.keys(EFFORT_INFO) as Effort[]).map((e) => (
+              <button
+                key={e}
+                type="button"
+                role="radio"
+                aria-checked={form.effort === e}
+                title={EFFORT_INFO[e].hint}
+                onClick={() => set({ effort: e })}
+                className={clsx(
+                  "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                  form.effort === e ? "border-accent/60 bg-accent/10 font-medium text-fg" : "border-border text-fg-muted hover:bg-surface-2",
+                )}
+              >
+                {EFFORT_INFO[e].label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-fg-muted">{EFFORT_INFO[form.effort].hint}</p>
+        </div>
         {form.permission === "yolo" && (
           <p className="text-[11px] text-warn">YOLO never asks: the agent can run any shell command and spend Kaggle GPU time on its own.</p>
         )}
       </div>
+    </Section>
+  );
+}
+
+function HubSection({ form, set, projectName }: { form: Form; set: SetForm; projectName: string }) {
+  const [hf, setHf] = useState<HfStatus | null>(null);
+  useEffect(() => { api.hfStatus().then(setHf, () => setHf(null)); }, []);
+  const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "project";
+  const fallback = hf?.user ? `${hf.user}/labforge-${slug}` : "you/labforge-" + slug;
+  return (
+    <Section
+      title="Hugging Face Hub"
+      description="Keep runs reproducible: code snapshot, run card, metrics, log and checkpoints go to runs/<run id>/ in this repo."
+    >
+      {hf && !hf.configured && (
+        <div className="flex items-center gap-2 text-xs text-warn">
+          <span className="flex-1">Your Hugging Face account is not connected yet.</span>
+          <button type="button" className="text-accent hover:underline" onClick={() => useApp.getState().openSettings("huggingface")}>Connect Hugging Face</button>
+        </div>
+      )}
+      <Field label="Repository" hint={<>owner/name. Leave empty to use <code className="font-mono">{fallback}</code> (created on the first push).</>}>
+        <Input value={form.hfRepo} onChange={(e) => set({ hfRepo: e.target.value })} placeholder={fallback} spellCheck={false} className="max-w-md font-mono text-xs" />
+      </Field>
+      <label className="flex items-center justify-between gap-3">
+        <span className="min-w-0">
+          <span className="block text-sm text-fg">Push successful runs automatically</span>
+          <span className="block text-[11px] text-fg-muted">When a run succeeds, LabForge uploads it. Outputs over 20 GB are skipped (push them from the run page).</span>
+        </span>
+        <Toggle checked={form.hfAutoPush} onChange={(v) => set({ hfAutoPush: v })} label="Push successful runs automatically" />
+      </label>
     </Section>
   );
 }

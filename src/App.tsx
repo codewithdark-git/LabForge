@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
-  BookOpen, FlaskConical, FolderPlus, LayoutGrid, MessagesSquare, Plus, Settings as SettingsIcon, SlidersHorizontal,
+  BookOpen, FlaskConical, FolderPlus, LayoutGrid, MessagesSquare, Plus, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Target,
 } from "lucide-react";
 import { api, type Project } from "./lib/api";
 import { useApp, type View } from "./lib/store";
@@ -16,6 +16,8 @@ import RunsPage from "./pages/Runs";
 import LiteraturePage from "./pages/Literature";
 import Dashboard from "./pages/Dashboard";
 import ProjectSettings from "./pages/ProjectSettings";
+import ResearchPage from "./pages/Research";
+import SkillsPage from "./pages/Skills";
 import { SupportButton } from "./components/SupportDialog";
 import ProjectDialog from "./components/ProjectDialog";
 import ActivityRail from "./components/ActivityRail";
@@ -103,7 +105,7 @@ function NavItem({
   );
 }
 
-const PROJECT_VIEWS: View[] = ["chat", "runs", "project-settings"];
+const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "project-settings"];
 
 function ProjectRow({
   p, current, signal, view, onSelect, onChats, setView,
@@ -148,6 +150,7 @@ function ProjectRow({
               </span>
             )}
           </NavItem>
+          <NavItem indent icon={Target} label="Research" active={view === "research"} onClick={() => setView("research")} />
           <NavItem indent icon={SlidersHorizontal} label="Project settings" active={view === "project-settings"} onClick={() => setView("project-settings")} />
         </div>
       )}
@@ -299,6 +302,7 @@ export default function App() {
 
           <div className="space-y-px border-t border-border/70 px-2 pb-4 pt-2">
             <NavItem icon={BookOpen} label="Literature" active={view === "literature"} onClick={() => setView("literature")} />
+            <NavItem icon={Sparkles} label="Skills & agents" active={view === "skills"} onClick={() => setView("skills")} />
             <NavItem icon={SettingsIcon} label="Settings" active={view === "settings"} onClick={() => setView("settings")} />
             <div className="pt-2"><SupportButton /></div>
           </div>
@@ -309,7 +313,9 @@ export default function App() {
         {(view === "dashboard" || (inProject && !hasProject)) && <Dashboard onNewProject={() => setNewProject(true)} />}
         {view === "chat" && hasProject && <ChatPage key={projectId} />}
         {view === "runs" && hasProject && <RunsPage key={projectId} />}
+        {view === "research" && hasProject && <ResearchPage key={projectId} />}
         {view === "project-settings" && hasProject && <ProjectSettings key={projectId} />}
+        {view === "skills" && <SkillsPage />}
         {view === "literature" && <LiteraturePage />}
         {view === "settings" && <Settings />}
       </main>
