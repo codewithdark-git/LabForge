@@ -5,9 +5,10 @@
 import { useMemo, type ReactNode } from "react";
 import clsx from "clsx";
 import {
-  Activity, AlertTriangle, Bell, CheckCircle2, Cloud, Cpu, Gauge, Monitor, PanelRightClose, PanelRightOpen, RotateCcw,
-  SquareTerminal, XCircle, Zap,
+  Activity, AlertTriangle, Bell, Bot, CheckCircle2, Cloud, Cpu, FlaskConical, Gauge, GraduationCap, Monitor, PanelRightClose,
+  PanelRightOpen, RotateCcw, SquareTerminal, XCircle, Zap,
 } from "lucide-react";
+import StatusBadge from "./StatusBadge";
 import type { Backend, GpuSample, Notice, Run } from "../lib/api";
 import {
   acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
@@ -221,6 +222,53 @@ function RunResourcesSection({ run, now }: { run: Run; now: number }) {
 
 // ---------- rail ----------
 
+// ---------- agents at work ----------
+
+/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects. */
+function AgentsSection() {
+  const byChat = useLive((s) => s.byChat);
+  const chats = useLive((s) => s.chats);
+  const projects = useApp((s) => s.projects);
+  const items = useMemo(
+    () => Object.values(byChat)
+      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId])
+      .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
+    [byChat, chats],
+  );
+  if (!items.length) return null;
+  return (
+    <Section title="Agents at work" icon={<Bot className="size-3.5" />} actions={<span className="tabular text-[11px] text-fg-subtle">{items.length}</span>}>
+      <ul className="-mx-2 space-y-0.5">
+        {items.map((st) => {
+          const c = chats[st.chatId];
+          const project = projects.find((p) => p.id === c.projectId);
+          const auto = c.permissionMode === "autoresearch";
+          return (
+            <li key={st.chatId}>
+              <button
+                type="button"
+                onClick={() => openChatAnywhere(c.id)}
+                className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-surface-2"
+              >
+                <span className="mt-0.5 shrink-0 text-fg-subtle">
+                  {auto ? <FlaskConical className="size-3.5 text-accent" /> : c.agent === "mlintern" ? <GraduationCap className="size-3.5 text-accent" /> : <Bot className="size-3.5" />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs text-fg">{c.title || "New chat"}</span>
+                  <span className="block truncate text-[10px] text-fg-subtle">
+                    {project?.name ?? ""}{auto ? " · AutoResearch" : ""}{st.message ? ` · ${st.message}` : ""}
+                  </span>
+                </span>
+                <StatusBadge status={st} variant="icon" />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </Section>
+  );
+}
+
 export default function ActivityRail({ open, onToggle }: { open: boolean; onToggle: () => void }) {
   const runsMap = useLive((s) => s.runs);
   const runs = useMemo(() => Object.values(runsMap).sort((a, b) => b.createdAt - a.createdAt), [runsMap]);
@@ -266,6 +314,7 @@ export default function ActivityRail({ open, onToggle }: { open: boolean; onTogg
             <ul className="-mx-2 space-y-0.5">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
           )}
         </Section>
+        <AgentsSection />
         {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
         {!onDashboard && <QuotaSection />}
         {!onDashboard && <NoticesSection />}

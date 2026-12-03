@@ -2,7 +2,7 @@
 // primitive the composer, model picker and chat header menus share.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { AlertTriangle, Check, ChevronDown, Shield, ShieldCheck, Zap } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, FlaskConical, Shield, ShieldCheck, Zap } from "lucide-react";
 import { PERMISSION_INFO, type PermissionMode } from "../lib/api";
 import { Button } from "./ui";
 
@@ -119,10 +119,11 @@ export function normalizePermission(m?: string | null): PermissionMode {
   const v = (m ?? "").trim().toLowerCase();
   if (v === "auto") return "auto";
   if (v === "yolo" || v === "full" || v === "bypass") return "yolo";
+  if (v === "autoresearch") return "autoresearch";
   return "ask";
 }
 
-const ICONS: Record<PermissionMode, typeof Shield> = { ask: Shield, auto: ShieldCheck, yolo: Zap };
+const ICONS: Record<PermissionMode, typeof Shield> = { ask: Shield, auto: ShieldCheck, yolo: Zap, autoresearch: FlaskConical };
 const ORDER: PermissionMode[] = ["ask", "auto", "yolo"];
 
 // Chats whose YOLO warning was confirmed this session (also remembered per chat in localStorage).
@@ -176,7 +177,7 @@ export default function PermissionPicker({
 }) {
   const mode = normalizePermission(value);
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<false | "yolo" | "autoresearch">(false);
   const Icon = ICONS[mode];
 
   useEffect(() => { if (!open) setConfirming(false); }, [open]);
@@ -185,7 +186,8 @@ export default function PermissionPicker({
 
   const pick = (m: PermissionMode) => {
     if (m === mode) return setOpen(false);
-    if (m === "yolo" && !yoloConfirmed(chatId)) return setConfirming(true);
+    if (m === "yolo" && !yoloConfirmed(chatId)) return setConfirming("yolo");
+    if (m === "autoresearch" && !yoloConfirmed(`ar.${chatId}`)) return setConfirming("autoresearch");
     if (m === "yolo") rememberYolo(chatId);
     onChange(m);
     setOpen(false);
@@ -198,11 +200,33 @@ export default function PermissionPicker({
       disabled={disabled}
       triggerLabel={`Permissions: ${PERMISSION_INFO[mode].label}`}
       triggerTitle={`Permissions: ${PERMISSION_INFO[mode].label}. ${PERMISSION_INFO[mode].hint}`}
-      triggerClass={mode === "yolo" ? "text-warn hover:text-warn" : undefined}
+      triggerClass={mode === "yolo" ? "text-warn hover:text-warn" : mode === "autoresearch" ? "text-accent hover:text-accent" : undefined}
       trigger={<><Icon className="size-3.5 shrink-0" /><span>{PERMISSION_INFO[mode].label}</span><ChevronDown className="size-3 shrink-0 opacity-60" /></>}
       panelClass="w-80"
     >
-      {confirming ? (
+      {confirming === "autoresearch" ? (
+        <div className="space-y-2.5 p-2">
+          <div className="flex items-start gap-2">
+            <FlaskConical className="mt-px size-4 shrink-0 text-accent" />
+            <div className="text-xs leading-relaxed text-fg">
+              <div className="font-medium">Start AutoResearch in this chat?</div>
+              <div className="mt-1 text-fg-muted">
+                The agent works on its own toward the project's research goal: it proposes an idea, edits the code,
+                launches a run, keeps or discards it by the goal metric, and repeats. Edits inside the project and runs
+                go ahead without asking, up to the experiment budget on the Research page. In a local project those runs
+                execute code the agent wrote on this PC. Plain shell commands still ask. Kaggle GPUs are used only if you
+                allowed them there.
+              </div>
+            </div>
+          </div>
+          <div className="flex justify-end gap-1.5">
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button>
+            <Button size="sm" variant="primary" onClick={() => { rememberYolo(`ar.${chatId}`); onChange("autoresearch"); setOpen(false); }}>
+              <FlaskConical className="size-3.5" /> Turn on AutoResearch
+            </Button>
+          </div>
+        </div>
+      ) : confirming ? (
         <div className="space-y-2.5 p-2">
           <div className="flex items-start gap-2">
             <AlertTriangle className="mt-px size-4 shrink-0 text-warn" />
@@ -247,6 +271,15 @@ export default function PermissionPicker({
               />
             );
           })}
+          <div className="mx-2 my-1 border-t border-border" />
+          <div className="px-2 pb-1 pt-1 text-[11px] font-medium text-fg-subtle">Autonomous</div>
+          <MenuItem
+            selected={mode === "autoresearch"}
+            onSelect={() => pick("autoresearch")}
+            icon={<FlaskConical className="size-3.5 text-accent" />}
+            label={PERMISSION_INFO.autoresearch.label}
+            hint={PERMISSION_INFO.autoresearch.hint}
+          />
         </>
       )}
     </Popover>

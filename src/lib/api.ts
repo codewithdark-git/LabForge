@@ -4,8 +4,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // ---------- types (mirror Rust serde camelCase) ----------
 
-export type AgentId = "builtin" | "claude" | "codex" | "pi" | "opencode";
-export type ExternalAgentId = Exclude<AgentId, "builtin">;
+export type AgentId = "builtin" | "mlintern" | "claude" | "codex" | "pi" | "opencode";
+export type ExternalAgentId = Exclude<AgentId, "builtin" | "mlintern">;
+/** Agents that run inside LabForge on the user's LLM providers. */
+export const isBuiltinAgent = (a: string) => a === "builtin" || a === "mlintern";
 export type Backend = "local" | "kaggle" | "colab";
 export type RunStatus =
   | "submitting" | "waiting_user" | "queued" | "running"
@@ -19,12 +21,28 @@ export interface Project {
 }
 
 /** Built-in agent permission modes. "ask" is labelled Manual. */
-export type PermissionMode = "ask" | "auto" | "yolo";
+export type PermissionMode = "ask" | "auto" | "yolo" | "autoresearch";
 export const PERMISSION_INFO: Record<PermissionMode, { label: string; hint: string }> = {
   ask: { label: "Manual", hint: "You approve every file change, shell command and run." },
   auto: { label: "Auto", hint: "Reads, edits inside the project and Kaggle CPU runs go ahead, and so does a local run of the project command. Shell commands, Kaggle GPU runs and a local run after the agent changed files ask first." },
   yolo: { label: "YOLO", hint: "Everything runs without asking, including shell commands and Kaggle GPU runs." },
+  autoresearch: { label: "AutoResearch", hint: "The agent runs an autonomous research loop: it proposes an idea, edits, runs, keeps or discards by the goal metric and goes again, without asking, until the target or the experiment budget is reached." },
 };
+
+/** How hard the agent works per turn. */
+export type Effort = "low" | "medium" | "high" | "xhigh" | "ultra";
+export const EFFORT_INFO: Record<Effort, { label: string; short: string; hint: string }> = {
+  low: { label: "Low", short: "Low", hint: "Quick answers, up to 15 tool steps, no plan." },
+  medium: { label: "Medium", short: "Med", hint: "Balanced. Up to 40 tool steps." },
+  high: { label: "High", short: "High", hint: "Plans multi-step work and verifies results. Up to 80 steps." },
+  xhigh: { label: "Extra high", short: "X-High", hint: "Plans, researches with a sub-agent and reviews code before every run. Up to 150 steps." },
+  ultra: { label: "Ultra", short: "Ultra", hint: "Everything: ML Intern workflow, research and reviewer sub-agents, skills, research memory and self-improvement across runs, Hub publishing. Up to 300 steps." },
+};
+
+export interface ResearchGoal {
+  objective: string; metric: string; direction: "max" | "min";
+  baseline?: number | null; target?: number | null; maxRuns?: number | null; allowGpu: boolean;
+}
 
 export interface ProjectSettings {
   defaultProviderId?: string | null;
@@ -33,6 +51,10 @@ export interface ProjectSettings {
   kaggleGpu: boolean;
   kaggleAccelerator?: string | null;
   instructions: string;
+  defaultEffort?: Effort | null;
+  hfRepo?: string | null;
+  hfAutoPush?: boolean;
+  goal?: ResearchGoal | null;
 }
 
 /** Kaggle accelerators a run can request (P100 is retired and falls back to T4). */
@@ -46,13 +68,14 @@ export interface Chat {
   id: string; projectId: string; title: string; agent: AgentId;
   providerId?: string | null; model?: string | null; nativeSessionId?: string | null;
   permissionMode: string; createdAt: number; updatedAt: number;
+  effort: Effort;
 }
 
 export type ToolStatus = "pending_approval" | "running" | "done" | "error" | "denied";
 export type Part =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
-  | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus }
+  | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus; startedAt?: number | null; endedAt?: number | null }
   | { type: "error"; text: string }
   | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
 
@@ -183,6 +206,24 @@ export interface ComputeOverview {
 
 // ---------- commands ----------
 
+export interface HfStatus { configured: boolean; user?: string | null; libInstalled: boolean; libVersion?: string | null }
+
+export interface Experiment {
+  id: string; projectId: string; runId?: string | null; parentId?: string | null; chatId?: string | null;
+  hypothesis: string; change: string; metric?: number | null;
+  status: "keep" | "discard" | "crash" | "baseline"; lesson: string; createdAt: number;
+}
+export interface Lesson { id: string; text: string; experimentId?: string | null; createdAt: number }
+export interface ResearchOverview {
+  goal?: ResearchGoal | null; experiments: Experiment[]; lessons: Lesson[];
+  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean;
+}
+
+export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
+export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean }
+/** Tools a custom sub-agent may use. */
+export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "hf_dataset_info", "use_skill", "run_status", "research_state"];
+
 export const api = {
   // settings
   getSettings: () => invoke<Record<string, unknown>>("get_settings"),
@@ -233,7 +274,7 @@ export const api = {
   listChats: (projectId: string) => invoke<Chat[]>("list_chats", { projectId }),
   saveChat: (input: {
     id?: string; projectId: string; agent: AgentId; providerId?: string | null;
-    model?: string | null; title?: string; permissionMode?: string;
+    model?: string | null; title?: string; permissionMode?: string; effort?: Effort;
   }) => invoke<Chat>("save_chat", { input }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
@@ -266,6 +307,31 @@ export const api = {
 
   // literature
   searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+
+  // hugging face
+  hfStatus: () => invoke<HfStatus>("hf_status"),
+  hfSave: (token: string) => invoke<HfStatus>("hf_save", { token }),
+  hfClear: () => invoke<HfStatus>("hf_clear"),
+  hfPushRun: (runId: string, withOutputs = true) => invoke<string>("hf_push_run", { runId, withOutputs }),
+
+  // research memory
+  researchOverview: (projectId: string) => invoke<ResearchOverview>("research_overview", { projectId }),
+  deleteExperiment: (id: string) => invoke<void>("delete_experiment", { id }),
+  saveLesson: (projectId: string, text: string) => invoke<Lesson>("save_lesson", { projectId, text }),
+  deleteLesson: (id: string) => invoke<void>("delete_lesson", { id }),
+
+  // skills + sub-agents
+  listSkills: (projectId?: string | null) => invoke<Skill[]>("list_skills", { projectId: projectId ?? null }),
+  readSkill: (path: string) => invoke<string>("read_skill", { path }),
+  saveSkill: (scope: "global" | "project", content: string, projectId?: string | null) =>
+    invoke<Skill>("save_skill", { scope, content, projectId: projectId ?? null }),
+  installSkill: (url: string, scope: "global" | "project", projectId?: string | null) =>
+    invoke<Skill>("install_skill", { url, scope, projectId: projectId ?? null }),
+  deleteSkill: (path: string) => invoke<void>("delete_skill", { path }),
+  setSkillEnabled: (name: string, enabled: boolean) => invoke<void>("set_skill_enabled", { name, enabled }),
+  listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
+  saveAgentDef: (d: { name: string; description: string; tools: string[]; prompt: string }) => invoke<AgentDef>("save_agent_def", d),
+  deleteAgentDef: (name: string) => invoke<void>("delete_agent_def", { name }),
 };
 
 // ---------- events ----------
@@ -300,7 +366,7 @@ export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: 
 };
 
 export const AGENT_LABELS: Record<AgentId, string> = {
-  builtin: "LabForge Agent", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
+  builtin: "LabForge Agent", mlintern: "ML Intern", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
 };
 
 export function errText(e: unknown): string {

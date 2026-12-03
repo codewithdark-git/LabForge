@@ -1,8 +1,11 @@
 // Bottom of the chat: a slim status line, the approval bar (when a tool call waits for the user),
 // the message box and a toolbar with the model picker, the permission picker and Send / Stop.
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Bot, Square } from "lucide-react";
-import { AGENT_LABELS, api, errText, type Chat, type ChatStatus, type PermissionMode, type Project, type Provider } from "../lib/api";
+import { ArrowUp, Bot, Cloud, FlaskConical, Play, Square } from "lucide-react";
+import {
+  AGENT_LABELS, api, errText, isBuiltinAgent, type Chat, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
+} from "../lib/api";
+import EffortPicker from "./EffortPicker";
 import { Button, Kbd } from "./ui";
 import StatusBadge from "./StatusBadge";
 import ApprovalBar, { type ToolPart } from "./ApprovalBar";
@@ -28,7 +31,23 @@ export default function Composer({
   const [stopping, setStopping] = useState(false);
   const [saving, setSaving] = useState(false);
   const approvalPending = pending.length > 0;
-  const builtin = chat.agent === "builtin";
+  const builtin = isBuiltinAgent(chat.agent);
+  const autoresearch = builtin && chat.permissionMode === "autoresearch";
+  const remoteEnv = project && project.defaultBackend !== "local" ? project.defaultBackend : null;
+  // Live research state for the AutoResearch banner. The agent sets the goal and records
+  // experiments during a turn, so re-read it whenever a turn ends or the run state changes.
+  const [overview, setOverview] = useState<ResearchOverview | null>(null);
+  useEffect(() => {
+    if (!autoresearch) return;
+    let alive = true;
+    api.researchOverview(chat.projectId).then((o) => alive && setOverview(o)).catch(() => {});
+    return () => { alive = false; };
+  }, [autoresearch, chat.projectId, running, status?.state]);
+  const goal = overview?.goal ?? project?.settings.goal ?? null;
+  const mine = overview?.experiments.filter((e) => e.chatId === chat.id) ?? [];
+  const best = overview?.experiments.find((e) => e.id === overview.bestId);
+  const fmt = (v: number) => (Math.abs(v) >= 100 ? v.toFixed(1) : Number(v.toPrecision(4)).toString());
+  const runsLine = `${mine.length} of ${goal?.maxRuns ?? 20} runs used in this chat`;
 
   useLayoutEffect(() => {
     const el = ta.current;
@@ -64,13 +83,14 @@ export default function Composer({
     }
   };
 
-  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string }) => {
+  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort }) => {
     setSaving(true);
     onError(null);
     try {
       const c = await api.saveChat({
         id: chat.id, projectId: chat.projectId, agent: chat.agent, title: chat.title,
         providerId: chat.providerId ?? null, model: chat.model ?? null, permissionMode: chat.permissionMode,
+        effort: chat.effort,
         ...patch,
       });
       onChatChange(c);
@@ -112,6 +132,43 @@ export default function Composer({
 
         <ApprovalBar chatId={chat.id} pending={pending} project={project} />
 
+        {autoresearch && !running && !approvalPending && (
+          <div className="animate-lf-fade mb-2 flex items-center gap-3 rounded-xl border border-accent/30 bg-gradient-to-r from-accent/10 to-transparent px-3.5 py-2.5">
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/15 text-accent">
+              <FlaskConical className="size-4" />
+            </span>
+            <div className="min-w-0 flex-1 text-xs leading-relaxed">
+              <div className="font-medium text-fg">
+                {overview?.targetReached ? "AutoResearch reached the target" : "AutoResearch is on"}
+                {goal?.metric && best?.metric != null && (
+                  <span className="ml-2 font-normal text-fg-muted">
+                    best {goal.metric} <span className="font-mono text-fg">{fmt(best.metric)}</span>
+                    {goal.target != null && <> / target <span className="font-mono">{fmt(goal.target)}</span></>}
+                  </span>
+                )}
+              </div>
+              <div className="text-fg-muted">
+                {status?.state === "waiting_run"
+                  ? `An experiment is running. The loop continues by itself when it finishes. ${runsLine}.`
+                  : overview?.targetReached
+                    ? `${runsLine}. Raise the target on the Research page or type a new direction to keep going.`
+                    : goal?.metric
+                      ? `The agent optimizes ${goal.metric} on its own (${runsLine}). Start it, or type a direction first.`
+                      : "No research goal yet: the agent will infer the metric from your code, or set one on the Research page."}
+              </div>
+            </div>
+            {status?.state !== "waiting_run" && (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void onSend(draft.trim() ? draft.trim() : "Start AutoResearch: establish the baseline if needed, then keep improving the goal metric.").then((ok) => ok && setDraft(""))}
+              >
+                <Play className="size-3.5" /> {draft.trim() ? "Start with my note" : "Start"}
+              </Button>
+            )}
+          </div>
+        )}
+
         <div className="rounded-xl border border-border bg-surface shadow-sm transition-[border-color,box-shadow] focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/15">
           <textarea
             ref={ta}
@@ -143,6 +200,9 @@ export default function Composer({
                 <Bot className="size-3.5" /> {AGENT_LABELS[chat.agent] ?? chat.agent}
               </span>
             )}
+            {builtin && (
+              <EffortPicker value={chat.effort} onChange={(effort) => save({ effort })} disabled={saving} />
+            )}
             <PermissionPicker
               chatId={chat.id}
               value={chat.permissionMode}
@@ -151,6 +211,14 @@ export default function Composer({
               builtin={builtin}
               pendingCount={pending.length}
             />
+            {remoteEnv && (
+              <span
+                className="ml-0.5 hidden h-7 items-center gap-1 rounded-md px-2 text-[11px] text-fg-muted @2xl:inline-flex"
+                title={`This project's environment is ${remoteEnv === "kaggle" ? "Kaggle" : remoteEnv}: nothing runs on this PC`}
+              >
+                <Cloud className="size-3.5" /> {remoteEnv === "kaggle" ? "Kaggle" : remoteEnv}
+              </span>
+            )}
             <div className="flex-1" />
             {hint && <span className="mr-2 hidden items-center gap-1 whitespace-nowrap text-[11px] text-fg-subtle @3xl:inline-flex">{hint}</span>}
             {running ? (

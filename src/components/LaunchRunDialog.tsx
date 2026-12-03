@@ -147,11 +147,18 @@ export default function LaunchRunDialog({
 
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-fg-muted" id="lf-where">Where it runs</div>
-          <div role="radiogroup" aria-labelledby="lf-where" className={clsx("grid gap-2", BACKENDS.length === 3 ? "grid-cols-3" : "grid-cols-2")}>
-            {BACKENDS.map((b) => (
-              <Choice key={b.id} checked={backend === b.id} onClick={() => setBackend(b.id)} icon={b.icon} label={b.label} blurb={b.blurb} />
-            ))}
-          </div>
+          {project.defaultBackend !== "local" ? (
+            <p className="rounded-lg bg-surface-2/70 px-3 py-2 text-xs text-fg-muted">
+              On {project.defaultBackend === "kaggle" ? "Kaggle" : "Colab"}: this project's environment is remote, so nothing runs on this PC.
+              Change it in Project settings → Environment.
+            </p>
+          ) : (
+            <div role="radiogroup" aria-labelledby="lf-where" className={clsx("grid gap-2", BACKENDS.length === 3 ? "grid-cols-3" : "grid-cols-2")}>
+              {BACKENDS.map((b) => (
+                <Choice key={b.id} checked={backend === b.id} onClick={() => setBackend(b.id)} icon={b.icon} label={b.label} blurb={b.blurb} />
+              ))}
+            </div>
+          )}
         </div>
 
         {backend !== "colab" && (
