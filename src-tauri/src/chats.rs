@@ -126,6 +126,8 @@ impl TurnSink {
             input: input.to_string(),
             output: None,
             status: "running".into(),
+            started_at: Some(crate::db::now_ms()),
+            ended_at: None,
         });
         self.flush(true);
     }
@@ -133,8 +135,15 @@ impl TurnSink {
     /// status: "running" | "done" | "error" | "denied" | "pending_approval"
     pub fn tool_update(&mut self, id: &str, status: &str, output: Option<&str>) {
         for p in self.msg.parts.iter_mut() {
-            if let Part::Tool { id: pid, status: pst, output: pout, .. } = p {
+            if let Part::Tool { id: pid, status: pst, output: pout, started_at, ended_at, .. } = p {
                 if pid == id {
+                    let now = crate::db::now_ms();
+                    match status {
+                        // Approval wait is not work time: the clock starts when the call runs.
+                        "running" if pst == "pending_approval" => *started_at = Some(now),
+                        "done" | "error" | "denied" => *ended_at = Some(now),
+                        _ => {}
+                    }
                     *pst = status.to_string();
                     if let Some(o) = output {
                         *pout = Some(cap_output(o));
@@ -313,7 +322,7 @@ pub fn start_turn_with(
     let cid = chat_id.to_string();
     tauri::async_runtime::spawn(async move {
         let agent = ctx.chat.agent.clone();
-        let result = if agent == "builtin" {
+        let result = if crate::agents::is_builtin(&agent) {
             crate::agents::builtin::run_turn(ctx).await
         } else {
             crate::agents::external::run_turn(ctx).await

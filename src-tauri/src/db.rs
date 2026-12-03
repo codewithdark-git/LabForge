@@ -52,6 +52,14 @@ CREATE INDEX IF NOT EXISTS notices_pending ON notices(chat_id, delivered_turn_id
 CREATE TABLE IF NOT EXISTS turn_log(
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
   started_at INTEGER, ended_at INTEGER, error TEXT);
+CREATE TABLE IF NOT EXISTS experiments(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, run_id TEXT,
+  parent_id TEXT, chat_id TEXT, hypothesis TEXT NOT NULL DEFAULT '', change TEXT NOT NULL DEFAULT '',
+  metric REAL, status TEXT NOT NULL DEFAULT 'pending', lesson TEXT NOT NULL DEFAULT '', created_at INTEGER);
+CREATE INDEX IF NOT EXISTS experiments_project ON experiments(project_id, created_at);
+CREATE TABLE IF NOT EXISTS lessons(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, text TEXT NOT NULL,
+  experiment_id TEXT, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
@@ -61,6 +69,7 @@ CREATE TABLE IF NOT EXISTS kaggle_quota(
 const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
+    "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -145,6 +154,32 @@ pub struct ProjectSettings {
     pub kaggle_accelerator: Option<String>,
     /// Free-form instructions added to the agent's system prompt for this project.
     pub instructions: String,
+    /// Effort for new chats: "low" | "medium" | "high" | "xhigh" | "ultra". None = "medium".
+    pub default_effort: Option<String>,
+    /// Hugging Face repo (owner/name) runs are pushed to. None = `<user>/labforge-<project>`.
+    pub hf_repo: Option<String>,
+    /// Push every successful run (code, metrics, log, outputs) to the Hub when it ends.
+    pub hf_auto_push: bool,
+    /// The research goal AutoResearch and the experiment archive work toward.
+    pub goal: Option<ResearchGoal>,
+}
+
+/// What "better" means for a project: one metric, a direction and an optional target.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResearchGoal {
+    /// Plain-language objective, e.g. "Image classification on CIFAR-10 with a small ResNet".
+    pub objective: String,
+    /// Metric key as printed in `::lf::` lines, e.g. "val_acc".
+    pub metric: String,
+    /// "max" | "min"
+    pub direction: String,
+    pub baseline: Option<f64>,
+    pub target: Option<f64>,
+    /// AutoResearch stops after this many experiments in one session (None = 20).
+    pub max_runs: Option<u32>,
+    /// AutoResearch may use Kaggle GPUs (otherwise it runs CPU-only on Kaggle).
+    pub allow_gpu: bool,
 }
 
 fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
@@ -205,15 +240,22 @@ pub struct Chat {
     pub id: String,
     pub project_id: String,
     pub title: String,
-    /// "builtin" | "claude" | "codex" | "pi" | "opencode"
+    /// "builtin" | "mlintern" | "claude" | "codex" | "pi" | "opencode"
     pub agent: String,
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub native_session_id: Option<String>,
-    /// builtin: "ask" | "auto"; external agents: passed to the adapter
+    /// builtin: "ask" | "auto" | "yolo" | "autoresearch"; external agents: passed to the adapter
     pub permission_mode: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// "low" | "medium" | "high" | "xhigh" | "ultra"
+    #[serde(default = "default_effort")]
+    pub effort: String,
+}
+
+pub fn default_effort() -> String {
+    "medium".into()
 }
 
 fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
@@ -228,11 +270,12 @@ fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
         permission_mode: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "ask".into()),
         created_at: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
         updated_at: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+        effort: r.get::<_, Option<String>>(10)?.filter(|e| !e.is_empty()).unwrap_or_else(default_effort),
     })
 }
 
 const CHAT_COLS: &str =
-    "id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at";
+    "id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort";
 
 pub fn list_chats(st: &AppState, project_id: &str) -> Result<Vec<Chat>> {
     let db = st.db.lock().unwrap();
@@ -251,14 +294,14 @@ pub fn get_chat(st: &AppState, id: &str) -> Result<Chat> {
 pub fn upsert_chat(st: &AppState, c: &Chat) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        "INSERT INTO chats(id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO chats(id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(id) DO UPDATE SET title=excluded.title, agent=excluded.agent, provider_id=excluded.provider_id,
          model=excluded.model, native_session_id=excluded.native_session_id, permission_mode=excluded.permission_mode,
-         updated_at=excluded.updated_at",
+         updated_at=excluded.updated_at, effort=excluded.effort",
         params![
             c.id, c.project_id, c.title, c.agent, c.provider_id, c.model, c.native_session_id,
-            c.permission_mode, c.created_at, c.updated_at
+            c.permission_mode, c.created_at, c.updated_at, c.effort
         ],
     )?;
     Ok(())
@@ -286,6 +329,11 @@ pub enum Part {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
         status: String,
+        /// When the call started running / finished (ms). Older messages have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<i64>,
     },
     Error { text: String },
     /// A background event delivered to the agent (run finished, run needs attention, …).

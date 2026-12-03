@@ -921,10 +921,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         }
     }
 
-    let playbook = crate::agents::playbook(
-        &ctx.project,
-        "You are running as a local CLI agent; edit files directly in the project folder.",
-    ) + &crate::agents::project_instructions(&ctx.project);
+    let hint = match crate::agents::builtin::remote_env(&ctx.project) {
+        Some(env) => format!(
+            "You are running as a local CLI agent; edit files directly in the project folder.
+             ENVIRONMENT: this project runs on {env}. Do NOT run scripts, training, pip installs or any other              project command on this PC (no python, no pip, no notebooks). Edit files only; the user launches runs              on {env} from LabForge (Runs → New run), or ask them to."
+        ),
+        None => "You are running as a local CLI agent; edit files directly in the project folder.".to_string(),
+    };
+    let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project);
     let mut env = config_env(def.id, &cfg);
 
     let session = non_empty(ctx.chat.native_session_id.clone());

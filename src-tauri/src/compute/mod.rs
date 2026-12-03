@@ -208,6 +208,9 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
         tx.commit()?;
     }
     let _ = app.emit("run://update", &r);
+    if !was_terminal && r.is_terminal() {
+        crate::hf::maybe_auto_push(app, st, &r);
+    }
     if let (Some(nid), Some(chat_id)) = (new_notice, &r.chat_id) {
         let _ = app.emit("notice://new", serde_json::json!({ "id": nid, "chatId": chat_id, "runId": r.id, "kind": "terminal" }));
         crate::outbox::kick(app, st);

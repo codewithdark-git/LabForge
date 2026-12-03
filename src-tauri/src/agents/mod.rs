@@ -2,6 +2,14 @@
 //! adapters for local agent CLIs (Claude Code, Codex, Pi, OpenCode).
 pub mod builtin;
 pub mod external;
+pub mod research;
+pub mod skills;
+pub mod sub;
+
+/// Agents that run inside LabForge (OpenAI-compatible providers): the research agent and ML Intern.
+pub fn is_builtin(agent: &str) -> bool {
+    matches!(agent, "builtin" | "mlintern")
+}
 
 use crate::db::Project;
 

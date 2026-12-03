@@ -22,6 +22,9 @@ pub fn get_settings(state: State<'_, SharedState>) -> CmdResult<serde_json::Map<
 
 #[tauri::command]
 pub fn set_setting(state: State<'_, SharedState>, key: String, value: serde_json::Value) -> CmdResult<()> {
+    if key == "hf.private" {
+        crate::agents::builtin::HUB_PRIVATE.store(value.as_bool().unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
+    }
     db::set_setting(&state, &key, &value).map_err(err)
 }
 
@@ -80,6 +83,7 @@ pub fn normalize_permission(m: &str) -> String {
     match m.trim().to_ascii_lowercase().as_str() {
         "auto" => "auto".into(),
         "yolo" | "full" | "bypass" => "yolo".into(),
+        "autoresearch" | "auto-research" | "research" => "autoresearch".into(),
         _ => "ask".into(),
     }
 }
@@ -89,6 +93,15 @@ fn normalize_project_settings(mut s: db::ProjectSettings) -> db::ProjectSettings
     s.default_provider_id = s.default_provider_id.filter(|v| !v.trim().is_empty());
     s.default_model = s.default_model.filter(|v| !v.trim().is_empty());
     s.kaggle_accelerator = s.kaggle_accelerator.filter(|v| !v.trim().is_empty());
+    s.default_effort = s.default_effort.map(|e| normalize_effort(&e));
+    s.hf_repo = s.hf_repo.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if let Some(g) = s.goal.as_mut() {
+        g.metric = g.metric.trim().to_string();
+        g.direction = if g.direction.trim().eq_ignore_ascii_case("min") { "min".into() } else { "max".into() };
+    }
+    if s.goal.as_ref().is_some_and(|g| g.metric.is_empty()) {
+        s.goal = None;
+    }
     s
 }
 
@@ -109,6 +122,16 @@ pub struct ChatInput {
     pub model: Option<String>,
     pub title: Option<String>,
     pub permission_mode: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Effort levels; anything else becomes "medium".
+pub fn normalize_effort(e: &str) -> String {
+    match e.trim().to_ascii_lowercase().as_str() {
+        x @ ("low" | "medium" | "high" | "xhigh" | "ultra") => x.to_string(),
+        "ultracode" | "ultra-code" | "max" => "ultra".into(),
+        _ => "medium".into(),
+    }
 }
 
 #[tauri::command]
@@ -134,7 +157,15 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
         .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
         .or_else(|| proj_settings.default_permission.clone())
         .unwrap_or_else(|| "ask".into());
-    let permission_mode = if input.agent == "builtin" { normalize_permission(&permission_mode) } else { permission_mode };
+    let permission_mode =
+        if crate::agents::is_builtin(&input.agent) { normalize_permission(&permission_mode) } else { permission_mode };
+    let effort = normalize_effort(
+        &input
+            .effort
+            .or_else(|| existing.as_ref().map(|c| c.effort.clone()))
+            .or_else(|| proj_settings.default_effort.clone())
+            .unwrap_or_else(db::default_effort),
+    );
     let c = Chat {
         id: existing.as_ref().map(|c| c.id.clone()).unwrap_or_else(|| db::new_id("chat")),
         project_id: input.project_id,
@@ -150,6 +181,7 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
         permission_mode,
         created_at: existing.as_ref().map(|c| c.created_at).unwrap_or(now),
         updated_at: now,
+        effort,
     };
     db::upsert_chat(&state, &c).map_err(err)?;
     Ok(c)

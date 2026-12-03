@@ -5,7 +5,8 @@ pub mod chats;
 pub mod commands;
 pub mod compute;
 pub mod db;
-pub mod kaggle_auth;
+pub mod hf;
+mod kaggle_auth;
 pub mod lit;
 pub mod llm;
 pub mod llm_guard;
@@ -44,6 +45,11 @@ pub fn run() {
                 chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
+            agents::skills::seed(&st);
+            agents::builtin::HUB_PRIVATE.store(
+                db::get_setting::<bool>(&st, "hf.private").unwrap_or(true),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             compute::resume_all(app.handle(), &st);
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
@@ -105,6 +111,26 @@ pub fn run() {
             agents::external::open_agent_terminal,
             // literature
             lit::search_papers,
+            // hugging face
+            hf::hf_status,
+            hf::hf_save,
+            hf::hf_clear,
+            hf::hf_push_run,
+            // research memory
+            agents::research::research_overview,
+            agents::research::delete_experiment,
+            agents::research::save_lesson,
+            agents::research::delete_lesson,
+            // skills + sub-agents
+            agents::skills::list_skills,
+            agents::skills::read_skill,
+            agents::skills::save_skill,
+            agents::skills::install_skill,
+            agents::skills::delete_skill,
+            agents::skills::set_skill_enabled,
+            agents::skills::list_agent_defs,
+            agents::skills::save_agent_def,
+            agents::skills::delete_agent_def,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LabForge");

@@ -77,7 +77,7 @@ fn sweep(app: &AppHandle, st: &SharedState) {
             continue; // busy: the kick at the end of that turn retries
         }
         let Ok(chat) = db::get_chat(st, &chat_id) else { continue };
-        if chat.agent != "builtin" {
+        if !crate::agents::is_builtin(&chat.agent) {
             continue; // external CLIs cannot take hidden turns; leave pending
         }
         let pending = match db::pending_notices(st, &chat_id) {
