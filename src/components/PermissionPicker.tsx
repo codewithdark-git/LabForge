@@ -212,10 +212,10 @@ export default function PermissionPicker({
               <div className="font-medium">Start AutoResearch in this chat?</div>
               <div className="mt-1 text-fg-muted">
                 The agent works on its own toward the project's research goal: it proposes an idea, edits the code,
-                launches a run, keeps or discards it by the goal metric, and repeats. Edits inside the project and runs
-                go ahead without asking, up to the experiment budget on the Research page. In a local project those runs
-                execute code the agent wrote on this PC. Plain shell commands still ask. Kaggle GPUs are used only if you
-                allowed them there.
+                launches a run, keeps or discards it by the goal metric, and repeats. Edits inside the project and runs of
+                a project script (like <code>python train.py</code>) go ahead without asking, up to the experiment budget
+                on the Research page. In a local project those runs execute code the agent wrote on this PC. Shell
+                commands and any other run command still ask. Kaggle GPUs are used only if you allowed them there.
               </div>
             </div>
           </div>

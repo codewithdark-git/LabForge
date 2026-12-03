@@ -697,6 +697,30 @@ fn is_project_run_command(input: &LaunchInput, project: &Project) -> bool {
     }
 }
 
+/// A plain `python [-u|-B] <relative script>.py [simple args]` command: no shell operators,
+/// quotes, variables or paths outside the project. AutoResearch launches these without asking.
+fn is_plain_script_run(command: &str) -> bool {
+    let c = command.trim();
+    if c.is_empty() || c.chars().any(|ch| ch.is_control() || ";&|<>$`()%^\"'\\!*?{}[]~".contains(ch)) {
+        return false;
+    }
+    let mut toks = c.split_whitespace();
+    if !matches!(toks.next(), Some("python" | "python3" | "py")) {
+        return false;
+    }
+    let mut script = toks.next();
+    while matches!(script, Some("-u" | "-B")) {
+        script = toks.next();
+    }
+    let Some(script) = script else { return false };
+    let script_ok = script.ends_with(".py")
+        && !script.starts_with('/')
+        && !script.contains(':')
+        && script.split('/').all(|p| !p.is_empty() && p != "..");
+    script_ok
+        && toks.all(|t| t.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_=.,/".contains(ch)) && !t.split('/').any(|p| p == ".."))
+}
+
 /// Whether a tool call must wait for the user's approval.
 /// `path_inside`: for write_file/edit_file, the target path resolves inside the project folder.
 /// - Manual (ask): every gated tool asks.
@@ -719,6 +743,18 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
             "run_shell" => true,
             // Uploading publicly is outward-facing; private repos (the default) are not.
             "hub_push" => !hub_private(),
+            // Runs go ahead only when they run a project script: the project's run command or
+            // a plain `python <script>.py ...` inside the folder. Anything else is shell on this
+            // machine (or on Kaggle) and asks. GPU use is checked by autoresearch_violation.
+            "launch_run" => {
+                let input = launch_input(args, project, None);
+                match effective_backend(args, project).as_str() {
+                    "local" | "kaggle" => {
+                        !(is_project_run_command(&input, project) || input.command.as_deref().is_some_and(is_plain_script_run))
+                    }
+                    _ => true,
+                }
+            }
             _ => false,
         },
         Perm::Auto => match tool {
@@ -2758,6 +2794,15 @@ mod tests {
         let p = proj("local", false);
         assert!(needs_approval(Perm::AutoResearch, "run_shell", &json!({"command": "dir"}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python train.py"}), &p, true));
+        assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({}), &p, true));
+        assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python -u src/exp.py --lr=0.01 --epochs 3"}), &p, true));
+        for bad in [
+            "python train.py && del /q *", "python train.py; curl x", "powershell -c x", "python ../x.py",
+            "python C:/x.py", "python -c \"import os\"", "python train.py > out.txt", "python $env:X.py",
+            "python train.py --out ../../x",
+        ] {
+            assert!(needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": bad}), &p, true), "{bad}");
+        }
         assert!(!needs_approval(Perm::AutoResearch, "edit_file", &json!({"path": "train.py"}), &p, true));
         assert!(needs_approval(Perm::AutoResearch, "write_file", &json!({"path": "C:/x.py"}), &p, false));
     }
