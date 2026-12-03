@@ -11,7 +11,9 @@
 - **Your projects stay folders on your disk.** Every run starts from a snapshot of the folder, so your files are never changed behind your back.
 - **Free compute.** Run on this PC, or on Kaggle's free GPUs (about 30 GPU hours a week) with your own Kaggle account.
 - **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers.
-- **You choose how much the agent may do.** Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, and YOLO never asks.
+- **You choose how much the agent may do.** Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, YOLO never asks, and AutoResearch runs a whole experiment loop on its own within a run budget.
+- **Kaggle projects stay on Kaggle.** When a project's environment is Kaggle, the agent has no local shell at all: every command runs in a Kaggle notebook.
+- **Research that compounds.** Every experiment is archived with its metric; LabForge (not the model) decides keep or discard, and the agent learns from past wins and failures.
 - **Open models.** The built-in agent works with NVIDIA NIM, OpenRouter, Groq, Ollama, LM Studio or any OpenAI-compatible endpoint.
 
 ## Features
@@ -26,6 +28,21 @@
 - Approve or deny each request in a bar just above the message box (Enter approves, Esc denies).
 - Pick the model and the permission mode (**Manual / Auto / YOLO**) right next to the input.
 - Long runs park the chat; the result arrives as a short report, once, without polling.
+- **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra combines the ML Intern, AutoResearch and the research memory.
+- **ML Intern**: an agent persona for ML work that looks up papers, Hub models and datasets before writing training code, smoke-tests first, then launches the real run.
+- Each step shows in plain language with its duration, plus the agent's live plan and any sub-agent's progress.
+
+### Research and AutoResearch
+- Set a goal (metric, direction, target); AutoResearch establishes a baseline, then proposes, runs and records one change at a time until it reaches the target or uses its run budget.
+- The Research page charts every experiment, marks the best one, and keeps short lessons that every later chat sees.
+- The agent can restore the code of the best run after a failed idea.
+
+### Skills and sub-agents
+- Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own or install one from GitHub, globally or per project.
+- The agent can hand a self-contained task to a read-only sub-agent (researcher, explorer, reviewer, or your own) and gets back only the summary.
+
+### Hugging Face
+- Connect a token to search Hub models, datasets and papers, and push each run (code snapshot, run card, metrics, log, checkpoints) to a repo, by hand or automatically when a run succeeds.
 
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
@@ -33,8 +50,8 @@
 - Kaggle runs pick the accelerator (2 × T4, L4) and stream their log while they run.
 
 ### Settings
-- **Global settings** for appearance, notifications, model providers and your Kaggle account.
-- **Project settings** for the folder, run command, default compute, default model and permission, and extra instructions for the agent.
+- **Global settings** for appearance, notifications, model providers, your Kaggle account and Hugging Face.
+- **Project settings** for the folder, run command, environment (this PC or Kaggle), default model, permission and effort, the Hub repo, and extra instructions for the agent.
 
 ## Build from source
 
