@@ -291,10 +291,17 @@ pub fn log_path(st: &SharedState, id: &str) -> PathBuf {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetricPoint {
+    /// NaN when the line had no step; JSON stores that as null, read back as NaN.
+    #[serde(deserialize_with = "nan_if_null")]
     pub step: f64,
     pub key: String,
+    #[serde(deserialize_with = "nan_if_null")]
     pub value: f64,
     pub t: i64,
+}
+
+fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }
 
 /// Parse one log line for a `::lf::`/`::orx::` JSON payload.
@@ -722,5 +729,19 @@ mod tests {
         assert!(effective_gpu(&input(None, None, None), &project("kaggle", true, None), "kaggle"));
         assert!(effective_gpu(&input(None, None, None), &p, "local"));
         assert!(!effective_gpu(&input(None, Some(false), None), &p, "local"));
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn metric_without_step_reads_back() {
+        let p: MetricPoint = serde_json::from_str(r#"{"step":null,"key":"val_r2","value":0.99,"t":1}"#).unwrap();
+        assert!(p.step.is_nan());
+        assert_eq!(p.value, 0.99);
+        let line = serde_json::to_string(&MetricPoint { step: f64::NAN, key: "k".into(), value: 1.0, t: 0 }).unwrap();
+        assert!(serde_json::from_str::<MetricPoint>(&line).unwrap().step.is_nan());
     }
 }

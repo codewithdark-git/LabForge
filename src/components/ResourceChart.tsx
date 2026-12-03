@@ -310,7 +310,9 @@ export default function ResourceChart({
                 : `No ${what} was recorded for this run. Runs launched with an older LabForge version have no record.`
               : live
                 ? "CPU and memory of the run's process are sampled every few seconds. The first values appear shortly."
-                : "No CPU or memory record for this run. Runs launched with an older LabForge version have no record."}
+                : run.startedAt && run.endedAt && run.endedAt - run.startedAt < 5000
+                  ? "The run ended before the first CPU and memory sample (taken every 2 s)."
+                  : "No CPU or memory record for this run. Runs launched with an older LabForge version have no record."}
           </span>
         </div>
       )}
