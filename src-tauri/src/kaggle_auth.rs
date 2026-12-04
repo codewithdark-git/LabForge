@@ -50,6 +50,12 @@ pub async fn kaggle_save(state: State<'_, SharedState>, username: String, key: S
     // A new-style token knows its own account; prefer that username if Kaggle reports one.
     let username = verify(st, &username, &key).await?.unwrap_or(username);
     secrets::set(KEY_SECRET, &key).map_err(|e| format!("Could not save the key to Windows Credential Manager: {e:#}"))?;
+    // Every Kaggle call reads the key back from the store, so make sure the new one is what it holds.
+    if secrets::get(KEY_SECRET).as_deref().map(str::trim) != Some(key.as_str()) {
+        return Err("Windows Credential Manager still holds a different Kaggle key after saving. \
+                    Remove the \"kaggle.key\" entry for LabForge in Credential Manager and save again."
+            .into());
+    }
     db::set_setting(st, USERNAME_SETTING, &username).map_err(|e| format!("Could not save the Kaggle username: {e:#}"))?;
     Ok(status(st).await)
 }
