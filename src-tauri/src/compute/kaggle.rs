@@ -37,7 +37,18 @@ use crate::kaggle_auth;
 use crate::proc;
 use crate::state::SharedState;
 
-const MAX_SNAPSHOT: u64 = 20 * 1024 * 1024;
+/// Largest compressed snapshot a Kaggle run takes (it goes up as a private dataset within
+/// PUSH_TIMEOUT).
+const MAX_SNAPSHOT: u64 = 100 * 1024 * 1024;
+/// Kaggle rejects a kernel whose source is 1 MB or more ("The kernel source must be less
+/// than 1 megabytes in size", HTTP 400 from SaveKernel).
+const MAX_KERNEL_SOURCE: usize = 1_000_000;
+/// The snapshot is embedded in the script only while the script stays below this size;
+/// larger projects upload the snapshot as a private dataset (see upload_snapshot).
+const EMBED_LIMIT: usize = 900_000;
+/// Waiting for Kaggle to finish processing an uploaded dataset version.
+const DATASET_READY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DATASET_POLL_EVERY: Duration = Duration::from_secs(5);
 const POLL_EVERY: Duration = Duration::from_secs(45);
 const MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -84,9 +95,10 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     let zipped = std::fs::metadata(&snap).map(|m| m.len()).unwrap_or(0);
     if zipped > MAX_SNAPSHOT {
         bail!(
-            "the project snapshot is {:.1} MB compressed; Kaggle runs embed the code in the notebook and allow at most 20 MB. \
-             Move datasets and checkpoints out of the project folder (dataset snapshots are planned for v0.3)",
-            zipped as f64 / 1_048_576.0
+            "the project snapshot is {:.1} MB compressed; Kaggle runs take at most {} MB. \
+             Move datasets and checkpoints out of the project folder and attach data as a Kaggle dataset instead",
+            zipped as f64 / 1_048_576.0,
+            MAX_SNAPSHOT / 1024 / 1024
         );
     }
     compute::append_log(
@@ -101,10 +113,32 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     let _ = std::fs::remove_dir_all(&push_dir);
     std::fs::create_dir_all(&push_dir)?;
     let code_file = format!("{slug}.py");
-    let snapshot_bytes = std::fs::read(&snap).context("could not read the snapshot")?;
-    std::fs::write(push_dir.join(&code_file), build_script(&snapshot_bytes, &run.command, &run.id))
-        .context("could not write the Kaggle script")?;
-    drop(snapshot_bytes);
+    let env = cli_env(&st, &run.id, &user, &key)?;
+    // Decide from the zip size first, so a large snapshot is never read and encoded for nothing.
+    let mut script = if inline_script_estimate(zipped) < EMBED_LIMIT {
+        let snapshot_bytes = std::fs::read(&snap).context("could not read the snapshot")?;
+        build_script(Code::Inline(&snapshot_bytes), &run.command, &run.id)
+    } else {
+        String::new()
+    };
+    // Held until the kernel is pushed, so another run of this project cannot replace the
+    // dataset version in between (see upload_snapshot).
+    let mut _dataset_lock = None;
+    let mut dataset_sources: Vec<String> = Vec::new();
+    if script.is_empty() || script.len() >= EMBED_LIMIT {
+        _dataset_lock = Some(project_lock(&project.id).lock_owned().await);
+        let file = snapshot_file_name(&run.id);
+        let dataset = upload_snapshot(&app, &st, &run.id, &project.id, &cli, &env, &user, &snap, &file).await?;
+        script = build_script(Code::Dataset { file: &file }, &run.command, &run.id);
+        dataset_sources.push(dataset);
+    }
+    if script.len() >= MAX_KERNEL_SOURCE {
+        bail!(
+            "the Kaggle script is {:.2} MB; Kaggle accepts kernel sources under 1 MB",
+            script.len() as f64 / 1_000_000.0
+        );
+    }
+    std::fs::write(push_dir.join(&code_file), script).context("could not write the Kaggle script")?;
     // compute::launch_run stored the accelerator (effective_accelerator) in the handle.
     let accelerator = run
         .gpu
@@ -119,7 +153,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         "enable_gpu": accelerator.is_some(),
         "enable_tpu": false,
         "enable_internet": true,
-        "dataset_sources": [],
+        "dataset_sources": dataset_sources,
         "competition_sources": [],
         "kernel_sources": [],
     });
@@ -128,7 +162,6 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     }
     std::fs::write(push_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
 
-    let env = cli_env(&st, &run.id, &user, &key)?;
     compute::append_log(
         &app,
         &st,
@@ -161,7 +194,14 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
             bail!("Kaggle rejected the stored credentials — create a new API token at kaggle.com/settings and save it in Settings → Compute.\n{text}");
         }
-        bail!("Kaggle push failed:\n{}", if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text });
+        // The CLI prints only the status line of an HTTP error, not Kaggle's reason.
+        let hint = if lower.contains("400") && lower.contains("savekernel") {
+            "\nKaggle rejected the notebook itself (HTTP 400) without saying why in the CLI output. \
+             Common reasons: the notebook source is 1 MB or more, or the accelerator is not available to this account."
+        } else {
+            ""
+        };
+        bail!("Kaggle push failed:\n{}{hint}", if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text });
     }
     // The script is a large duplicate of snapshot.zip; it is no longer needed.
     let _ = std::fs::remove_file(push_dir.join(&code_file));
@@ -1068,6 +1108,250 @@ pub(crate) fn slug_for(run_id: &str) -> String {
     format!("lf-{}", run_id.to_lowercase().replace('_', "-"))
 }
 
+/// The private dataset that carries a project's code snapshots: `lf-code-<project id>`.
+/// Kaggle dataset slugs are 6 to 50 characters of lowercase letters, digits and hyphens.
+fn code_dataset_slug(project_id: &str) -> String {
+    let clean: String = project_id
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut slug = format!("lf-code-{}", clean.trim_matches('-'));
+    slug.truncate(50);
+    slug.trim_end_matches('-').to_string()
+}
+
+/// A run's snapshot inside the code dataset. Not `.zip`: Kaggle unpacks uploaded zip files.
+fn snapshot_file_name(run_id: &str) -> String {
+    format!("{}.lfsnap", slug_for(run_id))
+}
+
+/// One lock per project around "upload a dataset version, push the kernel", so concurrent
+/// launches of the same project cannot replace each other's code version before the push.
+fn project_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    LOCKS.lock().unwrap().entry(project_id.to_string()).or_default().clone()
+}
+
+/// What `kaggle datasets status` says about a dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DatasetStatus {
+    /// "ready", "pending", "error", ... (lowercase)
+    status: String,
+    /// Only with CLIs that support `--format json`.
+    version: Option<i64>,
+}
+
+/// Parse `datasets status --format json(...)` output or the plain status word.
+fn parse_dataset_status(text: &str) -> Option<DatasetStatus> {
+    if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.get(start..=end).unwrap_or("")) {
+            let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_lowercase();
+            let version = v
+                .get("current_version_number")
+                .or_else(|| v.get("currentVersionNumber"))
+                .and_then(|n| n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok())));
+            return (!status.is_empty()).then_some(DatasetStatus { status, version });
+        }
+    }
+    let word = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()?.to_lowercase();
+    ["ready", "pending", "error", "failed", "processing"]
+        .iter()
+        .any(|w| word.contains(w))
+        .then(|| DatasetStatus { status: word, version: None })
+}
+
+/// What `datasets status` output means for an existing-or-not dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusRead {
+    Found(DatasetStatus),
+    /// 404: the dataset does not exist yet.
+    Missing,
+    /// Credentials were refused.
+    Unauthorized(String),
+    /// Anything else (network, 5xx, rate limit, unexpected output).
+    Unknown(String),
+}
+
+/// Classify `datasets status` output. Some CLI versions print HTTP errors and still exit 0.
+fn read_dataset_status(ok: bool, text: &str) -> StatusRead {
+    let lower = text.to_lowercase();
+    let http_error = lower.contains("client error") || lower.contains("server error");
+    if ok && !http_error {
+        if let Some(s) = parse_dataset_status(text) {
+            return StatusRead::Found(s);
+        }
+    }
+    if lower.contains("404") || lower.contains("not found") {
+        StatusRead::Missing
+    } else if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+        StatusRead::Unauthorized(text.trim().to_string())
+    } else {
+        StatusRead::Unknown(text.trim().to_string())
+    }
+}
+
+/// `datasets status <ref>`, with `--format json` for the version number where the CLI has it.
+async fn dataset_status(cli: &proc::Launch, env: &[(String, String)], dref: &str) -> anyhow::Result<StatusRead> {
+    let out = run_cli(cli, &["datasets", "status", dref, "--format", "json(status,current_version_number)"], env, STATUS_TIMEOUT).await?;
+    let out = if !out.ok && rejects_flag(&out.text, "--format") {
+        run_cli(cli, &["datasets", "status", dref], env, STATUS_TIMEOUT).await?
+    } else {
+        out
+    };
+    Ok(read_dataset_status(out.ok, &out.text))
+}
+
+/// Upload a run's snapshot as a new version of the project's private code dataset
+/// (`<user>/lf-code-<project id>`, created on first use) and wait until Kaggle has
+/// processed it. Returns the dataset ref for `dataset_sources`.
+///
+/// The caller holds project_lock until the kernel is pushed: a kernel uses the dataset
+/// version that is current when it is pushed, and its script also checks that its own
+/// snapshot file is there.
+#[allow(clippy::too_many_arguments)]
+async fn upload_snapshot(
+    app: &AppHandle,
+    st: &SharedState,
+    run_id: &str,
+    project_id: &str,
+    cli: &proc::Launch,
+    env: &[(String, String)],
+    user: &str,
+    snap: &Path,
+    file: &str,
+) -> anyhow::Result<String> {
+    let slug = code_dataset_slug(project_id);
+    let dref = format!("{user}/{slug}");
+    let dir = compute::run_dir(st, run_id).join("kaggle").join("dataset");
+    let staged = dir.join(file);
+    let (snap2, staged2, dir2) = (snap.to_path_buf(), staged.clone(), dir.clone());
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).with_context(|| format!("could not create {}", dir2.display()))?;
+        std::fs::copy(&snap2, &staged2).context("could not stage the snapshot for upload")?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("staging task failed: {e}"))??;
+    let result = upload_staged(app, st, run_id, project_id, cli, env, &dref, &dir).await;
+    // The staged file duplicates snapshot.zip; drop it whether or not the upload worked.
+    let _ = std::fs::remove_file(&staged);
+    result.map(|_| dref)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_staged(
+    app: &AppHandle,
+    st: &SharedState,
+    run_id: &str,
+    project_id: &str,
+    cli: &proc::Launch,
+    env: &[(String, String)],
+    dref: &str,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    let meta = serde_json::json!({
+        "title": format!("LabForge code {project_id}"),
+        "id": dref,
+        "licenses": [{ "name": "unknown" }],
+    });
+    std::fs::write(dir.join("dataset-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
+
+    // Only a real 404 means "create"; any other failure stops here with its reason.
+    let before = match dataset_status(cli, env, dref).await? {
+        StatusRead::Found(s) => Some(s),
+        StatusRead::Missing => None,
+        StatusRead::Unauthorized(text) => bail!(
+            "Kaggle rejected the stored credentials while checking the code dataset {dref} — create a new API token at kaggle.com/settings and save it in Settings → Compute.
+{text}"
+        ),
+        StatusRead::Unknown(text) => bail!(
+            "could not check the Kaggle code dataset {dref}; launch the run again in a moment:
+{}",
+            if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text }
+        ),
+    };
+    compute::append_log(
+        app,
+        st,
+        run_id,
+        &format!(
+            "[labforge] the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}
+"
+        ),
+    );
+    let dir_arg = dir.display().to_string();
+    let message = format!("LabForge run {run_id}");
+    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", "skip", "-q"];
+    let mut out = if before.is_some() {
+        run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?
+    } else {
+        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", "skip", "-q"], env, PUSH_TIMEOUT).await?
+    };
+    if before.is_none() && upload_failed(&out) && out.text.to_lowercase().contains("already") {
+        // Created in the meantime (or the status check missed it): add a version instead.
+        out = run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?;
+    }
+    if upload_failed(&out) {
+        let text = out.text.trim();
+        bail!(
+            "uploading the code to the Kaggle dataset {dref} failed:
+{}",
+            if text.is_empty() { "(no output from the Kaggle CLI)" } else { text }
+        );
+    }
+
+    // Wait for the new version to be processed. With a version number, wait until it moves
+    // past the one seen before the upload; without one, a fresh "ready" after the upload.
+    let old_version = before.as_ref().and_then(|b| b.version);
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    loop {
+        tokio::time::sleep(DATASET_POLL_EVERY).await;
+        // A failed poll is not fatal; the timeout below still applies.
+        if let Ok(StatusRead::Found(s)) = dataset_status(cli, env, dref).await {
+            let newer = match (old_version, s.version) {
+                (Some(old), Some(now)) => now > old,
+                // Plain status (old CLI): give Kaggle time to register the new version first.
+                _ => started.elapsed() >= Duration::from_secs(20),
+            };
+            // An older version's status says nothing about this upload.
+            if newer && (s.status.contains("error") || s.status.contains("failed")) {
+                bail!("Kaggle could not process the code dataset {dref} (status: {})", s.status);
+            }
+            if newer && s.status.contains("ready") {
+                compute::append_log(
+                    app,
+                    st,
+                    run_id,
+                    &match s.version {
+                        Some(v) => format!("[labforge] code dataset ready (version {v})
+"),
+                        None => "[labforge] code dataset ready
+".to_string(),
+                    },
+                );
+                return Ok(());
+            }
+            last = s.status;
+        }
+        if started.elapsed() >= DATASET_READY_TIMEOUT {
+            bail!(
+                "the code dataset {dref} was not ready after {} minutes (last status: {}); launch the run again",
+                DATASET_READY_TIMEOUT.as_secs() / 60,
+                if last.is_empty() { "unknown" } else { &last }
+            );
+        }
+    }
+}
+
+/// A `datasets create/version` call that did not work.
+fn upload_failed(out: &CliOutput) -> bool {
+    !out.ok || out.text.to_lowercase().contains("error")
+}
+
 fn handle_ref(run: &Run) -> Option<(String, String)> {
     let user = run.handle.get("user")?.as_str()?.to_string();
     let slug = run.handle.get("slug")?.as_str()?.to_string();
@@ -1089,28 +1373,69 @@ fn runner_library() -> &'static str {
     }
 }
 
-fn build_script(snapshot: &[u8], command: &str, run_id: &str) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(snapshot);
+/// Upper bound of the inline script size for a snapshot of `zipped` bytes: runner, base64
+/// (4 chars per 3 bytes, a newline every 100 chars) and the entry point.
+fn inline_script_estimate(zipped: u64) -> usize {
+    let b64 = 4 * (zipped as usize).div_ceil(3);
+    runner_library().len() + b64 + b64 / 100 + 1 + 8 * 1024
+}
+
+/// Where a Kaggle script gets the project snapshot from.
+enum Code<'a> {
+    /// Embedded as base64 (small projects).
+    Inline(&'a [u8]),
+    /// A file of a dataset attached through `dataset_sources` (mounted under /kaggle/input).
+    Dataset { file: &'a str },
+}
+
+fn build_script(code: Code<'_>, command: &str, run_id: &str) -> String {
+    let b64 = match code {
+        Code::Inline(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+        Code::Dataset { .. } => String::new(),
+    };
     let mut s = String::with_capacity(b64.len() + b64.len() / 100 + 8 * 1024);
     s.push_str(runner_library());
     s.push_str("\n\n# ---------------- LabForge Kaggle entry point ----------------\n");
-    s.push_str("import base64 as _lf_b64\nimport tempfile as _lf_tempfile\n\n");
-    s.push_str("_LF_SNAPSHOT_B64 = \"\"\"\n");
-    for chunk in b64.as_bytes().chunks(100) {
-        // base64 output is ASCII, so every chunk is valid UTF-8.
-        s.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        s.push('\n');
-    }
-    s.push_str("\"\"\"\n\n");
+    s.push_str("import base64 as _lf_b64\nimport shutil as _lf_shutil\nimport tempfile as _lf_tempfile\n\n");
+    let fetch = match code {
+        Code::Inline(_) => {
+            s.push_str("_LF_SNAPSHOT_B64 = \"\"\"\n");
+            for chunk in b64.as_bytes().chunks(100) {
+                // base64 output is ASCII, so every chunk is valid UTF-8.
+                s.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+                s.push('\n');
+            }
+            s.push_str("\"\"\"\n\n");
+            "    with open(snap, \"wb\") as f:\n        f.write(_lf_b64.b64decode(_LF_SNAPSHOT_B64))\n".to_string()
+        }
+        Code::Dataset { file } => {
+            let file_json = serde_json::to_string(file).unwrap_or_else(|_| "\"\"".into());
+            s.push_str(&format!(
+                r#"_LF_SNAPSHOT_FILE = {file_json}
+
+
+def _lf_find_snapshot():
+    for root, _dirs, files in os.walk("/kaggle/input"):
+        if _LF_SNAPSHOT_FILE in files:
+            return os.path.join(root, _LF_SNAPSHOT_FILE)
+    return None
+
+"#
+            ));
+            "    src = _lf_find_snapshot()\n    if src is None:\n        \
+             raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; \
+             the dataset version with this run's code was not attached. Launch the run again.\")\n    \
+             _lf_shutil.copyfile(src, snap)\n"
+                .to_string()
+        }
+    };
     let command_json = serde_json::to_string(command).unwrap_or_else(|_| "\"\"".into());
     s.push_str(&format!(
         r#"
 def _lf_main():
     os.makedirs("/kaggle/working", exist_ok=True)
     snap = "/kaggle/working/snapshot.zip"
-    with open(snap, "wb") as f:
-        f.write(_lf_b64.b64decode(_LF_SNAPSHOT_B64))
-    workdir = "/kaggle/tmp/lf"
+{fetch}    workdir = "/kaggle/tmp/lf"
     try:
         os.makedirs(workdir, exist_ok=True)
     except OSError:
@@ -1225,9 +1550,89 @@ mod tests {
 
     #[test]
     fn script_strips_main_block() {
-        let s = build_script(b"PK", "python train.py && echo \"ok\"", "run_abc");
+        let s = build_script(Code::Inline(b"PK"), "python train.py && echo \"ok\"", "run_abc");
         assert!(!s.contains("os.environ[\"LF_SNAPSHOT\"]"));
         assert!(s.contains("lf_run(snap, \"/kaggle/working/lf_out\", \"python train.py && echo \\\"ok\\\"\", 'run_abc', workdir)"));
+        assert!(s.contains("_LF_SNAPSHOT_B64 = \"\"\"\nUEs=\n\"\"\""));
+        assert!(s.contains("        f.write(_lf_b64.b64decode(_LF_SNAPSHOT_B64))\n    workdir = "));
+    }
+
+    #[test]
+    fn dataset_script_reads_snapshot_from_input() {
+        let s = build_script(Code::Dataset { file: "lf-run-abc.lfsnap" }, "python train.py", "run_abc");
+        assert!(!s.contains("_LF_SNAPSHOT_B64"));
+        assert!(s.contains("_LF_SNAPSHOT_FILE = \"lf-run-abc.lfsnap\""));
+        assert!(s.contains("os.walk(\"/kaggle/input\")"));
+        assert!(s.contains(
+            "    src = _lf_find_snapshot()\n    if src is None:\n        raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; the dataset version"
+        ));
+        assert!(s.contains("    _lf_shutil.copyfile(src, snap)\n    workdir = "));
+        assert!(s.len() < 50_000);
+    }
+
+    #[test]
+    fn script_size_decides_embedding() {
+        // The reported case: a 0.8 MB snapshot became a 1.16 MB script, which Kaggle rejects.
+        let big = vec![7u8; 800 * 1024];
+        assert!(build_script(Code::Inline(&big), "echo hello", "run_abc").len() >= MAX_KERNEL_SOURCE);
+        let small = vec![7u8; 100 * 1024];
+        assert!(build_script(Code::Inline(&small), "echo hello", "run_abc").len() < EMBED_LIMIT);
+        assert!(EMBED_LIMIT < MAX_KERNEL_SOURCE);
+    }
+
+    #[test]
+    fn code_dataset_names() {
+        assert_eq!(code_dataset_slug("prj_AbC123def456"), "lf-code-prj-abc123def456");
+        let long = code_dataset_slug(&"x".repeat(80));
+        assert!(long.len() <= 50 && long.starts_with("lf-code-"));
+        assert!(code_dataset_slug("p").len() >= 6);
+        assert_eq!(snapshot_file_name("run_AbC"), "lf-run-abc.lfsnap");
+        assert!(!snapshot_file_name("run_x").ends_with(".zip"));
+    }
+
+    #[test]
+    fn dataset_statuses() {
+        assert_eq!(
+            parse_dataset_status(r#"{"status": "ready", "current_version_number": 3}"#),
+            Some(DatasetStatus { status: "ready".into(), version: Some(3) })
+        );
+        assert_eq!(
+            parse_dataset_status("Warning: newer CLI\n{\"status\": \"PENDING\", \"current_version_number\": \"4\"}"),
+            Some(DatasetStatus { status: "pending".into(), version: Some(4) })
+        );
+        assert_eq!(parse_dataset_status("ready\n"), Some(DatasetStatus { status: "ready".into(), version: None }));
+        assert_eq!(parse_dataset_status(""), None);
+        assert_eq!(parse_dataset_status("something else"), None);
+        // A warning after the JSON does not hide it.
+        assert_eq!(
+            parse_dataset_status("{\"status\": \"ready\", \"current_version_number\": 2}\nWarning: upgrade"),
+            Some(DatasetStatus { status: "ready".into(), version: Some(2) })
+        );
+    }
+
+    #[test]
+    fn dataset_status_reads() {
+        let found = read_dataset_status(true, r#"{"status": "ready", "current_version_number": 404}"#);
+        assert_eq!(found, StatusRead::Found(DatasetStatus { status: "ready".into(), version: Some(404) }));
+        assert_eq!(read_dataset_status(false, "404 Client Error: Not Found for url: https://api.kaggle.com/..."), StatusRead::Missing);
+        // Exit code 0 with an HTTP error printed.
+        assert_eq!(read_dataset_status(true, "404 Client Error: Not Found"), StatusRead::Missing);
+        assert!(matches!(read_dataset_status(false, "401 Client Error: Unauthorized"), StatusRead::Unauthorized(_)));
+        assert!(matches!(read_dataset_status(false, "503 Server Error: Service Unavailable"), StatusRead::Unknown(_)));
+        assert!(matches!(read_dataset_status(true, "500 Server Error: ready soon"), StatusRead::Unknown(_)));
+        assert!(matches!(read_dataset_status(false, ""), StatusRead::Unknown(_)));
+    }
+
+    #[test]
+    fn inline_estimate_is_an_upper_bound() {
+        for n in [0usize, 1, 2, 3, 99, 1000, 300_000, 640_000, 700_000] {
+            let bytes = vec![1u8; n];
+            let real = build_script(Code::Inline(&bytes), "python train.py --epochs 3", "run_abc123def456").len();
+            assert!(inline_script_estimate(n as u64) >= real, "n={n}: estimate below {real}");
+            assert!(inline_script_estimate(n as u64) - real < 10 * 1024, "n={n}: estimate too loose");
+        }
+        // The reported 0.8 MB snapshot goes to the dataset path without being encoded.
+        assert!(inline_script_estimate(853_955) >= EMBED_LIMIT);
     }
 
     #[test]
