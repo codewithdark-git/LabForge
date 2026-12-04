@@ -1166,9 +1166,12 @@ fn parse_dataset_status(text: &str) -> Option<DatasetStatus> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusRead {
     Found(DatasetStatus),
-    /// 404: the dataset does not exist yet.
-    Missing,
-    /// Credentials were refused.
+    /// 404 or 403: the dataset does not exist yet. Kaggle answers 403 ("You don't have
+    /// access to this resource") for a dataset that does not exist, so it cannot be told
+    /// apart from one we may not read; `datasets create` settles it (the CLI itself treats
+    /// any status error as "not found").
+    Absent,
+    /// 401: the credentials were refused.
     Unauthorized(String),
     /// Anything else (network, 5xx, rate limit, unexpected output).
     Unknown(String),
@@ -1183,10 +1186,10 @@ fn read_dataset_status(ok: bool, text: &str) -> StatusRead {
             return StatusRead::Found(s);
         }
     }
-    if lower.contains("404") || lower.contains("not found") {
-        StatusRead::Missing
-    } else if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+    if lower.contains("401") || lower.contains("unauthorized") {
         StatusRead::Unauthorized(text.trim().to_string())
+    } else if lower.contains("404") || lower.contains("not found") || lower.contains("403") || lower.contains("forbidden") {
+        StatusRead::Absent
     } else {
         StatusRead::Unknown(text.trim().to_string())
     }
@@ -1259,17 +1262,15 @@ async fn upload_staged(
     });
     std::fs::write(dir.join("dataset-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
 
-    // Only a real 404 means "create"; any other failure stops here with its reason.
+    // 404/403 mean "create"; a 401 or anything unexpected stops here with its reason.
     let before = match dataset_status(cli, env, dref).await? {
         StatusRead::Found(s) => Some(s),
-        StatusRead::Missing => None,
+        StatusRead::Absent => None,
         StatusRead::Unauthorized(text) => bail!(
-            "Kaggle rejected the stored credentials while checking the code dataset {dref} — create a new API token at kaggle.com/settings and save it in Settings → Compute.
-{text}"
+            "Kaggle rejected the stored credentials while checking the code dataset {dref} — create a new API token at kaggle.com/settings and save it in Settings → Compute.\n{text}"
         ),
         StatusRead::Unknown(text) => bail!(
-            "could not check the Kaggle code dataset {dref}; launch the run again in a moment:
-{}",
+            "could not check the Kaggle code dataset {dref}; launch the run again in a moment:\n{}",
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text }
         ),
     };
@@ -1278,8 +1279,7 @@ async fn upload_staged(
         st,
         run_id,
         &format!(
-            "[labforge] the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}
-"
+            "[labforge] the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}\n"
         ),
     );
     let dir_arg = dir.display().to_string();
@@ -1296,9 +1296,16 @@ async fn upload_staged(
     }
     if upload_failed(&out) {
         let text = out.text.trim();
+        let lower = text.to_lowercase();
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+            bail!(
+                "Kaggle refused to {} the private dataset {dref} with the stored token. Check that the token in Settings → Compute \
+                 belongs to this Kaggle account and can create datasets (create a new token at kaggle.com/settings if unsure).\n{text}",
+                if before.is_some() { "add a version to" } else { "create" }
+            );
+        }
         bail!(
-            "uploading the code to the Kaggle dataset {dref} failed:
-{}",
+            "uploading the code to the Kaggle dataset {dref} failed:\n{}",
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { text }
         );
     }
@@ -1327,10 +1334,8 @@ async fn upload_staged(
                     st,
                     run_id,
                     &match s.version {
-                        Some(v) => format!("[labforge] code dataset ready (version {v})
-"),
-                        None => "[labforge] code dataset ready
-".to_string(),
+                        Some(v) => format!("[labforge] code dataset ready (version {v})\n"),
+                        None => "[labforge] code dataset ready\n".to_string(),
                     },
                 );
                 return Ok(());
@@ -1614,9 +1619,14 @@ mod tests {
     fn dataset_status_reads() {
         let found = read_dataset_status(true, r#"{"status": "ready", "current_version_number": 404}"#);
         assert_eq!(found, StatusRead::Found(DatasetStatus { status: "ready".into(), version: Some(404) }));
-        assert_eq!(read_dataset_status(false, "404 Client Error: Not Found for url: https://api.kaggle.com/..."), StatusRead::Missing);
+        assert_eq!(read_dataset_status(false, "404 Client Error: Not Found for url: https://api.kaggle.com/..."), StatusRead::Absent);
+        // What Kaggle really answers for a dataset that does not exist yet (issue #3).
+        let missing = "403 Client Error: Forbidden for url: https://api.kaggle.com/v1/datasets.DatasetApiService/GetDatasetStatus
+
+                       You don't have access to this resource.";
+        assert_eq!(read_dataset_status(false, missing), StatusRead::Absent);
         // Exit code 0 with an HTTP error printed.
-        assert_eq!(read_dataset_status(true, "404 Client Error: Not Found"), StatusRead::Missing);
+        assert_eq!(read_dataset_status(true, "404 Client Error: Not Found"), StatusRead::Absent);
         assert!(matches!(read_dataset_status(false, "401 Client Error: Unauthorized"), StatusRead::Unauthorized(_)));
         assert!(matches!(read_dataset_status(false, "503 Server Error: Service Unavailable"), StatusRead::Unknown(_)));
         assert!(matches!(read_dataset_status(true, "500 Server Error: ready soon"), StatusRead::Unknown(_)));
