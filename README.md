@@ -65,6 +65,10 @@ npm run tauri build    # build the installer
 
 To use Kaggle, install the CLI (`pip install kaggle`) and paste your API token in **Settings → Kaggle account**.
 
+### End-to-end tests
+
+`npm run e2e` drives a running dev app through its own commands, so Kaggle and Hugging Face calls use the tokens saved in the app. It covers credentials, the Kaggle quota, a local run, small and large Kaggle runs (including the code-dataset path for projects over Kaggle's 1 MB notebook limit) and, with `--hf-repo <you/repo>`, a Hub push. Start the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` first; see the header of [e2e/run.mjs](e2e/run.mjs) for options.
+
 ## Support
 
 LabForge is free and has no ads. If it helps your research, use **Support us** in the app, or star the repository.
