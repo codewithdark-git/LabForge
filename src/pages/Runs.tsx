@@ -456,7 +456,7 @@ export function ResourcesPanel({ run, now, bare }: { run: Run; now: number; bare
 
 function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void }) {
   const usesGpu = useRunGpu(run);
-  const railOpen = useApp((s) => s.railOpen);
+  const railOpen = useApp((s) => s.panel === "tasks");
   const [points, setPoints] = useState<MetricPoint[]>([]);
   const [metricsLoaded, setMetricsLoaded] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);

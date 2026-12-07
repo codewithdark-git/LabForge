@@ -14,7 +14,8 @@ import ProjectSettings from "./pages/ProjectSettings";
 import ResearchPage from "./pages/Research";
 import SkillsPage from "./pages/Skills";
 import ProjectDialog from "./components/ProjectDialog";
-import ActivityRail from "./components/ActivityRail";
+import TopBar from "./components/TopBar";
+import RightPanel from "./components/RightPanel";
 
 const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "project-settings"];
 
@@ -22,8 +23,7 @@ export default function App() {
   const { view, setView, projects, projectId, chatId, selectProject, refreshProjects } = useApp();
   const [ready, setReady] = useState(false);
   const [newProject, setNewProject] = useState(false);
-  const railOpen = useApp((s) => s.railOpen);
-  const toggleRail = useApp((s) => s.toggleRail);
+  const togglePanel = useApp((s) => s.togglePanel);
 
   useEffect(() => {
     (async () => {
@@ -65,17 +65,19 @@ export default function App() {
     return () => window.removeEventListener("focus", clear);
   }, [view, chatId]);
 
-  // Ctrl+. toggles the Activity rail.
+  // Panel shortcuts: Ctrl+. Tasks, Ctrl+` Terminal, Ctrl+Shift+E Files.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ".") {
-        e.preventDefault();
-        toggleRail();
-      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const s = useApp.getState();
+      const inProject = s.projectOpen && !!s.projectId;
+      if (!e.shiftKey && e.key === ".") { e.preventDefault(); togglePanel("tasks"); }
+      else if (!e.shiftKey && e.key === "`" && inProject) { e.preventDefault(); togglePanel("terminal"); }
+      else if (e.shiftKey && e.key.toLowerCase() === "e" && inProject) { e.preventDefault(); togglePanel("files"); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleRail]);
+  }, [togglePanel]);
 
   if (!ready) return <div className="h-full bg-bg" />;
 
@@ -97,6 +99,9 @@ export default function App() {
     <div className="flex h-full bg-bg text-fg">
       <Sidebar onNewProject={() => setNewProject(true)} />
 
+      <div className="flex min-w-0 flex-1 flex-col">
+      <TopBar />
+      <div className="flex min-h-0 flex-1">
       <main className="flex min-w-0 flex-1 flex-col">
         {(view === "dashboard" || (inProject && !hasProject)) && <Dashboard onNewProject={() => setNewProject(true)} />}
         {view === "chat" && hasProject && <ChatPage key={projectId} />}
@@ -108,7 +113,9 @@ export default function App() {
         {view === "settings" && <Settings />}
       </main>
 
-      <ActivityRail open={railOpen} onToggle={toggleRail} />
+      <RightPanel />
+      </div>
+      </div>
 
       {newProject && (
         <ProjectDialog

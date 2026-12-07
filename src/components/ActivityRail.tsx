@@ -1,12 +1,11 @@
-// Right-hand Activity rail. Shows only the compute in use: active runs with live clocks and a
-// tiny meter each, this PC's meters only while a local run is active, the Kaggle GPU quota only
-// when a Kaggle GPU is actually used, and recent notices. The dashboard already shows the quota
-// and notices, so the rail leaves them out there. Collapses to a thin strip (Ctrl+.).
+// Tasks tab of the right panel. Shows the open chat's plan and sub-agents, then only the compute
+// in use: active runs with live clocks and a tiny meter each, this PC's meters only while a local
+// run is active, the Kaggle GPU quota only when a Kaggle GPU is actually used, and recent notices.
+// The dashboard already shows the quota and notices, so they are left out there.
 import { useMemo, type ReactNode } from "react";
 import clsx from "clsx";
 import {
-  Activity, AlertTriangle, Bell, Bot, CheckCircle2, Cloud, Cpu, FlaskConical, Gauge, GraduationCap, Monitor, PanelRightClose,
-  PanelRightOpen, RotateCcw, SquareTerminal, XCircle, Zap,
+  Activity, AlertTriangle, Bell, Bot, CheckCircle2, Cloud, Cpu, FlaskConical, Gauge, GraduationCap, ListChecks, Monitor, RotateCcw, SquareTerminal, Users, XCircle, Zap,
 } from "lucide-react";
 import StatusBadge from "./StatusBadge";
 import type { Backend, GpuSample, Notice, Run } from "../lib/api";
@@ -15,9 +14,11 @@ import {
   RUN_STATUS_TEXT, useKaggleUse, useLive, useRunSamples,
 } from "../lib/status";
 import { useApp } from "../lib/store";
+import { useChats } from "../lib/chats";
+import { PlanCard } from "./MessageView";
 import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
 import { ResourcesPanel } from "../pages/Runs";
-import { ErrorNote, IconButton, Kbd, Meter, Skeleton, Sparkline, formatClock, formatMb, timeAgo, useNow } from "./ui";
+import { ErrorNote, Meter, Skeleton, Sparkline, formatClock, formatMb, timeAgo, useNow } from "./ui";
 
 const fmt = (v: number | null | undefined, digits = 0, unit = "") =>
   v == null || !Number.isFinite(v) ? "–" : `${v.toFixed(digits)}${unit}`;
@@ -269,56 +270,60 @@ function AgentsSection() {
   );
 }
 
-export default function ActivityRail({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+/** The agent's plan and sub-agents in the open chat. */
+function OpenChatSection() {
+  const work = useChats((s) => s.work);
+  const view = useApp((s) => s.view);
+  if (!work || view !== "chat" || (!work.plan.length && !work.subAgents.length)) return null;
+  return (
+    <Section title="This chat" icon={<ListChecks className="size-3.5" />}>
+      <div className="space-y-2.5">
+        {work.plan.length > 0 && <PlanCard items={work.plan} live={work.live} />}
+        {work.subAgents.length > 0 && (
+          <ul className="space-y-1">
+            {work.subAgents.map((a) => (
+              <li key={a.id} className="flex items-start gap-2 text-xs">
+                <Users className={clsx("mt-px size-3.5 shrink-0", a.running ? "animate-pulse text-accent" : "text-fg-subtle")} />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium capitalize text-fg">{a.agent}{a.running ? " · working" : ""}</span>
+                  <span className="line-clamp-2 block text-[11px] text-fg-muted">{a.task}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+/** Tasks tab of the right panel: the open chat's plan, runs, agents, this PC, quota and notices. */
+export function TasksBody() {
   const runsMap = useLive((s) => s.runs);
   const runs = useMemo(() => Object.values(runsMap).sort((a, b) => b.createdAt - a.createdAt), [runsMap]);
   const now = useNow(runs.length > 0);
   const localRuns = runs.filter((r) => r.backend === "local");
   const onDashboard = useApp((s) => s.view === "dashboard");
   const railRun = useApp((s) => (s.view === "runs" ? s.railRun : null));
-
-  if (!open) {
-    return (
-      <aside className="flex w-10 shrink-0 flex-col items-center gap-1 border-l border-border bg-surface py-2" aria-label="Activity (collapsed)">
-        <IconButton label="Show activity (Ctrl+.)" onClick={onToggle}><PanelRightOpen className="size-4" /></IconButton>
-        {runs.length > 0 && (
-          <button
-            type="button"
-            onClick={onToggle}
-            title={`${runs.length} active run${runs.length === 1 ? "" : "s"}`}
-            className="tabular mt-1 flex size-6 items-center justify-center rounded-full bg-accent/15 text-[11px] font-semibold text-accent"
-          >
-            {runs.length}
-          </button>
-        )}
-      </aside>
-    );
-  }
   return (
-    <aside className={clsx("flex shrink-0 flex-col border-l border-border bg-surface transition-[width] duration-200", railRun ? "w-[340px]" : "w-[288px]")} aria-label="Activity">
-      <div className="flex h-12 shrink-0 items-center gap-2 px-4">
-        <h2 className="flex-1 text-sm font-semibold text-fg">Activity</h2>
-        <span className="flex items-center gap-0.5" aria-hidden><Kbd>Ctrl</Kbd><Kbd>.</Kbd></span>
-        <IconButton label="Hide activity (Ctrl+.)" onClick={onToggle}><PanelRightClose className="size-4" /></IconButton>
-      </div>
-      <div className="min-h-0 flex-1 divide-y divide-border/70 overflow-y-auto overflow-x-hidden pb-6">
-        {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
-        <Section
-          title="Running now"
-          icon={<Activity className="size-3.5" />}
-          actions={runs.length ? <span className="tabular text-[11px] text-fg-subtle">{runs.length}</span> : undefined}
-        >
-          {runs.length === 0 ? (
-            <p className="text-[11px] text-fg-subtle">Nothing is running.</p>
-          ) : (
-            <ul className="-mx-2 space-y-0.5">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
-          )}
-        </Section>
-        <AgentsSection />
-        {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
-        {!onDashboard && <QuotaSection />}
-        {!onDashboard && <NoticesSection />}
-      </div>
-    </aside>
+    <div className="min-h-0 flex-1 divide-y divide-border/70 overflow-y-auto overflow-x-hidden pb-6">
+      <OpenChatSection />
+      {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
+      <Section
+        title="Running now"
+        icon={<Activity className="size-3.5" />}
+        actions={runs.length ? <span className="tabular text-[11px] text-fg-subtle">{runs.length}</span> : undefined}
+      >
+        {runs.length === 0 ? (
+          <p className="text-[11px] text-fg-subtle">Nothing is running.</p>
+        ) : (
+          <ul className="-mx-2 space-y-0.5">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
+        )}
+      </Section>
+      <AgentsSection />
+      {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
+      {!onDashboard && <QuotaSection />}
+      {!onDashboard && <NoticesSection />}
+    </div>
   );
 }

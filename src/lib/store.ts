@@ -4,6 +4,7 @@ import { api, type Project, type Run } from "./api";
 /** "dashboard" is the app home. "chat" | "runs" | "research" | "project-settings" are inside the open project;
  * "literature" and "skills" are global on the home screen and per-project while a project is open. */
 export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "project-settings" | "literature" | "skills" | "settings";
+export type PanelTab = "files" | "terminal" | "tasks";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
 interface AppStore {
@@ -15,10 +16,16 @@ interface AppStore {
   projectOpen: boolean;
   chatId: string | null;
   runId: string | null;
-  /** The run open on the Runs page; its resources are shown in the activity rail. */
+  /** The run open on the Runs page; its resources are shown in the Tasks panel. */
   railRun: Run | null;
-  railOpen: boolean;
-  toggleRail: () => void;
+  /** Right panel: which tab is open (null = closed), its width, and the file open in Files. */
+  panel: PanelTab | null;
+  panelWidth: number;
+  filePath: string | null;
+  togglePanel: (tab: PanelTab) => void;
+  setPanelWidth: (w: number) => void;
+  /** Open a project file in the right panel's viewer. */
+  openFile: (path: string | null) => void;
   setView: (v: View) => void;
   openSettings: (tab?: SettingsTab) => void;
   selectProject: (id: string | null) => void;
@@ -38,16 +45,27 @@ export const useApp = create<AppStore>((set, get) => ({
   chatId: null,
   runId: null,
   railRun: null,
-  railOpen: (() => { try { return localStorage.getItem("lf.rail.open") !== "0"; } catch { return true; } })(),
-  toggleRail: () => {
-    const open = !get().railOpen;
-    try { localStorage.setItem("lf.rail.open", open ? "1" : "0"); } catch { /* per-viewer convenience only */ }
-    set({ railOpen: open });
+  panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" ? v : null; } catch { return null; } })(),
+  panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
+  filePath: null,
+  togglePanel: (tab) => {
+    const panel = get().panel === tab ? null : tab;
+    try { localStorage.setItem("lf.panel", panel ?? ""); } catch { /* per-viewer convenience only */ }
+    set({ panel });
+  },
+  setPanelWidth: (w) => {
+    const panelWidth = Math.round(Math.min(900, Math.max(280, w)));
+    try { localStorage.setItem("lf.panel.width", String(panelWidth)); } catch { /* ignore */ }
+    set({ panelWidth });
+  },
+  openFile: (filePath) => {
+    try { localStorage.setItem("lf.panel", "files"); } catch { /* ignore */ }
+    set({ filePath, panel: "files" });
   },
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {
-    set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, view: id ? "chat" : "dashboard" });
+    set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, filePath: null, view: id ? "chat" : "dashboard" });
     try { if (id) localStorage.setItem("lf.project", id); } catch { /* ignore */ }
   },
   closeProject: () => set({ projectOpen: false, view: "dashboard" }),

@@ -10,7 +10,7 @@ import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
 import { isBusy, useChatStatus } from "../lib/status";
 import { Button, EmptyState, ErrorNote, Input, Skeleton } from "../components/ui";
-import MessageView from "../components/MessageView";
+import MessageView, { planItems } from "../components/MessageView";
 import StatusBadge, { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
 import { MenuItem, Popover } from "../components/PermissionPicker";
@@ -328,6 +328,27 @@ export default function ChatPage() {
     if (!isRunning || !lastMsg || lastMsg.role === "user") return [];
     return lastMsg.parts.filter((p): p is ToolPart => p.type === "tool" && p.status === "pending_approval");
   }, [messages, isRunning]);
+  // Publish the plan and sub-agents of this chat for the Tasks panel.
+  useEffect(() => {
+    const setWork = useChats.getState().setWork;
+    if (!chatId || !messages) { setWork(null); return; }
+    let plan: ReturnType<typeof planItems> = [];
+    const subAgents: { id: string; agent: string; task: string; running: boolean }[] = [];
+    for (const m of messages) {
+      for (const p of m.parts) {
+        if (p.type !== "tool") continue;
+        if (p.name === "update_plan" && p.status !== "error") plan = planItems(p as ToolPart);
+        if (p.name === "delegate") {
+          let a: { agent?: string; task?: string } = {};
+          try { a = JSON.parse(p.input || "{}"); } catch { /* partial input while streaming */ }
+          subAgents.push({ id: p.id, agent: a.agent || "sub-agent", task: a.task || "", running: p.status === "running" && isRunning });
+        }
+      }
+    }
+    setWork({ chatId, plan, subAgents: subAgents.slice(-6).reverse(), live: isRunning });
+  }, [messages, chatId, isRunning]);
+  useEffect(() => () => useChats.getState().setWork(null), []);
+
   const last = messages?.[messages.length - 1];
   const waitingFirstToken = isRunning && (!last || last.role === "user");
   const draft = (chatId && drafts[chatId]) || "";

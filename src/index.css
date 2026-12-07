@@ -181,3 +181,11 @@ body {
 .prose-lf th { background: var(--lf-surface-2); font-weight: 600; text-align: left; }
 .prose-lf blockquote { border-left: 3px solid var(--lf-border); padding-left: 0.8em; color: var(--lf-fg-muted); }
 .prose-lf hr { border: 0; border-top: 1px solid var(--lf-border); margin: 1em 0; }
+
+/* Code viewer tokens (highlight.js classes), themed with the app colours. */
+.lf-code .hljs-comment, .lf-code .hljs-quote { color: var(--lf-fg-subtle); font-style: italic; }
+.lf-code .hljs-keyword, .lf-code .hljs-selector-tag, .lf-code .hljs-built_in, .lf-code .hljs-type { color: var(--lf-accent); }
+.lf-code .hljs-string, .lf-code .hljs-regexp, .lf-code .hljs-addition, .lf-code .hljs-attr { color: var(--lf-good); }
+.lf-code .hljs-number, .lf-code .hljs-literal, .lf-code .hljs-symbol, .lf-code .hljs-variable.language_ { color: var(--lf-warn); }
+.lf-code .hljs-title, .lf-code .hljs-section, .lf-code .hljs-name { color: var(--lf-fg); font-weight: 600; }
+.lf-code .hljs-deletion, .lf-code .hljs-meta { color: var(--lf-danger); }

@@ -332,7 +332,27 @@ export const api = {
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
   saveAgentDef: (d: { name: string; description: string; tools: string[]; prompt: string }) => invoke<AgentDef>("save_agent_def", d),
   deleteAgentDef: (name: string) => invoke<void>("delete_agent_def", { name }),
+
+  // project files (right panel) and attachments
+  listDir: (projectId: string, path = "") => invoke<FileEntry[]>("list_dir", { projectId, path }),
+  findFiles: (projectId: string, query: string) => invoke<FileEntry[]>("find_files", { projectId, query }),
+  readProjectFile: (projectId: string, path: string) => invoke<FilePreview>("read_project_file", { projectId, path }),
+  importFiles: (projectId: string, paths: string[], dest?: string) => invoke<string[]>("import_files", { projectId, paths, dest: dest ?? null }),
+  saveAttachment: (projectId: string, name: string, data: string, dest?: string) =>
+    invoke<string>("save_attachment", { projectId, name, data, dest: dest ?? null }),
+
+  // terminal
+  termOpen: (projectId: string, cols: number, rows: number) => invoke<string>("term_open", { projectId, cols, rows }),
+  termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),
+  termResize: (id: string, cols: number, rows: number) => invoke<void>("term_resize", { id, cols, rows }),
+  termClose: (id: string) => invoke<void>("term_close", { id }),
 };
+
+export interface FileEntry { name: string; path: string; dir: boolean; size: number; modified: number; ignored: boolean }
+export interface FilePreview {
+  path: string; size: number; kind: "text" | "image" | "pdf" | "binary" | "too_large";
+  text?: string | null; data?: string | null; mime?: string | null;
+}
 
 // ---------- events ----------
 
@@ -352,6 +372,8 @@ export const events = {
     listen<{ runId: string; samples: ResourceSample[] }>("run://resources", (e) => cb(e.payload)),
   /** New log bytes are available for runId. */
   onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
+  onTermData: (cb: (d: { id: string; data: string }) => void) => listen<{ id: string; data: string }>("term:data", (e) => cb(e.payload)),
+  onTermExit: (cb: (d: { id: string }) => void) => listen<{ id: string }>("term:exit", (e) => cb(e.payload)),
 };
 
 export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: string; keyUrl?: string; needsKey: boolean; hint?: string }> = {

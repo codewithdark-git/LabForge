@@ -3,6 +3,14 @@ import { create } from "zustand";
 import { api, errText, type AgentId, type Chat } from "./api";
 import { useApp } from "./store";
 
+/** The open chat's latest plan and live sub-agents, for the Tasks panel. */
+export interface OpenChatWork {
+  chatId: string;
+  plan: { content: string; status: "pending" | "in_progress" | "completed" }[];
+  subAgents: { id: string; agent: string; task: string; running: boolean }[];
+  live: boolean;
+}
+
 interface ChatStore {
   /** Project the list belongs to; a list of another project is never shown. */
   projectId: string | null;
@@ -18,6 +26,8 @@ interface ChatStore {
   remove: (id: string) => Promise<void>;
   setRunning: (id: string, on: boolean) => void;
   setError: (e: string | null) => void;
+  work: OpenChatWork | null;
+  setWork: (w: OpenChatWork | null) => void;
 }
 
 const newest = (list: Chat[]) => list.slice().sort((a, b) => b.updatedAt - a.updatedAt);
@@ -68,4 +78,6 @@ export const useChats = create<ChatStore>((set, get) => ({
     return { running: n };
   }),
   setError: (error) => set({ error }),
+  work: null,
+  setWork: (work) => set({ work }),
 }));
