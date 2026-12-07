@@ -243,7 +243,7 @@ function AgentsSection() {
         {items.map((st) => {
           const c = chats[st.chatId];
           const project = projects.find((p) => p.id === c.projectId);
-          const auto = c.permissionMode === "autoresearch";
+          const auto = !!c.autoresearch || c.permissionMode === "autoresearch";
           return (
             <li key={st.chatId}>
               <button

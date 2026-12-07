@@ -1,16 +1,63 @@
 // Bottom of the chat: a slim status line, the approval bar (when a tool call waits for the user),
-// the message box and a toolbar with the model picker, the permission picker and Send / Stop.
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Bot, Cloud, FlaskConical, Play, Square } from "lucide-react";
+// the message box with attachment chips, and a toolbar with attach, the model picker, effort +
+// AutoResearch, the permission picker and Send / Stop.
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { ArrowUp, Bot, Cloud, FileText, FlaskConical, ImageIcon, Paperclip, Play, Plus, Square, X } from "lucide-react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AGENT_LABELS, api, errText, isBuiltinAgent, type Chat, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
 } from "../lib/api";
 import EffortPicker from "./EffortPicker";
 import { Button, Kbd } from "./ui";
+import clsx from "clsx";
 import StatusBadge from "./StatusBadge";
 import ApprovalBar, { type ToolPart } from "./ApprovalBar";
 import ModelPicker from "./ModelPicker";
-import PermissionPicker from "./PermissionPicker";
+import PermissionPicker, { normalizePermission } from "./PermissionPicker";
+import { useApp } from "../lib/store";
+
+/** Attachments are listed at the end of the message so the agent (and the transcript) see them. */
+export const ATTACH_PREFIX = "Attached files: ";
+export function withAttachments(text: string, paths: string[]): string {
+  return paths.length ? `${text}\n\n${ATTACH_PREFIX}${paths.map((p) => `\`${p}\``).join(", ")}` : text;
+}
+/** Split a user message into its text and attachment paths. */
+export function splitAttachments(text: string): { text: string; paths: string[] } {
+  const i = text.lastIndexOf(`\n\n${ATTACH_PREFIX}`);
+  if (i < 0) return { text, paths: [] };
+  const paths = Array.from(text.slice(i + 2 + ATTACH_PREFIX.length).matchAll(/`([^`]+)`/g), (m) => m[1]);
+  return paths.length ? { text: text.slice(0, i), paths } : { text, paths: [] };
+}
+
+const isImage = (p: string) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(p);
+
+function readAsBase64(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+export function AttachmentChip({ path, onRemove }: { path: string; onRemove?: () => void }) {
+  const Icon = isImage(path) ? ImageIcon : FileText;
+  const name = path.split("/").pop() ?? path;
+  return (
+    <span className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-border bg-surface-2 py-0.5 pl-1.5 pr-1 text-[11px] text-fg-muted">
+      <button type="button" className="flex min-w-0 items-center gap-1 hover:text-fg" title={`Open ${path}`} onClick={() => useApp.getState().openFile(path)}>
+        <Icon className="size-3 shrink-0" />
+        <span className="truncate">{name}</span>
+      </button>
+      {onRemove && (
+        <button type="button" aria-label={`Remove ${name}`} className="rounded p-0.5 hover:bg-surface-3 hover:text-fg" onClick={onRemove}>
+          <X className="size-3" />
+        </button>
+      )}
+    </span>
+  );
+}
 
 export default function Composer({
   chat, project, providers, defaultProviderId, providersLoading, running, status, pending, draft, setDraft,
@@ -32,7 +79,60 @@ export default function Composer({
   const [saving, setSaving] = useState(false);
   const approvalPending = pending.length > 0;
   const builtin = isBuiltinAgent(chat.agent);
-  const autoresearch = builtin && chat.permissionMode === "autoresearch";
+  const planMode = builtin && normalizePermission(chat.permissionMode) === "plan";
+  const autoresearch = builtin && !planMode && (!!chat.autoresearch || chat.permissionMode === "autoresearch");
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => { setAttachments([]); }, [chat.id]);
+
+  const addPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    setAttaching(true);
+    onError(null);
+    try {
+      const added = await api.importFiles(chat.projectId, paths);
+      setAttachments((a) => Array.from(new Set([...a, ...added])));
+    } catch (e) {
+      onError(`Could not attach: ${errText(e)}`);
+    } finally {
+      setAttaching(false);
+    }
+  };
+  const pickFiles = async () => {
+    const picked = await openDialog({ multiple: true, title: "Attach files to the message (copied into inputs/)" }).catch(() => null);
+    const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    await addPaths(list.map(String));
+  };
+  // Files dropped on the window come from Tauri with their paths.
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    getCurrentWebview().onDragDropEvent((e) => {
+      if (e.payload.type === "enter" || e.payload.type === "over") setDragging(true);
+      else if (e.payload.type === "leave") setDragging(false);
+      else if (e.payload.type === "drop") { setDragging(false); void addPaths(e.payload.paths); }
+    }).then((f) => { un = f; }).catch(() => { /* not in Tauri */ });
+    return () => un?.();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.id]);
+  // Pasted images (screenshots) have no path: save their bytes.
+  const onPaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files);
+    if (!files.length) return;
+    e.preventDefault();
+    setAttaching(true);
+    try {
+      for (const f of files) {
+        const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
+        const rel = await api.saveAttachment(chat.projectId, name, await readAsBase64(f));
+        setAttachments((a) => [...a, rel]);
+      }
+    } catch (err) {
+      onError(`Could not attach the pasted file: ${errText(err)}`);
+    } finally {
+      setAttaching(false);
+    }
+  };
   const remoteEnv = project && project.defaultBackend !== "local" ? project.defaultBackend : null;
   // Live research state for the AutoResearch banner. The agent sets the goal and records
   // experiments during a turn, so re-read it whenever a turn ends or the run state changes.
@@ -60,12 +160,12 @@ export default function Composer({
   useEffect(() => { if (!running) setStopping(false); }, [running]);
 
   const send = async () => {
-    const t = draft.trim();
-    if (!t || running || sending) return;
+    const t = draft.trim() || (attachments.length ? "Please look at the attached files." : "");
+    if (!t || running || sending || attaching) return;
     setSending(true);
-    const ok = await onSend(t);
+    const ok = await onSend(withAttachments(t, attachments));
     setSending(false);
-    if (ok) setDraft("");
+    if (ok) { setDraft(""); setAttachments([]); }
     ta.current?.focus();
   };
 
@@ -83,14 +183,14 @@ export default function Composer({
     }
   };
 
-  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort }) => {
+  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort; autoresearch?: boolean }) => {
     setSaving(true);
     onError(null);
     try {
       const c = await api.saveChat({
         id: chat.id, projectId: chat.projectId, agent: chat.agent, title: chat.title,
         providerId: chat.providerId ?? null, model: chat.model ?? null, permissionMode: chat.permissionMode,
-        effort: chat.effort,
+        effort: chat.effort, autoresearch: !!chat.autoresearch,
         ...patch,
       });
       onChatChange(c);
@@ -169,22 +269,47 @@ export default function Composer({
           </div>
         )}
 
-        <div className="rounded-xl border border-border bg-surface shadow-sm transition-[border-color,box-shadow] focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/15">
+        <div className={clsx(
+          "relative rounded-xl border bg-surface shadow-sm transition-[border-color,box-shadow] focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/15",
+          dragging ? "border-accent ring-2 ring-accent/25" : "border-border",
+        )}>
+          {dragging && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-accent/10 text-xs font-medium text-accent">
+              <Paperclip className="mr-1.5 size-3.5" /> Drop to copy into inputs/ and attach
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1 px-3 pt-2.5">
+              {attachments.map((p) => <AttachmentChip key={p} path={p} onRemove={() => setAttachments((a) => a.filter((x) => x !== p))} />)}
+            </div>
+          )}
           <textarea
             ref={ta}
             rows={1}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKey}
+            onPaste={onPaste}
             placeholder={
               approvalPending ? "Approve or deny above, or type a message for later"
                 : running ? "The agent is working. You can type your next message."
-                  : "Ask the agent to read code, run an experiment or explain a result"
+                  : planMode ? "Describe what you want; the agent explores and proposes a plan without changing anything"
+                    : "Ask the agent to read code, run an experiment or explain a result"
             }
             aria-label="Message"
             className="block max-h-60 min-h-[44px] w-full resize-none bg-transparent px-3.5 pb-1 pt-3 text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
           />
           <div className="flex items-center gap-1 px-2 pb-2">
+            <button
+              type="button"
+              onClick={() => void pickFiles()}
+              disabled={attaching}
+              aria-label="Attach files"
+              title="Attach images, PDFs, papers or data (copied into inputs/). You can also drop or paste files."
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-50"
+            >
+              <Plus className={clsx("size-4", attaching && "animate-pulse")} />
+            </button>
             {builtin ? (
               <ModelPicker
                 providers={providers}
@@ -201,7 +326,15 @@ export default function Composer({
               </span>
             )}
             {builtin && (
-              <EffortPicker value={chat.effort} onChange={(effort) => save({ effort })} disabled={saving} />
+              <EffortPicker
+                chatId={chat.id}
+                value={chat.effort}
+                onChange={(effort) => save({ effort })}
+                autoresearch={autoresearch}
+                onAutoresearch={(on) => save({ autoresearch: on, ...(chat.permissionMode === "autoresearch" ? { permissionMode: "auto" } : {}) })}
+                planMode={planMode}
+                disabled={saving}
+              />
             )}
             <PermissionPicker
               chatId={chat.id}
@@ -226,7 +359,7 @@ export default function Composer({
                 <Square className="size-3" /> Stop
               </Button>
             ) : (
-              <Button size="sm" variant="primary" loading={sending} disabled={!draft.trim()} onClick={send} aria-label="Send">
+              <Button size="sm" variant="primary" loading={sending} disabled={(!draft.trim() && !attachments.length) || attaching} onClick={send} aria-label="Send">
                 <ArrowUp className="size-3.5" /> Send
               </Button>
             )}

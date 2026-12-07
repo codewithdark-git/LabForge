@@ -301,7 +301,7 @@ function ChatRow({ c, active, now }: { c: Chat; active: boolean; now: number }) 
             {c.title || "New chat"}
           </span>
           <span className="block truncate text-[11px] text-fg-subtle">
-            {agentLabel}{c.permissionMode === "autoresearch" ? "AutoResearch · " : ""}{timeAgo(c.updatedAt, now)}
+            {agentLabel}{c.autoresearch || c.permissionMode === "autoresearch" ? "AutoResearch · " : ""}{timeAgo(c.updatedAt, now)}
           </span>
         </span>
         <span className="group-hover:invisible">

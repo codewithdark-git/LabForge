@@ -11,6 +11,7 @@ import {
   type Backend, type Effort, type HfStatus, type KaggleStatus, type PermissionMode, type Project, type ProjectSettings as Settings, type Provider,
 } from "../lib/api";
 import { useApp } from "../lib/store";
+import { Switch } from "../components/EffortPicker";
 import { Button, ErrorNote, Field, Input, PageHeader, Select, Textarea, Toggle } from "../components/ui";
 import { GOOGLE_ENABLED } from "../lib/features";
 
@@ -20,7 +21,7 @@ const ALL_BACKENDS: { id: Backend; label: string; blurb: string; icon: typeof La
   { id: "colab", label: "Colab", blurb: "Through your Google Drive", icon: Cloud },
 ];
 const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
-const PERMISSIONS: PermissionMode[] = ["ask", "auto", "yolo"];
+const PERMISSIONS: PermissionMode[] = ["plan", "ask", "auto", "yolo"];
 const DEFAULT_ACCELERATOR = KAGGLE_ACCELERATORS[0].id;
 const SEP = "\u0001";
 const MAX_MODELS = 200;
@@ -39,6 +40,7 @@ interface Form {
   effort: Effort;
   hfRepo: string;
   hfAutoPush: boolean;
+  autoresearch: boolean;
 }
 
 function toForm(p: Project): Form {
@@ -57,6 +59,7 @@ function toForm(p: Project): Form {
     effort: s.defaultEffort ?? "medium",
     hfRepo: s.hfRepo ?? "",
     hfAutoPush: !!s.hfAutoPush,
+    autoresearch: !!s.defaultAutoresearch || (s.defaultPermission as string | null | undefined) === "autoresearch",
   };
 }
 
@@ -67,6 +70,7 @@ function toSettings(f: Form, prev: Settings | undefined): Settings {
     defaultProviderId: providerId || null,
     defaultModel: providerId && model ? model : null,
     defaultPermission: f.permission,
+    defaultAutoresearch: f.autoresearch,
     kaggleGpu: f.kaggleGpu,
     // Keep the accelerator even when GPU is off, so turning GPU back on restores the choice.
     kaggleAccelerator: f.accelerator || null,
@@ -360,11 +364,15 @@ function AgentSection({
       </Field>
       <div className="space-y-1.5">
         <div className="text-xs font-medium text-fg-muted" id="lf-perm">Permission</div>
-        <div role="radiogroup" aria-labelledby="lf-perm" className="grid gap-2 sm:grid-cols-3">
+        <div role="radiogroup" aria-labelledby="lf-perm" className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
           {PERMISSIONS.map((m) => (
             <RadioCard key={m} checked={form.permission === m} onClick={() => set({ permission: m })} label={PERMISSION_INFO[m].label} blurb={PERMISSION_INFO[m].hint} />
           ))}
         </div>
+        <label className="flex items-center gap-2.5 pt-2 text-xs text-fg">
+          <Switch on={form.autoresearch} onChange={(v) => set({ autoresearch: v })} label="Start new chats with AutoResearch on" />
+          Start new chats with AutoResearch on
+        </label>
         <div className="space-y-1.5 pt-2">
           <div className="text-xs font-medium text-fg-muted" id="lf-effort">Effort</div>
           <div role="radiogroup" aria-labelledby="lf-effort" className="flex flex-wrap gap-1.5">

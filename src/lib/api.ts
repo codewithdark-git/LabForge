@@ -21,13 +21,16 @@ export interface Project {
 }
 
 /** Built-in agent permission modes. "ask" is labelled Manual. */
-export type PermissionMode = "ask" | "auto" | "yolo" | "autoresearch";
+export type PermissionMode = "ask" | "auto" | "yolo" | "plan";
 export const PERMISSION_INFO: Record<PermissionMode, { label: string; hint: string }> = {
   ask: { label: "Manual", hint: "You approve every file change, shell command and run." },
   auto: { label: "Auto", hint: "Reads, edits inside the project and Kaggle CPU runs go ahead, and so does a local run of the project command. Shell commands, Kaggle GPU runs and a local run after the agent changed files ask first." },
   yolo: { label: "YOLO", hint: "Everything runs without asking, including shell commands and Kaggle GPU runs." },
-  autoresearch: { label: "AutoResearch", hint: "The agent runs an autonomous research loop: it proposes an idea, edits, runs, keeps or discards by the goal metric and goes again, without asking, until the target or the experiment budget is reached." },
+  plan: { label: "Plan", hint: "The agent only reads, searches and runs read-only commands, then proposes a plan you can run or revise. Nothing is changed." },
 };
+
+export const AUTORESEARCH_HINT =
+  "The agent runs an autonomous research loop: it proposes an idea, edits, runs, keeps or discards by the goal metric and goes again, until the target or the experiment budget is reached. With Auto, edits and runs of a project script go ahead without asking.";
 
 /** How hard the agent works per turn. */
 export type Effort = "low" | "medium" | "high" | "xhigh" | "ultra";
@@ -48,6 +51,7 @@ export interface ProjectSettings {
   defaultProviderId?: string | null;
   defaultModel?: string | null;
   defaultPermission?: PermissionMode | null;
+  defaultAutoresearch?: boolean;
   kaggleGpu: boolean;
   kaggleAccelerator?: string | null;
   instructions: string;
@@ -69,6 +73,8 @@ export interface Chat {
   providerId?: string | null; model?: string | null; nativeSessionId?: string | null;
   permissionMode: string; createdAt: number; updatedAt: number;
   effort: Effort;
+  /** AutoResearch switch (next to the effort slider). */
+  autoresearch?: boolean;
 }
 
 export type ToolStatus = "pending_approval" | "running" | "done" | "error" | "denied";
@@ -274,7 +280,7 @@ export const api = {
   listChats: (projectId: string) => invoke<Chat[]>("list_chats", { projectId }),
   saveChat: (input: {
     id?: string; projectId: string; agent: AgentId; providerId?: string | null;
-    model?: string | null; title?: string; permissionMode?: string; effort?: Effort;
+    model?: string | null; title?: string; permissionMode?: string; effort?: Effort; autoresearch?: boolean;
   }) => invoke<Chat>("save_chat", { input }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
