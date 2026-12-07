@@ -1453,9 +1453,10 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "path": {"type": "string", "description": "Folder relative to the project root (default: root)"},
               "depth": {"type": "integer", "description": "Recursion depth 1-4 (default 2)", "minimum": 1, "maximum": 4}
           }})),
-        f("read_file", "Read a text file from the project. Returns numbered lines.",
+        f("read_file", "Read a file from the project. Text files return numbered lines; PDFs (papers, reports) return their text page by page.",
           json!({"type": "object", "properties": {
               "path": {"type": "string", "description": "File path relative to the project root"},
+              "pages": {"type": "string", "description": "PDF only: page or range to read, like \"3\" or \"2-6\" (default: the first 8 pages, at most 30 per call)"},
               "offset": {"type": "integer", "description": "1-based line to start at (default 1)", "minimum": 1},
               "limit": {"type": "integer", "description": "Max lines to return (default 400, max 2000)", "minimum": 1}
           }, "required": ["path"]})),
@@ -1877,6 +1878,9 @@ impl Tools {
         if meta.is_dir() {
             return Err(format!("\"{}\" is a folder; use list_files.", self.rel(&path)));
         }
+        if crate::pdf::is_pdf(&path) {
+            return self.read_pdf(&path, args);
+        }
         if meta.len() > READ_MAX_BYTES {
             return Err(format!("\"{}\" is {} — too large to read. Use run_shell to inspect parts of it.", self.rel(&path), human_size(meta.len())));
         }
@@ -1909,6 +1913,26 @@ impl Tools {
             out.push_str(&format!("[lines {offset}-{end} of {total}; use offset/limit to read more]"));
         }
         Ok(out)
+    }
+
+    /// PDFs come back as page-marked text; `pages` ("3", "2-6") picks the range.
+    fn read_pdf(&self, path: &Path, args: &Value) -> Result<String, String> {
+        let rel = self.rel(path);
+        let pages = crate::pdf::pages(path).map_err(|e| format!("Cannot read \"{rel}\": {e}."))?;
+        let total = pages.len();
+        if total == 0 {
+            return Ok(format!("{rel} is a PDF with no pages."));
+        }
+        let spec = match args.get("pages") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let (from, to) = match spec {
+            Some(s) => crate::pdf::parse_range(&s, total)?,
+            None => (1, crate::pdf::DEFAULT_PAGES.min(total)),
+        };
+        Ok(crate::pdf::render(&rel, &pages, from, to))
     }
 
     fn write_file(&self, args: &Value) -> Result<String, String> {
