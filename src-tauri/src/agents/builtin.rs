@@ -54,7 +54,7 @@ const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
-const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code"];
+const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run"];
 
 /// Tool steps per turn for each effort level.
 fn max_steps(effort: &str) -> usize {
@@ -121,6 +121,7 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - write_file creates or overwrites a whole file; edit_file replaces one exact, unique snippet (include enough context).
 {SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - wait_for_run parks this chat on a live run: LabForge starts a new turn here with the results when the run ends.
+- stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv; fetch_url reads a web page as plain text.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
 run id, then end your turn with one line saying you will report back. run_status is throttled to once per 45 s per run.
@@ -737,6 +738,7 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
         Perm::Yolo => false,
         Perm::Ask => true,
         Perm::AutoResearch => match tool {
+            "stop_run" => false,
             "write_file" | "edit_file" => !path_inside,
             // The loop works through tracked launch_run calls; a raw shell command is not part
             // of it and still asks, so an unattended loop never runs arbitrary commands.
@@ -758,6 +760,7 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
             _ => false,
         },
         Perm::Auto => match tool {
+            "stop_run" => false,
             "write_file" | "edit_file" => !path_inside,
             "restore_code" => false,
             "hub_push" => !hub_private(),
@@ -1460,6 +1463,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]})),
         f("run_status", "Show the status, metrics and log tail of a run. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}})),
+        f("stop_run", "Stop a live run of this project: kills a local run's process tree, or stops a Kaggle notebook. Use it when the user asks to stop or cancel a run, or a run is clearly broken or wasting compute.",
+          json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}, "reason": {"type": "string", "description": "Short reason, shown on the run"}}, "required": ["run_id"]})),
         f("wait_for_run", "Wait for a live run launched from this chat without polling: the turn ends, and LabForge starts a new turn in this chat with the results when the run finishes. If the run already ended, returns its summary.",
           json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}}, "required": ["run_id"]})),
     ]
@@ -1650,6 +1655,7 @@ impl Tools {
             "fetch_url" => self.fetch_url(args).await,
             "launch_run" => self.launch_run(args).await,
             "run_status" => self.run_status(args),
+            "stop_run" => self.stop_run(args).await,
             "update_plan" => update_plan_text(args),
             "use_skill" => crate::agents::skills::tool_use(&self.st, &self.project, args).map_err(|e| format!("{e:#}")),
             "hf_search" => {
@@ -2138,6 +2144,23 @@ impl Tools {
             run.id
         ));
         Ok(out)
+    }
+
+    /// stop_run: stop a live run of this project through the same path as the Stop button.
+    async fn stop_run(&self, args: &Value) -> Result<String, String> {
+        let id = require(args, "run_id")?.trim();
+        let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
+        if run.project_id != self.project.id {
+            return Err(format!("Run \"{id}\" belongs to a different project."));
+        }
+        if run.is_terminal() {
+            return Ok(format!("Run {id} already ended ({}); nothing to stop.", run.status));
+        }
+        if let Some(reason) = arg_str(args, "reason").map(str::trim).filter(|r| !r.is_empty()) {
+            compute::append_log(&self.app, &self.st, id, &format!("\n[labforge] stop requested by the agent: {reason}\n"));
+        }
+        let run = compute::cancel_run(self.app.clone(), self.st.clone(), id).await.map_err(|e| format!("{e:#}"))?;
+        Ok(format!("Stopped run {id}.\n{}", compute::describe(&self.st, &run)))
     }
 
     /// wait_for_run: validate that the run is this project's and this chat's, and live.

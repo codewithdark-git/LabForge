@@ -217,9 +217,78 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     Ok(())
 }
 
+/// Stop a Kaggle run. Kaggle's public API has no "stop session" call, but a notebook runs
+/// one version at a time: pushing a new version replaces the queued or running one, whose
+/// session ends without output. So LabForge pushes a tiny CPU-only stub over the run's notebook.
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
-    let _ = (app, st, run);
-    bail!("Kaggle has no API to stop a running notebook. Stop it from the notebook page on kaggle.com; LabForge will pick up the new status.")
+    let Some((user, slug)) = handle_ref(&run) else {
+        bail!("this run is still being pushed to Kaggle; wait until it shows as queued, then stop it");
+    };
+    let (_, key) = kaggle_auth::credentials(&st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Compute"))?;
+    let cli = kaggle_auth::kaggle_cli_async(&st)
+        .await
+        .ok_or_else(|| anyhow!("Install the Kaggle CLI in Settings → Compute"))?;
+    // Stop polling first, so the watcher does not report the replaced version as failed.
+    if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
+        tok.cancel();
+    }
+    compute::append_log(&app, &st, &run.id, &format!("\n[labforge] stopping {user}/{slug} on Kaggle\n"));
+    let dir = compute::run_dir(&st, &run.id).join("kaggle").join("stop");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let code_file = format!("{slug}.py");
+    std::fs::write(dir.join(&code_file), stop_stub(&run.id))?;
+    let meta = stop_metadata(&user, &slug, &code_file);
+    std::fs::write(dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
+    let env = cli_env(&st, &run.id, &user, &key)?;
+    let dir_arg = dir.display().to_string();
+    let out = run_cli(&cli, &["kernels", "push", "-p", &dir_arg], &env, PUSH_TIMEOUT).await;
+    let failed = match &out {
+        Ok(o) => !o.ok || (o.text.to_lowercase().contains("error") && !o.text.to_lowercase().contains("successfully")),
+        Err(_) => true,
+    };
+    if failed {
+        // Keep watching: the run is still live on Kaggle.
+        spawn_watcher(app.clone(), st.clone(), run.clone(), POLL_EVERY);
+        let text = match out {
+            Ok(o) => o.text.trim().to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        compute::append_log(&app, &st, &run.id, &format!("[labforge] stop failed: {text}\n"));
+        bail!(
+            "Kaggle did not accept the stop request. Stop it from the notebook page instead: https://www.kaggle.com/code/{user}/{slug}\n{text}"
+        );
+    }
+    compute::append_log(&app, &st, &run.id, "[labforge] stopped: Kaggle replaced the notebook version, so the run ends without output\n");
+    compute::update_run(&app, &st, &run.id, RunPatch {
+        status: Some("cancelled".into()),
+        note: Some("stopped from LabForge".into()),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// The script pushed over a run's notebook to stop it.
+fn stop_stub(run_id: &str) -> String {
+    format!("print(\"LabForge stopped run {run_id}; this version replaces it.\")\n")
+}
+
+/// Metadata for the stop stub: same notebook, CPU only, no inputs, no internet.
+fn stop_metadata(user: &str, slug: &str, code_file: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("{user}/{slug}"),
+        "title": slug,
+        "code_file": code_file,
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": true,
+        "enable_gpu": false,
+        "enable_tpu": false,
+        "enable_internet": false,
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    })
 }
 
 pub fn watch(app: AppHandle, st: SharedState, run: Run) {
@@ -1535,6 +1604,17 @@ pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_stub_replaces_the_same_notebook_on_cpu() {
+        let m = stop_metadata("me", "lf-run-abc", "lf-run-abc.py");
+        assert_eq!(m["id"], "me/lf-run-abc");
+        assert_eq!(m["enable_gpu"], false);
+        assert_eq!(m["enable_internet"], false);
+        assert!(m["dataset_sources"].as_array().unwrap().is_empty());
+        assert!(m.get("machine_shape").is_none());
+        assert!(stop_stub("run_x").contains("run_x"));
+    }
 
     #[test]
     fn slug() {
