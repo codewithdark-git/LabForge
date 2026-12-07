@@ -76,19 +76,29 @@ pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdRe
 }
 
 /// Permission modes for the built-in agent. "ask" is shown as "Manual".
-pub const PERMISSION_MODES: &[&str] = &["ask", "auto", "yolo"];
+pub const PERMISSION_MODES: &[&str] = &["ask", "auto", "yolo", "plan"];
 
-/// Map legacy/alias permission values onto ask | auto | yolo.
+/// Map legacy/alias permission values onto ask | auto | yolo | plan. The old "autoresearch"
+/// mode is now Auto plus the AutoResearch switch (see [`is_legacy_autoresearch`]).
 pub fn normalize_permission(m: &str) -> String {
     match m.trim().to_ascii_lowercase().as_str() {
         "auto" => "auto".into(),
         "yolo" | "full" | "bypass" => "yolo".into(),
-        "autoresearch" | "auto-research" | "research" => "autoresearch".into(),
+        "plan" => "plan".into(),
+        m if is_legacy_autoresearch(m) => "auto".into(),
         _ => "ask".into(),
     }
 }
 
+/// The pre-v0.5 AutoResearch permission mode (and its aliases).
+pub fn is_legacy_autoresearch(m: &str) -> bool {
+    matches!(m.trim().to_ascii_lowercase().as_str(), "autoresearch" | "auto-research" | "research")
+}
+
 fn normalize_project_settings(mut s: db::ProjectSettings) -> db::ProjectSettings {
+    if s.default_permission.as_deref().is_some_and(is_legacy_autoresearch) {
+        s.default_autoresearch = true;
+    }
     s.default_permission = s.default_permission.map(|m| normalize_permission(&m));
     s.default_provider_id = s.default_provider_id.filter(|v| !v.trim().is_empty());
     s.default_model = s.default_model.filter(|v| !v.trim().is_empty());
@@ -123,6 +133,7 @@ pub struct ChatInput {
     pub title: Option<String>,
     pub permission_mode: Option<String>,
     pub effort: Option<String>,
+    pub autoresearch: Option<bool>,
 }
 
 /// Effort levels; anything else becomes "medium".
@@ -157,8 +168,15 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
         .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
         .or_else(|| proj_settings.default_permission.clone())
         .unwrap_or_else(|| "ask".into());
-    let permission_mode =
-        if crate::agents::is_builtin(&input.agent) { normalize_permission(&permission_mode) } else { permission_mode };
+    let builtin = crate::agents::is_builtin(&input.agent);
+    let legacy_ar = builtin && is_legacy_autoresearch(&permission_mode);
+    let permission_mode = if builtin { normalize_permission(&permission_mode) } else { permission_mode };
+    let autoresearch = builtin
+        && (legacy_ar
+            || input
+                .autoresearch
+                .or_else(|| existing.as_ref().map(|c| c.autoresearch))
+                .unwrap_or(proj_settings.default_autoresearch));
     let effort = normalize_effort(
         &input
             .effort
@@ -182,6 +200,7 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
         created_at: existing.as_ref().map(|c| c.created_at).unwrap_or(now),
         updated_at: now,
         effort,
+        autoresearch,
     };
     db::upsert_chat(&state, &c).map_err(err)?;
     Ok(c)
