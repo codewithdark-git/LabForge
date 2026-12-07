@@ -191,7 +191,7 @@ function SavedCard({ p, onDelete }: { p: SavedPaper; onDelete: () => void }) {
           onClick={onDelete}
           aria-label={`Remove ${p.title}`}
           title="Remove from this project"
-          className="rounded p-1 text-fg-subtle opacity-0 hover:bg-surface-2 hover:text-bad focus-visible:opacity-100 group-hover:opacity-100"
+          className="rounded p-1 text-fg-subtle opacity-0 hover:bg-surface-2 hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
         >
           <Trash2 className="size-3.5" />
         </button>

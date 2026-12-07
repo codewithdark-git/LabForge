@@ -169,6 +169,11 @@ export interface Paper {
   url: string; pdfUrl?: string | null; source: "arxiv";
 }
 
+/** The project map the agent gets at the start of each turn. */
+export interface ContextMap {
+  text: string; files: number; dirs: number; readme?: string | null; configs: string[]; pdfs: string[]; truncated: boolean;
+}
+
 /** A paper saved to a project's literature list (by the user or an agent's save_paper). */
 export interface SavedPaper {
   id: string; projectId: string; title: string; authors: string[]; year?: string | null;
@@ -323,6 +328,7 @@ export const api = {
 
   // literature
   searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+  projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
   deleteProjectPaper: (id: string) => invoke<void>("delete_project_paper", { id }),

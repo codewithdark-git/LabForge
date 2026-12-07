@@ -8,6 +8,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AGENT_LABELS, api, errText, isBuiltinAgent, type Chat, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
 } from "../lib/api";
+import ContextChip from "./ContextChip";
 import EffortPicker from "./EffortPicker";
 import { Button, Kbd } from "./ui";
 import clsx from "clsx";
@@ -344,6 +345,7 @@ export default function Composer({
               builtin={builtin}
               pendingCount={pending.length}
             />
+            {builtin && <ContextChip projectId={chat.projectId} />}
             {remoteEnv && (
               <span
                 className="ml-0.5 hidden h-7 items-center gap-1 rounded-md px-2 text-[11px] text-fg-muted @2xl:inline-flex"
