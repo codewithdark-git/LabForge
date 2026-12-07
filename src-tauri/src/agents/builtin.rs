@@ -276,6 +276,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         system.push_str(if ar_on { AUTORESEARCH_NOTICE } else { NOTICE_GUIDANCE });
     }
     system.push_str(&tools.project_memory());
+    let map = crate::context_map::build_async(std::path::PathBuf::from(&ctx.project.path)).await;
+    system.push_str(&map.text);
     system.push_str(&crate::agents::research::prompt_block(&st, &ctx.project));
     system.push_str(&crate::agents::skills::prompt_block(&st, &ctx.project));
     system.push_str(&crate::papers::prompt_block(&st, &ctx.project.id));

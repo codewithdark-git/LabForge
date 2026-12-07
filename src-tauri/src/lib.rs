@@ -3,6 +3,7 @@ pub mod agents;
 pub mod auth_google;
 pub mod chats;
 pub mod commands;
+pub mod context_map;
 pub mod compute;
 pub mod db;
 pub mod files;
@@ -115,6 +116,7 @@ pub fn run() {
             agents::external::open_agent_terminal,
             // literature
             lit::search_papers,
+            context_map::project_context,
             papers::list_project_papers,
             papers::save_project_paper,
             papers::delete_project_paper,
