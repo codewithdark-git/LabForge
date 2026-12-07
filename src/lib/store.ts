@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { api, type Project, type Run } from "./api";
 
-/** "dashboard" is global (all projects). "chat" | "runs" | "project-settings" are inside the current project. */
+/** "dashboard" is the app home. "chat" | "runs" | "research" | "project-settings" are inside the open project;
+ * "literature" and "skills" are global on the home screen and per-project while a project is open. */
 export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "project-settings" | "literature" | "skills" | "settings";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
@@ -10,6 +11,8 @@ interface AppStore {
   settingsTab: SettingsTab;
   projects: Project[];
   projectId: string | null;
+  /** The sidebar shows only this project (true) or the app home (false). */
+  projectOpen: boolean;
   chatId: string | null;
   runId: string | null;
   /** The run open on the Runs page; its resources are shown in the activity rail. */
@@ -19,6 +22,8 @@ interface AppStore {
   setView: (v: View) => void;
   openSettings: (tab?: SettingsTab) => void;
   selectProject: (id: string | null) => void;
+  /** Back to the app home ("← All projects"). */
+  closeProject: () => void;
   openChat: (chatId: string) => void;
   openRun: (runId: string | null) => void;
   refreshProjects: () => Promise<Project[]>;
@@ -29,6 +34,7 @@ export const useApp = create<AppStore>((set, get) => ({
   settingsTab: "general",
   projects: [],
   projectId: null,
+  projectOpen: false,
   chatId: null,
   runId: null,
   railRun: null,
@@ -41,11 +47,12 @@ export const useApp = create<AppStore>((set, get) => ({
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {
-    set({ projectId: id, chatId: null, runId: null, view: id ? "chat" : "dashboard" });
+    set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, view: id ? "chat" : "dashboard" });
     try { if (id) localStorage.setItem("lf.project", id); } catch { /* ignore */ }
   },
-  openChat: (chatId) => set({ chatId, view: "chat" }),
-  openRun: (runId) => set({ runId, view: "runs" }),
+  closeProject: () => set({ projectOpen: false, view: "dashboard" }),
+  openChat: (chatId) => set({ chatId, view: "chat", projectOpen: true }),
+  openRun: (runId) => set({ runId, view: "runs", projectOpen: true }),
   refreshProjects: async () => {
     const projects = await api.listProjects();
     let { projectId } = get();

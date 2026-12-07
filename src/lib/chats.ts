@@ -1,0 +1,71 @@
+// The open project's chats, shared by the sidebar (list) and the chat page (transcript).
+import { create } from "zustand";
+import { api, errText, type AgentId, type Chat } from "./api";
+import { useApp } from "./store";
+
+interface ChatStore {
+  /** Project the list belongs to; a list of another project is never shown. */
+  projectId: string | null;
+  chats: Chat[] | null;
+  error: string | null;
+  creating: boolean;
+  /** Chats with a turn started from this window (the backend status may lag). */
+  running: Set<string>;
+  load: (projectId: string) => Promise<void>;
+  /** Create a chat with the project's defaults and open it. */
+  create: (agent?: AgentId) => Promise<Chat | null>;
+  upsert: (c: Chat) => void;
+  remove: (id: string) => Promise<void>;
+  setRunning: (id: string, on: boolean) => void;
+  setError: (e: string | null) => void;
+}
+
+const newest = (list: Chat[]) => list.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+
+export const useChats = create<ChatStore>((set, get) => ({
+  projectId: null,
+  chats: null,
+  error: null,
+  creating: false,
+  running: new Set(),
+  load: async (projectId) => {
+    if (get().projectId !== projectId) set({ projectId, chats: null, error: null });
+    try {
+      const list = await api.listChats(projectId);
+      if (get().projectId === projectId) set({ chats: newest(list), error: null });
+    } catch (e) {
+      if (get().projectId === projectId) set((s) => ({ error: `Could not load chats: ${errText(e)}`, chats: s.chats ?? [] }));
+    }
+  },
+  create: async (agent = "builtin") => {
+    const projectId = get().projectId ?? useApp.getState().projectId;
+    if (!projectId || get().creating) return null;
+    set({ creating: true, error: null });
+    try {
+      // No provider/model/permission: the backend applies the project's defaults.
+      const c = await api.saveChat({ projectId, agent });
+      if (get().projectId === projectId) set((s) => ({ chats: [c, ...(s.chats ?? []).filter((x) => x.id !== c.id)] }));
+      useApp.getState().openChat(c.id);
+      return c;
+    } catch (e) {
+      set({ error: `Could not start a chat: ${errText(e)}` });
+      return null;
+    } finally {
+      set({ creating: false });
+    }
+  },
+  upsert: (c) => set((s) => (s.projectId === c.projectId ? { chats: newest([c, ...(s.chats ?? []).filter((x) => x.id !== c.id)]) } : {})),
+  remove: async (id) => {
+    if (get().running.has(id)) await api.stopTurn(id).catch(() => { /* ignore */ });
+    await api.deleteChat(id);
+    set((s) => ({ chats: (s.chats ?? []).filter((c) => c.id !== id) }));
+    if (useApp.getState().chatId === id) useApp.setState({ chatId: null });
+  },
+  setRunning: (id, on) => set((s) => {
+    if (s.running.has(id) === on) return {};
+    const n = new Set(s.running);
+    if (on) n.add(id); else n.delete(id);
+    return { running: n };
+  }),
+  setError: (error) => set({ error }),
+}));

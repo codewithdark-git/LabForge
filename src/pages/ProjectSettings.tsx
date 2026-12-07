@@ -437,7 +437,7 @@ function DangerSection({ project }: { project: Project }) {
       try { localStorage.removeItem("lf.project"); } catch { /* ignore */ }
       useApp.setState({ chatId: null, runId: null, projectId: null });
       await useApp.getState().refreshProjects();
-      useApp.getState().setView("dashboard");
+      useApp.getState().closeProject();
     } catch (e) {
       setError(errText(e));
       setBusy(false);

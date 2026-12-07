@@ -1,15 +1,15 @@
 // Chats: per-project conversation list, transcript and composer.
 // Model, permissions and tool approvals live in the composer (components/Composer.tsx).
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import clsx from "clsx";
-import { ArrowDown, Bot, FolderCog, GraduationCap, MessagesSquare, MoreHorizontal, Pencil, Plus, Settings2, SquareTerminal, Trash2 } from "lucide-react";
+import { ArrowDown, FolderCog, GraduationCap, MessagesSquare, MoreHorizontal, Pencil, Plus, Settings2, SquareTerminal, Trash2 } from "lucide-react";
 import {
   AGENT_LABELS, api, errText, events, isBuiltinAgent, type AgentId, type Chat, type ExternalAgentId, type Message, type Provider,
 } from "../lib/api";
 import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { useApp } from "../lib/store";
-import { isBusy, useChatStatus, useLive } from "../lib/status";
-import { Button, EmptyState, ErrorNote, Input, Skeleton, timeAgo, useNow } from "../components/ui";
+import { useChats } from "../lib/chats";
+import { isBusy, useChatStatus } from "../lib/status";
+import { Button, EmptyState, ErrorNote, Input, Skeleton } from "../components/ui";
 import MessageView from "../components/MessageView";
 import StatusBadge, { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
@@ -35,97 +35,6 @@ function runIdsOf(m?: Message): string[] | undefined {
   if (!m?.hidden) return undefined;
   const ids = m.parts.flatMap((p) => (p.type === "notice" && p.runId ? [p.runId] : []));
   return ids.length ? Array.from(new Set(ids)) : undefined;
-}
-
-// ---------- chat list ----------
-
-function ChatList({
-  chats, chatId, running, creating, error, onNew,
-}: {
-  chats: Chat[] | null; chatId: string | null; running: Set<string>; creating: boolean; error: string | null; onNew: (agent: AgentId) => void;
-}) {
-  const [menu, setMenu] = useState(false);
-  const statuses = useLive((s) => s.byChat);
-  const unseen = useLive((s) => s.unseen);
-  const now = useNow(true, 60_000);
-  return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-border">
-      <div className="flex h-12 items-center justify-between px-3">
-        <span className="text-xs font-semibold text-fg-muted">Chats</span>
-        <Popover
-          open={menu}
-          onOpenChange={setMenu}
-          side="bottom"
-          align="end"
-          disabled={creating}
-          triggerLabel="New chat"
-          triggerTitle="New chat"
-          triggerClass="px-1.5"
-          trigger={<Plus className="size-4" />}
-          panelClass="w-72"
-        >
-          <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-fg-subtle">New chat with</div>
-          <MenuItem
-            icon={<Bot className="size-3.5" />}
-            label="Research agent"
-            hint="Reads and edits your code, runs experiments locally or on Kaggle, reports results."
-            onSelect={() => { setMenu(false); onNew("builtin"); }}
-          />
-          <MenuItem
-            icon={<GraduationCap className="size-3.5 text-accent" />}
-            label="ML Intern"
-            hint="An ML engineer for the Hugging Face ecosystem: researches papers, models and datasets, validates, trains and pushes to the Hub."
-            onSelect={() => { setMenu(false); onNew("mlintern"); }}
-          />
-        </Popover>
-      </div>
-      {error && <div className="px-3 pb-2"><ErrorNote error={error} /></div>}
-      <nav className="min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-6" aria-label="Chats">
-        {!chats && (
-          <div className="space-y-3 px-2 py-2">
-            <Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-1/2" /><Skeleton className="h-3 w-2/3" />
-          </div>
-        )}
-        {chats?.length === 0 && (
-          <div className="px-2 py-2 text-xs leading-relaxed text-fg-muted">No chats yet. Press + to start one.</div>
-        )}
-        {chats?.map((c) => {
-          const st = statuses[c.id];
-          const active = c.id === chatId;
-          const isNew = !!unseen[c.id] && !active;
-          return (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => useApp.getState().openChat(c.id)}
-              aria-current={active || undefined}
-              className={clsx(
-                "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors",
-                active ? "bg-surface-2" : "hover:bg-surface-2/60",
-              )}
-            >
-              <span className="min-w-0 flex-1">
-                <span className={clsx("block truncate text-[13px]", isNew ? "font-semibold text-fg" : active ? "text-fg" : "text-fg-muted")}>
-                  {c.title || "New chat"}
-                </span>
-                <span className="block truncate text-[11px] text-fg-subtle">
-                  {c.agent === "mlintern" || (LOCAL_AGENTS_ENABLED && !isBuiltinAgent(c.agent)) ? `${AGENT_LABELS[c.agent] ?? c.agent} · ` : ""}
-                  {c.permissionMode === "autoresearch" ? "AutoResearch · " : ""}{timeAgo(c.updatedAt, now)}
-                </span>
-              </span>
-              {st && st.state !== "idle" ? (
-                <StatusBadge status={st} variant="icon" />
-              ) : running.has(c.id) ? (
-                <StatusBadge status="thinking" variant="icon" />
-              ) : isNew ? (
-                <span className="size-2 shrink-0 rounded-full bg-accent" role="status" aria-label="New report" title="New report" />
-              ) : null}
-            </button>
-          );
-        })}
-      </nav>
-    </aside>
-  );
 }
 
 // ---------- header ----------
@@ -226,18 +135,18 @@ export default function ChatPage() {
   const chatId = useApp((s) => s.chatId);
   const project = useApp((s) => s.projects.find((p) => p.id === s.projectId) ?? null);
 
-  const [chats, setChats] = useState<Chat[] | null>(null);
-  const [listError, setListError] = useState<string | null>(null);
+  const chats = useChats((s) => (s.projectId === projectId ? s.chats : null));
+  const running = useChats((s) => s.running);
+  const creating = useChats((s) => s.creating);
+  const listError = useChats((s) => s.error);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providersLoading, setProvidersLoading] = useState(true);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
-  const [running, setRunning] = useState<Set<string>>(new Set());
   const [messages, setMessages] = useState<Message[] | null>(null);
   const [msgError, setMsgError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [stuck, setStuck] = useState(true);
 
@@ -252,15 +161,7 @@ export default function ChatPage() {
   const isRunning = !!chatId && (running.has(chatId) || isBusy(status?.state));
 
   const loadChats = useCallback(async () => {
-    if (!projectId) return;
-    try {
-      const list = await api.listChats(projectId);
-      setChats(list.sort((a, b) => b.updatedAt - a.updatedAt));
-      setListError(null);
-    } catch (e) {
-      setListError(`Could not load chats: ${errText(e)}`);
-      setChats((c) => c ?? []);
-    }
+    if (projectId) await useChats.getState().load(projectId);
   }, [projectId]);
 
   const loadProviders = useCallback(async () => {
@@ -280,10 +181,9 @@ export default function ChatPage() {
 
   // Initial data.
   useEffect(() => {
-    setChats(null);
     loadChats();
     loadProviders();
-    api.runningTurns().then((ids) => setRunning(new Set(ids))).catch(() => { /* ignore */ });
+    api.runningTurns().then((ids) => ids.forEach((id) => useChats.getState().setRunning(id, true))).catch(() => { /* ignore */ });
   }, [loadChats, loadProviders]);
 
   // Pick up providers added in Settings when the window regains focus.
@@ -330,10 +230,7 @@ export default function ChatPage() {
       });
     });
     const unDone = events.onChatDone((d) => {
-      setRunning((prev) => {
-        if (!prev.has(d.chatId)) return prev;
-        const n = new Set(prev); n.delete(d.chatId); return n;
-      });
+      useChats.getState().setRunning(d.chatId, false);
       if (d.chatId === chatRef.current && d.error) setTurnError(d.error);
       loadChats(); // titles and ordering may have changed
     });
@@ -361,23 +258,10 @@ export default function ChatPage() {
     setStuck(true);
   };
 
-  const replaceChat = (c: Chat) => setChats((prev) => (prev ?? []).map((x) => (x.id === c.id ? c : x)));
+  const replaceChat = (c: Chat) => useChats.getState().upsert(c);
 
   const newChat = async (agent: AgentId = "builtin") => {
-    if (!projectId || creating) return;
-    setCreating(true);
-    setListError(null);
-    try {
-      // No provider/model/permission: the backend applies the project's defaults.
-      const c = await api.saveChat({ projectId, agent });
-      setChats((prev) => [c, ...(prev ?? []).filter((x) => x.id !== c.id)]);
-      useApp.getState().openChat(c.id);
-      loadProviders();
-    } catch (e) {
-      setListError(`Could not start a chat: ${errText(e)}`);
-    } finally {
-      setCreating(false);
-    }
+    if (await useChats.getState().create(agent)) loadProviders();
   };
 
   const send = async (text: string): Promise<boolean> => {
@@ -386,13 +270,13 @@ export default function ChatPage() {
     setActionError(null);
     stick.current = true;
     setStuck(true);
-    setRunning((prev) => new Set(prev).add(chatId));
+    useChats.getState().setRunning(chatId, true);
     try {
       await api.sendMessage(chatId, text);
       if (chat && (chat.title === "New chat" || !chat.title.trim())) setTimeout(loadChats, 400);
       return true;
     } catch (e) {
-      setRunning((prev) => { const n = new Set(prev); n.delete(chatId); return n; });
+      useChats.getState().setRunning(chatId, false);
       setTurnError(errText(e));
       return false;
     }
@@ -425,10 +309,7 @@ export default function ChatPage() {
   const deleteChat = async () => {
     if (!chat) return;
     try {
-      if (running.has(chat.id)) await api.stopTurn(chat.id).catch(() => { /* ignore */ });
-      await api.deleteChat(chat.id);
-      setChats((prev) => (prev ?? []).filter((c) => c.id !== chat.id));
-      useApp.setState({ chatId: null });
+      await useChats.getState().remove(chat.id);
     } catch (e) {
       setActionError(`Could not delete chat: ${errText(e)}`);
     }
@@ -454,14 +335,12 @@ export default function ChatPage() {
 
   return (
     <div className="flex min-h-0 flex-1">
-      <ChatList chats={chats} chatId={chatId} running={running} creating={creating} error={listError} onNew={newChat} />
-
       <section className="flex min-w-0 flex-1 flex-col bg-bg">
         {!chat ? (
           <div className="flex flex-1 items-center justify-center px-6">
             <EmptyState
               icon={<MessagesSquare className="size-5" />}
-              title={chats === null ? "Loading chats…" : chats.length ? "Pick a chat on the left" : "Start your first chat"}
+              title={chats === null ? "Loading chats…" : chats.length ? "Pick a chat in the sidebar" : "Start your first chat"}
               action={chats === null ? undefined : (
                 <div className="flex gap-2">
                   <Button variant="primary" size="sm" loading={creating} onClick={() => newChat("builtin")}><Plus className="size-3.5" /> New chat</Button>
@@ -490,6 +369,7 @@ export default function ChatPage() {
                     <Banner text={`This chat uses ${AGENT_LABELS[chat.agent] ?? chat.agent}, and local agents are turned off for now. Start a new chat to use the LabForge Agent.`} />
                   )}
                   <ErrorNote error={providersError} />
+                  <ErrorNote error={listError} />
                   <ErrorNote error={msgError} />
                   {!messages && !msgError && (
                     <div className="space-y-3 py-6">
