@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS lessons(
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
+CREATE TABLE IF NOT EXISTS papers(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, title TEXT NOT NULL, authors_json TEXT DEFAULT '[]', year TEXT, source TEXT, url TEXT,
+  note TEXT, chat_id TEXT, created_at INTEGER, updated_at INTEGER, UNIQUE(project_id, key));
 "#;
 
 /// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.

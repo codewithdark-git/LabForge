@@ -123,6 +123,7 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - wait_for_run parks this chat on a live run: LabForge starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv; fetch_url reads a web page as plain text.
+- save_paper saves a paper that matters for this project to its Literature page (title, url, a one-line note on why). Save the papers you rely on.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
 run id, then end your turn with one line saying you will report back. run_status is throttled to once per 45 s per run.
 Depending on the chat's permission mode, some actions wait for the user's approval; if one is denied, adapt
@@ -277,6 +278,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     system.push_str(&tools.project_memory());
     system.push_str(&crate::agents::research::prompt_block(&st, &ctx.project));
     system.push_str(&crate::agents::skills::prompt_block(&st, &ctx.project));
+    system.push_str(&crate::papers::prompt_block(&st, &ctx.project.id));
     if start_mode == Perm::Plan {
         system.push_str(PLAN_GUIDANCE);
     }
@@ -1478,6 +1480,15 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "query": {"type": "string"},
               "max": {"type": "integer", "description": "Max results (default 8, max 25)", "minimum": 1, "maximum": 25}
           }, "required": ["query"]})),
+        f("save_paper", "Save a paper to this project's Literature page so the user (and later chats) can find it. Use it for papers you rely on or recommend; one call per paper.",
+          json!({"type": "object", "properties": {
+              "title": {"type": "string"},
+              "url": {"type": "string", "description": "arXiv, DOI or landing-page URL"},
+              "authors": {"type": "array", "items": {"type": "string"}},
+              "year": {"type": "string"},
+              "source": {"type": "string", "description": "arxiv, doi, web or local"},
+              "note": {"type": "string", "description": "One line on why it matters for this project"}
+          }, "required": ["title"]})),
         f("fetch_url", "Fetch a web page (http/https) and return its readable text (truncated to 20k characters).",
           json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]})),
         f("launch_run", "Launch a tracked experiment run from a snapshot of the project folder. Metrics printed as `::lf:: {json}` lines are charted.",
@@ -1774,6 +1785,7 @@ impl Tools {
             "stop_run" => self.stop_run(args).await,
             "update_plan" => update_plan_text(args),
             "propose_plan" => propose_plan_text(args),
+            "save_paper" => crate::papers::tool_save(&self.st, &self.project.id, &self.chat_id, args).map_err(|e| format!("{e:#}")),
             "use_skill" => crate::agents::skills::tool_use(&self.st, &self.project, args).map_err(|e| format!("{e:#}")),
             "hf_search" => {
                 let kind = require(args, "kind")?;

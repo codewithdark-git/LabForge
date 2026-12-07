@@ -12,6 +12,7 @@ pub mod lit;
 pub mod llm;
 pub mod llm_guard;
 pub mod outbox;
+pub mod papers;
 pub mod proc;
 pub mod secrets;
 pub mod state;
@@ -113,6 +114,9 @@ pub fn run() {
             agents::external::open_agent_terminal,
             // literature
             lit::search_papers,
+            papers::list_project_papers,
+            papers::save_project_paper,
+            papers::delete_project_paper,
             // hugging face
             hf::hf_status,
             hf::hf_save,
