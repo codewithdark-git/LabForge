@@ -209,7 +209,10 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     let updated = compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("queued".into()),
         external_url: Some(format!("https://www.kaggle.com/code/{user}/{slug}")),
-        handle: Some(merge_handle(&run.handle, serde_json::json!({ "user": user, "slug": slug, "accelerator": accelerator }))),
+        handle: Some(merge_handle(&run.handle, serde_json::json!({
+            "user": user, "slug": slug, "accelerator": accelerator,
+            "timing": { "pushedAt": crate::db::now_ms() },
+        }))),
         note: Some(QUEUED_NOTE.into()),
         ..Default::default()
     })?;
@@ -363,6 +366,7 @@ async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay:
         };
         match poll_once(app, st, &run).await {
             Ok((state, failure)) if state.is_terminal() => {
+                record_timing(app, st, &run.id, TimingEvent::Poll(state));
                 report_recovered(app, st, &run, failures);
                 // Stop (and flush) the live stream before the final import reads its count.
                 if let Some(l) = live.take() {
@@ -375,6 +379,7 @@ async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay:
                 return;
             }
             Ok((state, _)) => {
+                record_timing(app, st, &run.id, TimingEvent::Poll(state));
                 report_recovered(app, st, &run, failures);
                 failures = 0;
                 delay = POLL_EVERY;
@@ -387,6 +392,7 @@ async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay:
                 }
             }
             Err(e) => {
+                record_timing(app, st, &run.id, TimingEvent::PollFailed(redact_secrets(st, &format!("{e:#}"))));
                 failures += 1;
                 delay = (POLL_EVERY * 2u32.saturating_pow(failures.min(5))).min(MAX_BACKOFF);
                 if failures == ATTENTION_AFTER {
@@ -846,6 +852,7 @@ impl LiveBatch {
                 if r.status == "queued" {
                     let _ = set_live_status(app, st, &r, true);
                 }
+                record_timing(app, st, run_id, TimingEvent::LiveOutput);
                 self.marked_running = r.status == "queued" || r.status == "running";
             }
         }
@@ -949,6 +956,7 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let (started_at, ended_at) = receipt_times(started_receipt.as_ref(), receipt.as_ref());
+    record_timing(app, st, &run.id, TimingEvent::Finished { started_on_kaggle: started_at });
     let _ = compute::update_run(app, st, &run.id, RunPatch {
         status: Some(status.into()),
         exit_code,
@@ -957,6 +965,111 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
         ended_at,
         ..Default::default()
     });
+}
+
+// ---------- queue-time instrumentation ----------
+//
+// `handle.timing` records how long a Kaggle run waited and how well tracking went:
+// pushedAt, runningAt (+ runningSource "status" | "log"), startedOnKaggleAt (runner receipt),
+// queueMs, polls, pollFailures, lastPollAt, lastPollError, lastState. It lives in the handle so it
+// survives a restart, and is shown on the run page, in the Tasks panel and to the agent.
+
+#[derive(Debug, Clone)]
+enum TimingEvent {
+    Poll(KState),
+    PollFailed(String),
+    LiveOutput,
+    Finished { started_on_kaggle: Option<i64> },
+}
+
+fn kstate_name(s: KState) -> &'static str {
+    match s {
+        KState::Queued => "queued",
+        KState::Running => "running",
+        KState::Complete => "complete",
+        KState::Error => "error",
+        KState::Cancelled => "cancelled",
+    }
+}
+
+/// The handle with `timing` updated for one event at `now` (pure, for tests).
+fn apply_timing(handle: &serde_json::Value, ev: &TimingEvent, now: i64) -> serde_json::Value {
+    let mut h = handle.as_object().cloned().unwrap_or_default();
+    let mut t = h.get("timing").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let num = |t: &serde_json::Map<String, serde_json::Value>, k: &str| t.get(k).and_then(|v| v.as_i64());
+    let mark_running = |t: &mut serde_json::Map<String, serde_json::Value>, source: &str| {
+        if num(t, "runningAt").is_none() {
+            t.insert("runningAt".into(), now.into());
+            t.insert("runningSource".into(), source.into());
+        }
+    };
+    match ev {
+        TimingEvent::Poll(state) => {
+            t.insert("polls".into(), (num(&t, "polls").unwrap_or(0) + 1).into());
+            t.insert("lastPollAt".into(), now.into());
+            t.insert("lastState".into(), kstate_name(*state).into());
+            if *state == KState::Running {
+                mark_running(&mut t, "status");
+            }
+        }
+        TimingEvent::PollFailed(e) => {
+            t.insert("pollFailures".into(), (num(&t, "pollFailures").unwrap_or(0) + 1).into());
+            t.insert("lastPollAt".into(), now.into());
+            t.insert("lastPollError".into(), e.chars().take(240).collect::<String>().into());
+        }
+        TimingEvent::LiveOutput => mark_running(&mut t, "log"),
+        TimingEvent::Finished { started_on_kaggle } => {
+            if let Some(s) = started_on_kaggle {
+                t.insert("startedOnKaggleAt".into(), (*s).into());
+            }
+            let start = started_on_kaggle.or_else(|| num(&t, "runningAt"));
+            if let (Some(p), Some(s)) = (num(&t, "pushedAt"), start) {
+                if s >= p {
+                    t.insert("queueMs".into(), (s - p).into());
+                }
+            }
+        }
+    }
+    h.insert("timing".into(), serde_json::Value::Object(t));
+    serde_json::Value::Object(h)
+}
+
+/// Record one timing event on the run (re-read first: other writers update the handle too).
+fn record_timing(app: &AppHandle, st: &SharedState, run_id: &str, ev: TimingEvent) {
+    let Ok(run) = compute::get_run(st, run_id) else { return };
+    if matches!(ev, TimingEvent::LiveOutput)
+        && run.handle.get("timing").and_then(|t| t.get("runningAt")).is_some_and(|v| !v.is_null())
+    {
+        return;
+    }
+    let handle = apply_timing(&run.handle, &ev, crate::db::now_ms());
+    let _ = compute::update_run(app, st, run_id, RunPatch { handle: Some(handle), ..Default::default() });
+}
+
+/// One line for the agent and the UI: how long the run waited in Kaggle's queue, tracking health.
+pub fn timing_line(run: &Run, now: i64) -> Option<String> {
+    let t = run.handle.get("timing")?.as_object()?;
+    let num = |k: &str| t.get(k).and_then(|v| v.as_i64());
+    let pushed = num("pushedAt")?;
+    let mins = |ms: i64| {
+        let s = (ms / 1000).max(0);
+        if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}h {}m", s / 3600, (s % 3600) / 60) }
+    };
+    let mut parts = Vec::new();
+    let start = num("startedOnKaggleAt").or(num("runningAt"));
+    match (num("queueMs"), start) {
+        (Some(q), _) => parts.push(format!("waited {} in Kaggle's queue", mins(q))),
+        (None, Some(s)) => parts.push(format!("waited {} in Kaggle's queue", mins(s - pushed))),
+        (None, None) if !run.is_terminal() => parts.push(format!("queued on Kaggle for {} so far", mins(now - pushed))),
+        _ => {}
+    }
+    let polls = num("polls").unwrap_or(0);
+    let fails = num("pollFailures").unwrap_or(0);
+    if fails > 0 {
+        let last = t.get("lastPollError").and_then(|v| v.as_str()).unwrap_or("");
+        parts.push(format!("{fails} of {} status checks failed{}", polls + fails, if last.is_empty() { String::new() } else { format!(" (last: {last})") }));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// Runner receipt times (epoch seconds, float) → epoch ms. Each is kept only if
@@ -968,6 +1081,52 @@ fn receipt_times(started: Option<&serde_json::Value>, exit: Option<&serde_json::
     let s = ms(started, "started_at");
     let e = ms(exit, "ended_at").filter(|e| s.map_or(true, |s| *e >= s));
     (s, e)
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn run_with(handle: serde_json::Value, status: &str) -> Run {
+        serde_json::from_value(json!({
+            "id": "run_t", "projectId": "p", "backend": "kaggle", "command": "python t.py", "status": status,
+            "handle": handle, "metrics": {}, "gpu": true, "createdAt": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn queue_time_from_receipt_or_first_running() {
+        let h = json!({"slug": "s", "timing": {"pushedAt": 1_000}});
+        let h = apply_timing(&h, &TimingEvent::Poll(KState::Queued), 31_000);
+        let h = apply_timing(&h, &TimingEvent::PollFailed("HTTP 503".into()), 76_000);
+        let h = apply_timing(&h, &TimingEvent::LiveOutput, 200_000);
+        let h = apply_timing(&h, &TimingEvent::Poll(KState::Running), 250_000);
+        let t = &h["timing"];
+        assert_eq!(t["polls"], 2);
+        assert_eq!(t["pollFailures"], 1);
+        assert_eq!(t["runningAt"], 200_000);
+        assert_eq!(t["runningSource"], "log");
+        assert_eq!(h["slug"], "s");
+        // The runner's receipt is the real start and wins over the first sighting.
+        let done = apply_timing(&h, &TimingEvent::Finished { started_on_kaggle: Some(181_000) }, 400_000);
+        assert_eq!(done["timing"]["queueMs"], 180_000);
+        let line = timing_line(&run_with(done, "succeeded"), 400_000).unwrap();
+        assert!(line.contains("waited 3m 0s in Kaggle's queue"), "{line}");
+        assert!(line.contains("1 of 3 status checks failed (last: HTTP 503)"), "{line}");
+        // Without a receipt the first running sighting is used.
+        let no_receipt = apply_timing(&h, &TimingEvent::Finished { started_on_kaggle: None }, 400_000);
+        assert_eq!(no_receipt["timing"]["queueMs"], 199_000);
+    }
+
+    #[test]
+    fn still_queued_shows_time_so_far() {
+        let h = json!({"timing": {"pushedAt": 0}});
+        let line = timing_line(&run_with(h, "queued"), 5 * 60_000 + 7_000).unwrap();
+        assert_eq!(line, "queued on Kaggle for 5m 7s so far");
+        assert!(timing_line(&run_with(json!({}), "queued"), 1).is_none());
+    }
 }
 
 #[cfg(test)]
