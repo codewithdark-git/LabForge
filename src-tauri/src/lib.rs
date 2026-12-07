@@ -5,6 +5,7 @@ pub mod chats;
 pub mod commands;
 pub mod compute;
 pub mod db;
+pub mod files;
 pub mod hf;
 mod kaggle_auth;
 pub mod lit;
@@ -15,6 +16,7 @@ pub mod proc;
 pub mod secrets;
 pub mod state;
 pub mod system;
+pub mod term;
 
 use std::sync::{Arc, Mutex};
 
@@ -131,7 +133,22 @@ pub fn run() {
             agents::skills::list_agent_defs,
             agents::skills::save_agent_def,
             agents::skills::delete_agent_def,
+            // right panel and attachments
+            files::list_dir,
+            files::read_project_file,
+            files::find_files,
+            files::import_files,
+            files::save_attachment,
+            term::term_open,
+            term::term_write,
+            term::term_resize,
+            term::term_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running LabForge");
+        .build(tauri::generate_context!())
+        .expect("error while building LabForge")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                term::close_all();
+            }
+        });
 }
