@@ -688,24 +688,89 @@ fn plan_violation(tool: &str, args: &Value) -> Option<String> {
 
 /// A shell command that only reads: one allowlisted program, no chaining or redirection.
 fn is_read_only_command(cmd: &str) -> bool {
+    // cmd.exe metacharacters: redirection, chaining, grouping, quoting, escapes and variable expansion.
+    const META: &[char] = &['>', '<', '&', '|', ';', '`', '\n', '\r', '%', '^', '"', '\'', '(', ')', '!', '$', '@', '*', '?'];
     let c = cmd.trim();
-    if c.is_empty() || c.chars().any(|ch| matches!(ch, '>' | '<' | '&' | '|' | ';' | '`' | '\n' | '\r')) || c.contains("$(") {
+    if c.is_empty() || c.contains(META) {
         return false;
     }
     let words: Vec<String> = c.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
-    let w = |i: usize| words.get(i).map(String::as_str).unwrap_or("");
-    let prog = w(0).trim_end_matches(".exe");
+    let prog = words[0].trim_end_matches(".exe");
+    let args = &words[1..];
+    let w = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    let is_flag = |a: &str| a.starts_with('-') || a.starts_with('/');
+    // A path the command may read: relative, inside the project (no drive, root, parent or home).
+    let inside = |a: &str| {
+        !a.is_empty()
+            && !a.starts_with(['/', '\\', '~'])
+            && !a.contains(':')
+            && !a.split(['/', '\\']).any(|seg| seg == "..")
+    };
+    // Every flag must be in `flags`; every other word must be a project path (or, with
+    // `free_words`, any plain word such as a package name, a pattern or a revision).
+    let only = |rest: &[String], flags: &[&str], free_words: bool| {
+        rest.iter().all(|a| {
+            if is_flag(a) {
+                flags.iter().any(|f| {
+                    if let Some(prefix) = f.strip_suffix('*') { a.starts_with(prefix) } else { a == f }
+                })
+            } else {
+                free_words || inside(a)
+            }
+        })
+    };
     match prog {
-        "dir" | "ls" | "type" | "cat" | "more" | "where" | "tree" | "findstr" | "nvidia-smi" | "ver" | "hostname" | "whoami" => true,
-        "git" => matches!(w(1), "status" | "log" | "diff" | "show" | "branch" | "remote" | "rev-parse" | "ls-files"),
-        "pip" | "pip3" => matches!(w(1), "show" | "list" | "freeze" | "--version"),
-        "python" | "python3" | "py" => match w(1) {
-            "--version" | "-v" | "-vv" => true,
-            "-m" => matches!(w(2), "pip") && matches!(w(3), "show" | "list" | "freeze" | "--version"),
+        "dir" => only(args, &["/s", "/b", "/a", "/a-d", "/ad", "/o", "/on", "/od", "/w", "/q"], false),
+        "ls" => only(args, &["-l", "-a", "-la", "-al", "-r", "-lr", "-1"], false),
+        "tree" => only(args, &["/f", "/a"], false),
+        "type" | "cat" | "more" => !args.is_empty() && only(args, &[], false),
+        // findstr <flags> <pattern> <files…>: the pattern is free text, the files are project paths.
+        "findstr" => {
+            let flags = ["/i", "/s", "/n", "/r", "/c", "/m", "/l", "/b", "/e", "/v", "/x"];
+            let mut rest = args.iter().skip_while(|a| is_flag(a));
+            let flags_ok = args.iter().take_while(|a| is_flag(a)).all(|a| flags.contains(&a.as_str()));
+            flags_ok && rest.next().is_some() && rest.all(|a| !is_flag(a) && inside(a))
+        }
+        "where" => !args.is_empty() && args.iter().all(|a| !is_flag(a) && inside(a)),
+        "ver" | "hostname" | "whoami" => args.is_empty(),
+        // Query flags only: nvidia-smi can also change power limits, clocks and modes.
+        "nvidia-smi" => only(args, &["-q", "--query-gpu=*", "--query-compute-apps=*", "--format=*", "-d"], true)
+            && args.iter().filter(|a| !is_flag(a)).all(|a| matches!(a.as_str(), "memory" | "utilization" | "power" | "temperature" | "clock" | "performance")),
+        "git" => {
+            // Flags that write files, run programs or point git elsewhere are never allowed;
+            // everything else must be in the subcommand's list.
+            const LOOK: &[&str] = &[
+                "--oneline", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--graph", "--decorate",
+                "--all", "-p", "--patch", "--cached", "--staged", "-n*", "--max-count=*", "--format=*", "--pretty=*",
+                "--abbrev-commit", "--no-color", "--since=*", "--until=*", "--author=*", "--reverse", "-1", "-2", "-3", "-4",
+                "-5", "-10", "-20", "-50", "--", "--short", "-s", "-b", "--porcelain", "--branch", "--untracked-files=*",
+                "--abbrev-ref", "--show-toplevel", "--verify", "--others", "--exclude-standard", "--modified", "--deleted",
+            ];
+            let rest = &args[1.min(args.len())..];
+            match w(0) {
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" => only(rest, LOOK, true) && rest.iter().all(|a| is_flag(a) || !a.contains(':') || a.starts_with("head")),
+                "branch" => rest.iter().all(|a| matches!(a.as_str(), "-v" | "-vv" | "-a" | "--list" | "--show-current")),
+                "remote" => rest.iter().all(|a| a == "-v"),
+                _ => false,
+            }
+        }
+        "pip" | "pip3" => match w(0) {
+            "show" | "list" | "freeze" => only(&args[1..], &["-v", "--format=*", "--outdated", "--not-required"], true),
+            "--version" => args.len() == 1,
             _ => false,
         },
-        "conda" => matches!(w(1), "list" | "info") || (w(1) == "env" && w(2) == "list"),
-        "nvcc" => w(1) == "--version",
+        "python" | "python3" | "py" => match w(0) {
+            "--version" | "-v" | "-vv" => args.len() == 1,
+            "-m" => w(1) == "pip" && matches!(w(2), "show" | "list" | "freeze" | "--version")
+                && only(&args[3.min(args.len())..], &["-v", "--format=*", "--outdated", "--not-required"], true),
+            _ => false,
+        },
+        "conda" => match w(0) {
+            "list" | "info" => only(&args[1..], &["--json", "-e", "--envs"], true),
+            "env" => w(1) == "list" && args.len() == 2,
+            _ => false,
+        },
+        "nvcc" => w(0) == "--version" && args.len() == 1,
         _ => false,
     }
 }
@@ -2996,6 +3061,24 @@ mod tests {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
         }
         assert!(!needs_approval(Perm::Plan, "run_shell", &json!({"command": "dir"}), &proj("local", false), true));
+        // Read-only looking commands that write, run programs or read outside the project.
+        for c in [
+            "git diff --output=x.txt", "git log --output=../x", "git diff --ext-diff", "git show --textconv HEAD",
+            "git -c core.pager=calc log", "git --git-dir=C:/other/.git log", "git -C .. status", "git branch evil",
+            "git branch -D main", "git remote add x http://e", "git remote set-url origin x", "git diff --no-index a C:/x",
+            "type C:\\Windows\\win.ini", "type ..\\secret.txt", "cat ../../.ssh/id_rsa", "more ~/x", "type",
+            "findstr /s key C:\\Users", "findstr key ..\\x", "dir C:\\", "dir ..", "tree /f ..",
+            "nvidia-smi -pl 100", "nvidia-smi --gpu-reset", "nvidia-smi -pm 1", "nvidia-smi -r",
+            "type %USERPROFILE%\\x", "dir ^& del x", "type \"a b\"", "where /r C:\\ python", "conda list --revisions --x",
+            "pip list --index-url=http://x", "python -m pip show x --target=y",
+        ] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
+        }
+        for c in ["git log --oneline -n5", "git diff --stat", "git branch", "git branch -v", "git remote -v", "git show HEAD",
+                  "git log head~3..head", "findstr /s /i lr src\\train.py", "nvidia-smi --query-gpu=name,memory.used --format=csv",
+                  "nvidia-smi -q -d memory", "type src\\train.py", "pip list --outdated", "conda list"] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_none(), "{c}");
+        }
     }
 
     #[test]
