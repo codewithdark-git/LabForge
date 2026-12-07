@@ -1,5 +1,6 @@
 // Renders one chat message: user bubble, notice card (hidden notice deliveries), or assistant
-// parts (text, reasoning, grouped tool calls, errors). NOTHING_NEW replies collapse to one line.
+// parts. The answer is the main text; the work before it (steps, thinking, narration) folds
+// behind one "Worked for … · N steps" line. NOTHING_NEW replies collapse to one line.
 import { memo, useState, type ComponentProps, type ReactNode } from "react";
 import clsx from "clsx";
 import ReactMarkdown from "react-markdown";
@@ -171,6 +172,63 @@ function trackTiming(part: ToolPart) {
   }
 }
 
+// ---------- step rows ----------
+
+type DiffLine = { sign: "+" | "-"; text: string };
+interface StepInfo {
+  kind: "shell" | "edit" | "read" | "other";
+  detail?: string; path?: string; command?: string; output?: string; exit?: number;
+  added?: number; removed?: number; diff?: DiffLine[];
+}
+
+const linesOf = (t: string) => (t ? t.replace(/\n$/, "").split("\n") : []);
+
+/** What a compact step row shows: commands with their exit code, edits with +/− counts, reads with a range. */
+function stepInfo(part: ToolPart): StepInfo {
+  const v = parseInput(part.input);
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const str = (...ks: string[]) => { for (const k of ks) if (typeof o[k] === "string" && (o[k] as string)) return o[k] as string; return ""; };
+  const num = (k: string) => (typeof o[k] === "number" ? (o[k] as number) : undefined);
+  const n = part.name;
+  if (n === "run_shell" || /^(bash|shell|exec_command|run_command)$/i.test(n)) {
+    const out = part.output ?? "";
+    const m = /\n?\[exit code (-?\d+)\]\s*$/.exec(out);
+    return { kind: "shell", command: str("command", "cmd"), output: m ? out.slice(0, m.index) : out, exit: m ? Number(m[1]) : undefined };
+  }
+  if (n === "edit_file" || n === "write_file" || /^(edit|write|multiedit|apply_patch)$/i.test(n)) {
+    const path = str("path", "file_path", "filePath");
+    const oldT = str("old_text", "old_string");
+    const newT = str("new_text", "new_string", "content");
+    const removed = linesOf(oldT), added = linesOf(newT);
+    const diff: DiffLine[] = [...removed.map((t) => ({ sign: "-" as const, text: t })), ...added.map((t) => ({ sign: "+" as const, text: t }))];
+    return { kind: "edit", path, detail: path, added: added.length, removed: removed.length, diff };
+  }
+  if (n === "read_file" || /^(read|view)$/i.test(n)) {
+    const path = str("path", "file_path", "filePath");
+    const off = num("offset"), lim = num("limit");
+    const range = off || lim ? ` · lines ${off ?? 1}–${lim ? (off ?? 1) + lim - 1 : "end"}` : "";
+    // Only project-relative paths can open in the Files panel.
+    const rel = path && !/^([a-z]:|[\\/])/i.test(path) ? path : undefined;
+    return { kind: "read", path: rel, detail: path + range };
+  }
+  return { kind: "other" };
+}
+
+function DiffView({ lines }: { lines: DiffLine[] }) {
+  const shown = lines.slice(0, 400);
+  if (!shown.length) return <div className="text-[11px] text-fg-subtle">No changes in this step.</div>;
+  return (
+    <pre className="max-h-80 overflow-auto rounded bg-surface-2 py-1 font-mono text-[11px] leading-[16px]">
+      {shown.map((l, i) => (
+        <div key={i} className={clsx("whitespace-pre-wrap break-words px-2", l.sign === "+" ? "bg-good/10 text-fg" : "bg-danger/10 text-fg-muted")}>
+          <span className={clsx("select-none pr-2", l.sign === "+" ? "text-good" : "text-danger")}>{l.sign}</span>{l.text}
+        </div>
+      ))}
+      {lines.length > shown.length && <div className="px-2 text-fg-subtle">… {lines.length - shown.length} more lines</div>}
+    </pre>
+  );
+}
+
 function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live?: boolean }) {
   // Only a running turn can wait for approval; a card left pending by an interrupted turn never ran.
   const stale = part.status === "pending_approval" && !live;
@@ -184,24 +242,36 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
   const elapsed = toolElapsed(part, now);
   const [verb, detail] = describeTool(part.name, part.input, running);
   const verdict = part.name === "record_experiment" && part.output ? /as (KEEP|DISCARD|CRASH|BASELINE)/.exec(part.output)?.[1] : undefined;
+  const step = stepInfo(part);
   if (part.name === "delegate") return <SubAgentCard part={part} live={live} elapsed={elapsed} />;
+  const toggle = () => {
+    // A read opens the file in the right panel; everything else expands in place.
+    if (step.kind === "read" && step.path && !running) useApp.getState().openFile(step.path);
+    else setOpen(!open);
+  };
 
   return (
     <div className={clsx("rounded-md text-xs", open ? "bg-surface" : "", pending && "ring-1 ring-warn/40")}>
       <button
         type="button"
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
+        onClick={toggle}
+        aria-expanded={step.kind === "read" ? undefined : open}
+        title={step.kind === "read" && step.path ? "Open in the Files panel" : undefined}
         className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-surface-2"
       >
-        {open ? <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-fg-subtle" />}
+        {step.kind === "read" ? <span className="w-3.5 shrink-0" /> : open ? <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-fg-subtle" />}
         {running ? (
           <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" />
         ) : (
           <Icon className={clsx("size-3.5 shrink-0", pending ? "text-warn" : part.status === "error" ? "text-danger" : "text-fg-subtle")} />
         )}
         <span className={clsx("shrink-0", running ? "font-medium text-fg" : "text-fg-muted")}>{verb}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle" title={detail}>{detail}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle" title={step.detail ?? detail}>{step.detail ?? detail}</span>
+        {step.added != null && (
+          <span className="tabular shrink-0 font-mono text-[11px]">
+            <span className="text-good">+{step.added}</span> <span className="text-danger">−{step.removed ?? 0}</span>
+          </span>
+        )}
         {verdict && (
           <Badge tone={verdict === "KEEP" ? "good" : verdict === "CRASH" ? "bad" : verdict === "BASELINE" ? "info" : "neutral"} className="shrink-0">
             {verdict.toLowerCase()}
@@ -216,13 +286,30 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
           </span>
         ) : stale ? (
           <span className="shrink-0 text-[11px] text-fg-subtle">Not run (the turn ended before approval)</span>
+        ) : step.exit != null && part.status !== "pending_approval" && part.status !== "denied" ? (
+          <span className={clsx("tabular shrink-0 font-mono text-[11px]", step.exit === 0 ? "text-fg-subtle" : "text-danger")}>exit {step.exit}</span>
         ) : part.status === "done" ? (
           <Check className="size-3.5 shrink-0 text-good" aria-label="done" />
         ) : (
           <Badge tone={st.tone} className="shrink-0">{st.label}</Badge>
         )}
       </button>
-      {open && (
+      {open && step.kind === "shell" && (
+        <div className="px-2 pb-2 pt-1">
+          <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-2 p-2 font-mono text-[11px] text-fg">
+            <span className="text-fg-subtle">&gt; </span>{step.command}
+            {"\n"}
+            <span className={part.status === "error" ? "text-danger" : "text-fg-muted"}>{step.output || (running ? "" : "(no output)")}</span>
+          </pre>
+        </div>
+      )}
+      {open && step.kind === "edit" && (
+        <div className="px-2 pb-2 pt-1">
+          <DiffView lines={step.diff ?? []} />
+          {part.status === "error" && part.output && <div className="mt-1 font-mono text-[11px] text-danger">{part.output}</div>}
+        </div>
+      )}
+      {open && step.kind === "other" && (
         <div className="space-y-2 px-2 pb-2 pt-1">
           <div>
             <div className="mb-1 text-[11px] font-medium text-fg-subtle">Input <span className="font-mono font-normal">{part.name}</span></div>
@@ -245,9 +332,9 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
 
 // ---------- plan + sub-agents ----------
 
-type PlanItem = { content: string; status: "pending" | "in_progress" | "completed" };
+export type PlanItem = { content: string; status: "pending" | "in_progress" | "completed" };
 
-function planItems(part: ToolPart): PlanItem[] {
+export function planItems(part: ToolPart): PlanItem[] {
   const v = parseInput(part.input);
   const items = v && typeof v === "object" ? (v as { items?: unknown }).items : undefined;
   if (!Array.isArray(items)) return [];
@@ -260,7 +347,7 @@ function planItems(part: ToolPart): PlanItem[] {
 }
 
 /** The agent's checklist (latest update_plan of the message), shown as a card. */
-function PlanCard({ items, live }: { items: PlanItem[]; live: boolean }) {
+export function PlanCard({ items, live }: { items: PlanItem[]; live: boolean }) {
   const done = items.filter((i) => i.status === "completed").length;
   return (
     <div className="rounded-lg border border-border bg-surface px-3 py-2.5">
@@ -326,39 +413,62 @@ function SubAgentCard({ part, live, elapsed }: { part: ToolPart; live: boolean; 
   );
 }
 
-/** Consecutive tool calls of a finished turn, folded into one "N steps" row. */
-function StepGroup({ parts, chatId }: { parts: ToolPart[]; chatId: string }) {
+/** Everything the agent did before its answer, behind one "Worked for … · N steps" line. */
+function WorkFold({ parts, chatId, live, plan, firstPlanId, message }: {
+  parts: Part[]; chatId: string; live: boolean; plan: PlanItem[]; firstPlanId?: string; message: Message;
+}) {
   const [open, setOpen] = useState(false);
-  const errors = parts.filter((p) => p.status === "error").length;
-  const denied = parts.filter((p) => p.status === "denied").length;
-  const icons = Array.from(new Set(parts.map((p) => toolIcon(p.name)))).slice(0, 5);
-  const names = Array.from(new Set(parts.map((p) => describeTool(p.name, p.input, false)[0])));
-  const firstStart = parts.find((p) => p.startedAt)?.startedAt;
-  const lastEnd = [...parts].reverse().find((p) => p.endedAt)?.endedAt;
-  const span = firstStart && lastEnd && lastEnd > firstStart ? lastEnd - firstStart : null;
+  const tools = parts.filter((p): p is ToolPart => p.type === "tool" && p.name !== "update_plan");
+  const errors = tools.filter((p) => p.status === "error").length;
+  const now = useNow(live);
+  const starts = tools.map((p) => p.startedAt ?? toolStarts.get(p.id)).filter((x): x is number => !!x);
+  const ends = tools.map((p) => p.endedAt ?? toolEnds.get(p.id)).filter((x): x is number => !!x);
+  const first = starts.length ? Math.min(...starts, message.createdAt) : message.createdAt;
+  const last = live ? now : ends.length ? Math.max(...ends) : null;
+  const span = last && last > first ? last - first : null;
+  const steps = tools.length + parts.filter((p) => p.type === "reasoning").length;
+  if (!steps && !parts.some((p) => p.type === "text")) return null;
+  const label = `${live ? "Working" : "Worked"}${span != null && span >= 1000 ? ` for ${formatClock(span)}` : ""}${steps ? ` · ${steps} step${steps === 1 ? "" : "s"}` : ""}`;
   return (
     <div className="text-xs">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-surface-2"
+        className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-fg-subtle transition-colors hover:bg-surface-2 hover:text-fg-muted"
       >
-        {open ? <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" /> : <ChevronRight className="size-3.5 shrink-0 text-fg-subtle" />}
-        <span className="flex shrink-0 items-center gap-1 text-fg-subtle">{icons.map((I, i) => <I key={i} className="size-3.5" />)}</span>
-        <span className="shrink-0 font-medium text-fg-muted">Worked through {parts.length} steps</span>
-        <span className="min-w-0 flex-1 truncate text-fg-subtle" title={names.join(" · ")}>{names.join(" · ")}</span>
-        {span != null && span >= 1000 && <span className="tabular shrink-0 text-[11px] text-fg-subtle">{formatClock(span)}</span>}
-        {errors > 0 && <Badge tone="bad" className="shrink-0">{errors} failed</Badge>}
-        {denied > 0 && <Badge className="shrink-0">{denied} denied</Badge>}
+        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        <span className="tabular">{label}</span>
+        {errors > 0 && <Badge tone="bad">{errors} failed</Badge>}
       </button>
       {open && (
-        <div className="ml-3 space-y-0.5 border-l border-border pl-2 pt-0.5">
-          {parts.map((p, i) => <ToolCard key={p.id || i} part={p} chatId={chatId} />)}
+        <div className="ml-2.5 mt-1 space-y-1 border-l border-border pl-2.5">
+          {parts.map((p, i) => <WorkPart key={(p.type === "tool" && p.id) || i} part={p} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} at={message.createdAt} />)}
         </div>
       )}
     </div>
   );
+}
+
+/** One part inside the work list (or the live tail): steps compact, narration muted. */
+function WorkPart({ part: p, chatId, live, plan, firstPlanId, at }: {
+  part: Part; chatId: string; live: boolean; plan: PlanItem[]; firstPlanId?: string; at: number;
+}) {
+  switch (p.type) {
+    case "tool":
+      if (p.name === "update_plan" && p.status !== "error") return p.id === firstPlanId && plan.length ? <PlanCard items={plan} live={live} /> : null;
+      return <ToolCard part={p} chatId={chatId} live={live} />;
+    case "text":
+      return p.text ? <div className="text-fg-muted [&_.prose-lf]:text-[13px] [&_.prose-lf]:text-fg-muted"><Markdown text={p.text} /></div> : null;
+    case "reasoning":
+      return <Reasoning text={p.text} live={live} />;
+    case "error":
+      return <ErrorNote error={p.text} />;
+    case "notice":
+      return <NoticeCard part={p} at={at} />;
+    default:
+      return null;
+  }
 }
 
 function Reasoning({ text, live }: { text: string; live: boolean }) {
@@ -462,73 +572,53 @@ function NothingNew({ message, runIds, children }: { message: Message; runIds?: 
 
 // ---------- message ----------
 
-type Segment = { kind: "part"; part: Part; index: number } | { kind: "tools"; parts: ToolPart[]; index: number };
-
-function segment(parts: Part[]): Segment[] {
-  const out: Segment[] = [];
-  parts.forEach((p, i) => {
-    const last = out[out.length - 1];
-    if (p.type === "tool") {
-      if (last?.kind === "tools") last.parts.push(p);
-      else out.push({ kind: "tools", parts: [p], index: i });
-    } else {
-      out.push({ kind: "part", part: p, index: i });
-    }
-  });
-  return out;
+/** Live parts that stay in view while the turn runs: anything waiting or running, and the latest part. */
+function isCurrent(p: Part, i: number, n: number): boolean {
+  if (i === n - 1) return true;
+  return p.type === "tool" && (p.status === "running" || p.status === "pending_approval");
 }
 
 function AssistantParts({ message, chatId, live }: { message: Message; chatId: string; live: boolean }) {
-  const lastIdx = message.parts.length - 1;
   // The plan is shown once, as a card where it first appeared, with its latest items.
   const plans = message.parts.filter((p): p is ToolPart => p.type === "tool" && p.name === "update_plan" && p.status !== "error");
   const plan = plans.length ? planItems(plans[plans.length - 1]) : [];
   const firstPlanId = plans[0]?.id;
   const parts = message.parts.filter((p) => !(p.type === "tool" && p.name === "update_plan" && p.id !== firstPlanId && p.status !== "error"));
-  return (
-    <div className="min-w-0 space-y-2.5">
-      {segment(parts).map((s) => {
-        if (s.kind === "tools") {
-          const planHere = s.parts.findIndex((p) => p.id === firstPlanId && p.name === "update_plan");
-          if (planHere >= 0 && plan.length) {
-            const before = s.parts.slice(0, planHere);
-            const after = s.parts.slice(planHere + 1);
-            return (
-              <div key={`g${s.index}`} className="space-y-2.5">
-                {before.length > 0 && <ToolRun parts={before} chatId={chatId} live={live} keyBase={s.index} />}
-                <PlanCard items={plan} live={live} />
-                {after.length > 0 && <ToolRun parts={after} chatId={chatId} live={live} keyBase={s.index + 1} />}
-              </div>
-            );
-          }
-          return <ToolRun key={`g${s.index}`} parts={s.parts} chatId={chatId} live={live} keyBase={s.index} />;
-        }
-        const p = s.part;
-        switch (p.type) {
-          case "text":
-            return p.text ? <Markdown key={s.index} text={p.text} /> : null;
-          case "reasoning":
-            return <Reasoning key={s.index} text={p.text} live={live && s.index === lastIdx} />;
-          case "error":
-            return <ErrorNote key={s.index} error={p.text} />;
-          case "notice":
-            return <NoticeCard key={s.index} part={p} at={message.createdAt} />;
-          default:
-            return null;
-        }
-      })}
-    </div>
-  );
-}
 
-/** A run of consecutive tool calls: folded into one row when the turn is over. Sub-agent
- *  calls always stay visible as cards. */
-function ToolRun({ parts, chatId, live, keyBase }: { parts: ToolPart[]; chatId: string; live: boolean; keyBase: number }) {
-  const fold = !live && parts.length >= 2 && !parts.some((p) => p.status === "pending_approval" || p.status === "running" || p.name === "delegate");
-  if (fold) return <StepGroup parts={parts} chatId={chatId} />;
+  // The answer is the text after the last step; everything before it is the work.
+  let cut = parts.length;
+  while (cut > 0 && parts[cut - 1].type === "text") cut--;
+  const work = parts.slice(0, cut);
+  const answer = parts.slice(cut);
+  // Errors and notices stay visible; they are not steps.
+  const visible = (p: Part) => p.type === "error" || p.type === "notice";
+
+  if (!live) {
+    const folded = work.filter((p) => !visible(p));
+    const shown = work.filter(visible);
+    return (
+      <div className="min-w-0 space-y-2">
+        {folded.length > 0 && <WorkFold parts={folded} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} message={message} />}
+        {shown.map((p, i) => <WorkPart key={`v${i}`} part={p} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} at={message.createdAt} />)}
+        {answer.map((p, i) => (p.type === "text" && p.text ? <Markdown key={`a${i}`} text={p.text} /> : null))}
+      </div>
+    );
+  }
+
+  // Live: finished steps fold away; the current step, anything waiting and the plan stay in view.
+  const all = [...work, ...answer];
+  const n = all.length;
+  const done = all.filter((p, i) => !isCurrent(p, i, n) && !visible(p) && !(p.type === "tool" && p.id === firstPlanId) && !(i >= cut));
+  const current = all.filter((p, i) => isCurrent(p, i, n) || visible(p) || i >= cut);
   return (
-    <div className="space-y-0.5">
-      {parts.map((p, i) => <ToolCard key={p.id || `${keyBase}-${i}`} part={p} chatId={chatId} live={live} />)}
+    <div className="min-w-0 space-y-2">
+      {done.length > 0 && <WorkFold parts={done} chatId={chatId} live plan={plan} firstPlanId={firstPlanId} message={message} />}
+      {plan.length > 0 && <PlanCard items={plan} live />}
+      {current.map((p, i) => {
+        const isAnswer = all.indexOf(p) >= cut;
+        if (isAnswer) return p.type === "text" && p.text ? <Markdown key={`c${i}`} text={p.text} /> : null;
+        return <WorkPart key={(p.type === "tool" && p.id) || `c${i}`} part={p} chatId={chatId} live plan={[]} firstPlanId={undefined} at={message.createdAt} />;
+      })}
     </div>
   );
 }
