@@ -13,8 +13,10 @@ import {
 } from "lucide-react";
 import type { Message, Part, ToolStatus } from "../lib/api";
 import { useApp } from "../lib/store";
+import { useChats } from "../lib/chats";
+import { AttachmentChip, splitAttachments } from "./Composer";
 import { isNothingNew } from "../lib/notify";
-import { Badge, ErrorNote, formatClock, formatTime, useNow } from "./ui";
+import { Badge, Button, ErrorNote, formatClock, formatTime, useNow } from "./ui";
 
 type ToolPart = Extract<Part, { type: "tool" }>;
 type NoticePart = Extract<Part, { type: "notice" }>;
@@ -379,6 +381,57 @@ export function PlanCard({ items, live }: { items: PlanItem[]; live: boolean }) 
   );
 }
 
+/** propose_plan (Plan mode): the structured plan, with Run this plan / Revise. */
+function PlanProposalCard({ part, chatId, latest }: { part: ToolPart; chatId: string; latest: boolean }) {
+  const v = parseInput(part.input);
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const str = (k: string) => (typeof o[k] === "string" ? (o[k] as string).trim() : "");
+  const list = (k: string) => (Array.isArray(o[k]) ? (o[k] as unknown[]).filter((x): x is string => typeof x === "string" && !!x.trim()) : []);
+  const steps = list("steps"), files = list("files"), risks = list("risks");
+  const Block = ({ title, children }: { title: string; children: ReactNode }) => (
+    <div>
+      <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{title}</div>
+      <div className="text-xs leading-relaxed text-fg">{children}</div>
+    </div>
+  );
+  return (
+    <div className="rounded-xl border border-accent/30 bg-surface px-4 py-3.5">
+      <div className="mb-2.5 flex items-center gap-2">
+        <ListChecks className="size-4 text-accent" />
+        <span className="text-sm font-semibold text-fg">Proposed plan</span>
+        <span className="text-[11px] text-fg-subtle">{steps.length} step{steps.length === 1 ? "" : "s"}</span>
+      </div>
+      <div className="space-y-2.5">
+        {str("goal") && <Block title="Goal">{str("goal")}</Block>}
+        {str("context") && <Block title="Context found"><div className="whitespace-pre-wrap text-fg-muted">{str("context")}</div></Block>}
+        {steps.length > 0 && (
+          <Block title="Steps">
+            <ol className="list-decimal space-y-0.5 pl-5">{steps.map((x, i) => <li key={i}>{x}</li>)}</ol>
+          </Block>
+        )}
+        {files.length > 0 && (
+          <Block title="Files to change">
+            <ul className="space-y-0.5">{files.map((x, i) => <li key={i} className="font-mono text-[11px] text-fg-muted">{x}</li>)}</ul>
+          </Block>
+        )}
+        {str("experiments") && <Block title="Experiments and compute"><div className="whitespace-pre-wrap">{str("experiments")}</div></Block>}
+        {risks.length > 0 && (
+          <Block title="Risks">
+            <ul className="list-disc space-y-0.5 pl-5 text-fg-muted">{risks.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          </Block>
+        )}
+      </div>
+      {latest && part.status === "done" && (
+        <div className="mt-3 flex items-center gap-2 border-t border-border pt-3">
+          <Button size="sm" variant="primary" onClick={() => useChats.getState().requestPlanAction(chatId, "run")}>Run this plan</Button>
+          <Button size="sm" variant="secondary" onClick={() => useChats.getState().requestPlanAction(chatId, "revise")}>Revise</Button>
+          <span className="text-[11px] text-fg-subtle">Run switches this chat from Plan to Auto.</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A delegate call: the sub-agent's task, its live step log and its answer. */
 function SubAgentCard({ part, live, elapsed }: { part: ToolPart; live: boolean; elapsed: number | null }) {
   const running = part.status === "running" && live;
@@ -451,12 +504,15 @@ function WorkFold({ parts, chatId, live, plan, firstPlanId, message }: {
 }
 
 /** One part inside the work list (or the live tail): steps compact, narration muted. */
-function WorkPart({ part: p, chatId, live, plan, firstPlanId, at }: {
+function WorkPart({ part: p, chatId, live, plan, firstPlanId, at, latestPlan }: {
   part: Part; chatId: string; live: boolean; plan: PlanItem[]; firstPlanId?: string; at: number;
+  /** This message is the chat's last, so its proposed plan can still be run. */
+  latestPlan?: boolean;
 }) {
   switch (p.type) {
     case "tool":
       if (p.name === "update_plan" && p.status !== "error") return p.id === firstPlanId && plan.length ? <PlanCard items={plan} live={live} /> : null;
+      if (p.name === "propose_plan" && p.status !== "error") return <PlanProposalCard part={p} chatId={chatId} latest={!!latestPlan} />;
       return <ToolCard part={p} chatId={chatId} live={live} />;
     case "text":
       return p.text ? <div className="text-fg-muted [&_.prose-lf]:text-[13px] [&_.prose-lf]:text-fg-muted"><Markdown text={p.text} /></div> : null;
@@ -578,7 +634,7 @@ function isCurrent(p: Part, i: number, n: number): boolean {
   return p.type === "tool" && (p.status === "running" || p.status === "pending_approval");
 }
 
-function AssistantParts({ message, chatId, live }: { message: Message; chatId: string; live: boolean }) {
+function AssistantParts({ message, chatId, live, last }: { message: Message; chatId: string; live: boolean; last?: boolean }) {
   // The plan is shown once, as a card where it first appeared, with its latest items.
   const plans = message.parts.filter((p): p is ToolPart => p.type === "tool" && p.name === "update_plan" && p.status !== "error");
   const plan = plans.length ? planItems(plans[plans.length - 1]) : [];
@@ -590,8 +646,8 @@ function AssistantParts({ message, chatId, live }: { message: Message; chatId: s
   while (cut > 0 && parts[cut - 1].type === "text") cut--;
   const work = parts.slice(0, cut);
   const answer = parts.slice(cut);
-  // Errors and notices stay visible; they are not steps.
-  const visible = (p: Part) => p.type === "error" || p.type === "notice";
+  // Errors, notices and proposed plans stay visible; they are not steps.
+  const visible = (p: Part) => p.type === "error" || p.type === "notice" || (p.type === "tool" && p.name === "propose_plan");
 
   if (!live) {
     const folded = work.filter((p) => !visible(p));
@@ -599,7 +655,7 @@ function AssistantParts({ message, chatId, live }: { message: Message; chatId: s
     return (
       <div className="min-w-0 space-y-2">
         {folded.length > 0 && <WorkFold parts={folded} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} message={message} />}
-        {shown.map((p, i) => <WorkPart key={`v${i}`} part={p} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} at={message.createdAt} />)}
+        {shown.map((p, i) => <WorkPart key={`v${i}`} part={p} chatId={chatId} live={false} plan={plan} firstPlanId={firstPlanId} at={message.createdAt} latestPlan={last} />)}
         {answer.map((p, i) => (p.type === "text" && p.text ? <Markdown key={`a${i}`} text={p.text} /> : null))}
       </div>
     );
@@ -624,16 +680,17 @@ function AssistantParts({ message, chatId, live }: { message: Message; chatId: s
 }
 
 function MessageViewImpl({
-  message, chatId, live = false, noticeRunIds,
-}: { message: Message; chatId: string; live?: boolean; noticeRunIds?: string[] }) {
+  message, chatId, live = false, noticeRunIds, last,
+}: { message: Message; chatId: string; live?: boolean; noticeRunIds?: string[]; last?: boolean }) {
   if (message.hidden) return <NoticeMessage message={message} />;
   if (message.role === "user") {
-    const text = message.parts.map((p) => ("text" in p ? p.text : "")).join("\n");
+    const { text, paths } = splitAttachments(message.parts.map((p) => ("text" in p ? p.text : "")).join("\n"));
     return (
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end gap-1">
         <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-lg rounded-br-sm bg-accent/10 px-3.5 py-2 text-sm text-fg">
           {text}
         </div>
+        {paths.length > 0 && <div className="flex max-w-[80%] flex-wrap justify-end gap-1">{paths.map((p) => <AttachmentChip key={p} path={p} />)}</div>}
       </div>
     );
   }
@@ -644,7 +701,7 @@ function MessageViewImpl({
       </NothingNew>
     );
   }
-  return <AssistantParts message={message} chatId={chatId} live={live} />;
+  return <AssistantParts message={message} chatId={chatId} live={live} last={last} />;
 }
 
 const MessageView = memo(MessageViewImpl);

@@ -349,6 +349,34 @@ export default function ChatPage() {
   }, [messages, chatId, isRunning]);
   useEffect(() => () => useChats.getState().setWork(null), []);
 
+  // Buttons of a proposed plan card: Run switches Plan to Auto and starts; Revise prefills the box.
+  const planAction = useChats((s) => s.planAction);
+  const handledPlan = useRef(0);
+  useEffect(() => {
+    if (!planAction || planAction.n === handledPlan.current || planAction.chatId !== chatId || !chat) return;
+    handledPlan.current = planAction.n;
+    if (planAction.kind === "revise") {
+      setDraft("Revise the plan: ");
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
+      return;
+    }
+    void (async () => {
+      if (chat.permissionMode === "plan") {
+        try {
+          replaceChat(await api.saveChat({
+            id: chat.id, projectId: chat.projectId, agent: chat.agent, providerId: chat.providerId ?? null,
+            model: chat.model ?? null, permissionMode: "auto", title: chat.title, effort: chat.effort, autoresearch: !!chat.autoresearch,
+          }));
+        } catch (e) {
+          setActionError(`Could not switch to Auto: ${errText(e)}`);
+          return;
+        }
+      }
+      await send("Run the plan you proposed above, step by step. Keep the plan checklist current with update_plan.");
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planAction]);
+
   const last = messages?.[messages.length - 1];
   const waitingFirstToken = isRunning && (!last || last.role === "user");
   const draft = (chatId && drafts[chatId]) || "";
@@ -425,6 +453,7 @@ export default function ChatPage() {
                       chatId={chat.id}
                       live={isRunning && i === messages.length - 1}
                       noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
+                      last={i === messages.length - 1}
                     />
                   ))}
                   {waitingFirstToken && (

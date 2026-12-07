@@ -28,6 +28,9 @@ interface ChatStore {
   setError: (e: string | null) => void;
   work: OpenChatWork | null;
   setWork: (w: OpenChatWork | null) => void;
+  /** A plan card's button, handled by the chat page (which owns the draft and sending). */
+  planAction: { chatId: string; kind: "run" | "revise"; n: number } | null;
+  requestPlanAction: (chatId: string, kind: "run" | "revise") => void;
 }
 
 const newest = (list: Chat[]) => list.slice().sort((a, b) => b.updatedAt - a.updatedAt);
@@ -80,4 +83,6 @@ export const useChats = create<ChatStore>((set, get) => ({
   setError: (error) => set({ error }),
   work: null,
   setWork: (work) => set({ work }),
+  planAction: null,
+  requestPlanAction: (chatId, kind) => set((s) => ({ planAction: { chatId, kind, n: (s.planAction?.n ?? 0) + 1 } })),
 }));
