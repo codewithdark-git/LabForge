@@ -2,6 +2,7 @@
 // in use: active runs with live clocks and a tiny meter each, this PC's meters only while a local
 // run is active, the Kaggle GPU quota only when a Kaggle GPU is actually used, and recent notices.
 // The dashboard already shows the quota and notices, so they are left out there.
+import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useMemo, type ReactNode } from "react";
 import clsx from "clsx";
 import {
@@ -70,6 +71,9 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   const kind = runCompute(run);
   const where = kind === "kaggle-gpu" ? acceleratorLabel(typeof run.handle?.accelerator === "string" ? run.handle.accelerator : null) : kind === "kaggle-cpu" ? "Kaggle CPU" : "This PC";
   const status = RUN_STATUS_TEXT[run.status] ?? run.status;
+  const kt = kaggleTiming(run, now);
+  const queued = kt?.waiting && kt.queueMs != null ? ` ${shortDuration(kt.queueMs)}` : "";
+  const flaky = kt && kt.failures > 0 ? ` · ${kt.failures} failed check${kt.failures === 1 ? "" : "s"}` : "";
   return (
     <li>
       <button
@@ -84,7 +88,7 @@ function RunRow({ run, now }: { run: Run; now: number }) {
             <span className="min-w-0 flex-1 truncate text-xs text-fg">{runName(run)}</span>
             <span className="tabular shrink-0 text-xs text-fg-muted" aria-label="Elapsed">{formatClock(now - started)}</span>
           </span>
-          <span className={clsx("block truncate text-[10px]", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status} · {where}</span>
+          <span className={clsx("block truncate text-[10px]", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status}{queued} · {where}{flaky}</span>
           {run.status === "running" && <LiveMeter run={run} />}
         </span>
       </button>

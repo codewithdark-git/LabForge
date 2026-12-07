@@ -1,5 +1,6 @@
 // Runs: a filterable list of the project's runs, and a detail pane with a status timeline,
 // metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
+import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import clsx from "clsx";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -256,9 +257,13 @@ function Timeline({ run, now }: { run: Run; now: number }) {
   const idx = run.status === "submitting" || run.status === "waiting_user" ? 0 : run.status === "queued" ? 1 : run.status === "running" ? 2 : 3;
   const terminal = idx === 3;
   const st = STATUS[run.status] ?? { tone: "neutral" as const, label: run.status };
+  const kt = kaggleTiming(run, now);
   const steps: { label: string; time?: number | null; state: StepState; tone?: Tone; extra?: string }[] = [
     { label: run.status === "waiting_user" ? "Waiting for you" : "Submitted", time: run.createdAt, state: idx === 0 ? "current" : "done" },
-    { label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending" },
+    {
+      label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending",
+      extra: kt?.queueMs != null ? (kt.waiting ? `${shortDuration(kt.queueMs)} so far` : `waited ${shortDuration(kt.queueMs)}`) : undefined,
+    },
     {
       label: "Running", time: run.startedAt,
       state: idx === 2 ? "current" : terminal ? (run.startedAt ? "done" : "skipped") : "pending",
@@ -267,6 +272,7 @@ function Timeline({ run, now }: { run: Run; now: number }) {
     { label: terminal ? st.label : "Finished", time: run.endedAt, state: terminal ? "done" : "pending", tone: terminal ? st.tone : undefined },
   ];
   return (
+    <>
     <ol className="grid grid-cols-4" aria-label="Run progress">
       {steps.map((s, i) => {
         const tone: Tone = s.tone ?? (s.state === "current" ? "info" : "neutral");
@@ -300,6 +306,12 @@ function Timeline({ run, now }: { run: Run; now: number }) {
         );
       })}
     </ol>
+    {kt && kt.failures > 0 && (
+      <p className="mt-2 text-[11px] text-fg-muted" title={kt.lastError ?? undefined}>
+        {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. LabForge keeps retrying with backoff.
+      </p>
+    )}
+    </>
   );
 }
 
