@@ -7,7 +7,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
-  AlertTriangle, Bell, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleDot, CircleMinus, Database,
+  AlertTriangle, Bell, BookOpen, Bookmark, Brain, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleDot, CircleMinus, Database,
   FilePen, FileSearch, FileText, FlaskConical, FolderTree, Globe, History, Lightbulb, ListChecks, Loader2, Search, ShieldQuestion,
   SquareTerminal, Target, UploadCloud, Users, Wrench, XCircle,
 } from "lucide-react";
@@ -67,6 +67,7 @@ function toolIcon(name: string) {
   if (/read|view|cat|open/.test(n)) return FileText;
   if (/list|ls|tree|glob/.test(n)) return FolderTree;
   if (/grep|find|search_files/.test(n)) return FileSearch;
+  if (n === "save_paper") return Bookmark;
   if (/paper|arxiv|literature/.test(n)) return Search;
   if (/web|fetch|url|http|browse/.test(n)) return Globe;
   if (/run|launch|status|experiment/.test(n)) return FlaskConical;
@@ -90,6 +91,8 @@ function describeTool(name: string, input: string, running: boolean): [string, s
     case "run_shell": return [ing("Running", "Ran"), oneLine(str("command"), 80)];
     case "search_papers": return [ing("Searching arXiv", "Searched arXiv"), str("query")];
     case "fetch_url": return [ing("Reading page", "Read page"), str("url")];
+    case "save_paper": return [ing("Saving paper", "Saved paper"), oneLine(str("title"), 90)];
+    case "stop_run": return [ing("Stopping run", "Stopped run"), str("run_id")];
     case "launch_run": {
       const b = str("backend");
       const where = b ? BACKEND_NAME[b] ?? b : "";

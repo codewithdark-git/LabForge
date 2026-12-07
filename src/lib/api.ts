@@ -169,6 +169,16 @@ export interface Paper {
   url: string; pdfUrl?: string | null; source: "arxiv";
 }
 
+/** A paper saved to a project's literature list (by the user or an agent's save_paper). */
+export interface SavedPaper {
+  id: string; projectId: string; title: string; authors: string[]; year?: string | null;
+  source?: string | null; url?: string | null; note?: string | null; chatId?: string | null;
+  createdAt: number; updatedAt: number;
+}
+export interface PaperInput {
+  title: string; authors: string[]; year?: string | null; source?: string | null; url?: string | null; note?: string | null;
+}
+
 export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
@@ -313,6 +323,9 @@ export const api = {
 
   // literature
   searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+  listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
+  saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
+  deleteProjectPaper: (id: string) => invoke<void>("delete_project_paper", { id }),
 
   // hugging face
   hfStatus: () => invoke<HfStatus>("hf_status"),
