@@ -1,11 +1,13 @@
-// Tool approval, docked above the composer's text box. Shows the oldest pending call of the chat in
-// plain language ("Run `python train.py` on Kaggle · GPU 2 × T4"), with an expandable preview of
-// the full input (a diff for edits). Enter approves (when the message box is empty), Esc denies.
+// Tool approval, docked above the composer's text box. Shows the oldest pending call of the chat as a
+// calm card: what the agent wants to do, the command or path in a mono block, an expandable preview
+// of the full input (a diff for edits), and Allow / Deny. Enter allows (when the message box is
+// empty), Esc denies.
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import clsx from "clsx";
-import { Check, ChevronDown, ChevronRight, FilePen, FilePlus, FlaskConical, ShieldQuestion, SquareTerminal, Wrench, X } from "lucide-react";
+import { FilePen, FilePlus, FlaskConical, SquareTerminal, Wrench } from "lucide-react";
 import { KAGGLE_ACCELERATORS, api, errText, type Part, type Project } from "../lib/api";
-import { Button, ErrorNote, Kbd } from "./ui";
+import { backendLabel } from "../lib/labels";
+import { Button, Collapse, ErrorNote, Kbd, cn, useDisclosure } from "./ui";
+import { DisclosureButton } from "./MessageView";
 
 export type ToolPart = Extract<Part, { type: "tool" }>;
 
@@ -65,53 +67,81 @@ function launchPlan(o: Obj, project: Project | null) {
   return { backend, gpu, accelerator };
 }
 
-interface Described { icon: typeof Wrench; text: ReactNode; plain: string; risky?: boolean }
+interface Described {
+  icon: typeof Wrench; plain: string; risky?: boolean;
+  /** Short sentence-case heading ("Run a shell command"). */
+  title: string;
+  /** The command, path or argument, shown in a mono block. */
+  detail?: string;
+  /** Small trailing facts (line counts, quota note). */
+  meta?: ReactNode;
+}
 
 /** Plain-language summary of what approving this call will do. */
 export function describeTool(part: ToolPart, project: Project | null): Described {
   const v = parse(part.input);
   const o: Obj = typeof v === "string" ? {} : v;
   const name = part.name.toLowerCase();
-  const code = (s: string) => <code className="rounded bg-surface-2 px-1 py-px font-mono text-[0.92em]">{oneLine(s)}</code>;
 
   if (name === "launch_run") {
     const { backend, gpu, accelerator } = launchPlan(o, project);
     const cmd = str(o, "command") || project?.runCommand || "the project's run command";
     if (backend === "kaggle") {
       const where = gpu ? `Kaggle · GPU ${gpuLabel(accelerator)}` : "Kaggle · CPU only";
-      return { icon: FlaskConical, risky: gpu, text: <>Run {code(cmd)} on {where}</>, plain: `Run ${cmd} on ${where}` };
+      return {
+        icon: FlaskConical, risky: gpu, plain: `Run ${cmd} on ${where}`,
+        title: `Launch a run on ${where}`, detail: cmd,
+        meta: gpu ? <span className="text-warn">Uses your weekly GPU quota</span> : undefined,
+      };
     }
-    if (backend === "local") return { icon: FlaskConical, text: <>Run on this PC: {code(cmd)}</>, plain: `Run on this PC: ${cmd}` };
-    const label = backend.charAt(0).toUpperCase() + backend.slice(1);
-    return { icon: FlaskConical, text: <>Run {code(cmd)} on {label}</>, plain: `Run ${cmd} on ${label}` };
+    if (backend === "local") {
+      return { icon: FlaskConical, plain: `Run on this PC: ${cmd}`, title: "Launch a run on this PC", detail: cmd };
+    }
+    const known = backendLabel(backend);
+    const label = known !== backend ? known : backend.charAt(0).toUpperCase() + backend.slice(1);
+    return { icon: FlaskConical, plain: `Run ${cmd} on ${label}`, title: `Launch a run on ${label}`, detail: cmd };
   }
   if (/shell|bash|exec|command|powershell/.test(name)) {
     const cmd = str(o, "command", "cmd") || (typeof v === "string" ? v : "");
-    return { icon: SquareTerminal, risky: true, text: <>Run shell command: {code(cmd || "(empty)")}</>, plain: `Run shell command: ${cmd}` };
+    return {
+      icon: SquareTerminal, risky: true, plain: `Run shell command: ${cmd}`,
+      title: "Run a shell command on this PC", detail: cmd || "(empty)",
+    };
   }
   const path = str(o, "path", "file_path", "filePath");
   if (/edit|patch|replace/.test(name) && path) {
     const oldT = str(o, "old_text", "old_string", "oldText");
     const newT = typeof o.new_text === "string" ? o.new_text : typeof o.new_string === "string" ? o.new_string : str(o, "newText");
     const d = lineDiff(oldT, newT as string);
-    const counts = oldT || newT ? <span className="tabular text-fg-muted"> (<span className="text-good">+{d.added.length}</span> <span className="text-danger">−{d.removed.length}</span>)</span> : null;
-    return { icon: FilePen, text: <>Edit <span className="font-mono">{path}</span>{counts}</>, plain: `Edit ${path} (+${d.added.length} −${d.removed.length})` };
+    const counts = oldT || newT
+      ? <span className="tabular font-mono"><span className="text-good">+{d.added.length}</span> <span className="text-danger">−{d.removed.length}</span></span>
+      : null;
+    return {
+      icon: FilePen, plain: `Edit ${path} (+${d.added.length} −${d.removed.length})`,
+      title: "Edit a file", detail: path, meta: counts,
+    };
   }
   if (/write|create/.test(name) && path) {
     const n = lines(str(o, "content")).length;
     return {
       icon: FilePlus,
-      text: <>Create or overwrite <span className="font-mono">{path}</span>{n ? <span className="tabular text-fg-muted"> · {n} line{n === 1 ? "" : "s"}</span> : null}</>,
       plain: `Create or overwrite ${path}`,
+      title: "Create or overwrite a file", detail: path,
+      meta: n ? <span className="tabular">{n} line{n === 1 ? "" : "s"}</span> : undefined,
     };
   }
   const first = typeof v === "string" ? v : str(o, ...Object.keys(o));
-  return { icon: Wrench, text: <>Use {code(part.name)}{first ? <> : <span className="text-fg-muted">{oneLine(first, 60)}</span></> : null}</>, plain: `Use ${part.name}` };
+  const human = part.name.replace(/[_-]+/g, " ").trim();
+  const nice = human ? human.charAt(0).toUpperCase() + human.slice(1) : "Use a tool";
+  return {
+    icon: Wrench, plain: `${nice} (${part.name})`,
+    title: nice, detail: first ? `${part.name}\n${oneLine(first, 200)}` : part.name,
+  };
 }
 
 function Preview({ part, project }: { part: ToolPart; project: Project | null }) {
   const v = parse(part.input);
-  const pre = "max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md bg-surface-2 p-2 font-mono text-[11px] leading-relaxed text-fg";
+  const pre = "max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-chrome px-3 py-2 font-mono text-xs leading-relaxed text-fg";
   if (typeof v === "string") return <pre className={pre}>{v || "(empty)"}</pre>;
   const name = part.name.toLowerCase();
   const oldT = str(v, "old_text", "old_string", "oldText");
@@ -119,10 +149,10 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
   if (/edit|patch|replace/.test(name) && (oldT || newT)) {
     const d = lineDiff(oldT, newT);
     return (
-      <div className={clsx(pre, "whitespace-pre")}>
+      <div className={cn(pre, "whitespace-pre")}>
         {d.before.map((l, i) => <div key={`b${i}`} className="text-fg-subtle">{"  "}{l}</div>)}
-        {d.removed.map((l, i) => <div key={`r${i}`} className="bg-danger/10 text-danger">- {l}</div>)}
-        {d.added.map((l, i) => <div key={`a${i}`} className="bg-good/10 text-good">+ {l}</div>)}
+        {d.removed.map((l, i) => <div key={`r${i}`} className="-mx-3 bg-danger/10 px-3 text-fg-muted"><span className="select-none text-danger">- </span>{l}</div>)}
+        {d.added.map((l, i) => <div key={`a${i}`} className="-mx-3 bg-good/10 px-3 text-fg"><span className="select-none text-good">+ </span>{l}</div>)}
         {d.after.map((l, i) => <div key={`f${i}`} className="text-fg-subtle">{"  "}{l}</div>)}
       </div>
     );
@@ -131,7 +161,7 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
   if (name === "launch_run") {
     const { backend, gpu, accelerator } = launchPlan(v, project);
     const rows: [string, string][] = [
-      ["Where", backend === "local" ? "This PC" : backend === "kaggle" ? "Kaggle" : backend],
+      ["Runs on", backendLabel(backend)],
       ["Command", str(v, "command") || project?.runCommand || "(project default)"],
     ];
     if (backend === "kaggle") {
@@ -139,8 +169,8 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
     }
     if (str(v, "note")) rows.push(["Note", str(v, "note")]);
     return (
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-md bg-surface-2 p-2 text-[11px]">
-        {rows.map(([k, val]) => (<Fragment key={k}><dt className="text-fg-subtle">{k}</dt><dd className="break-words font-mono text-fg">{val}</dd></Fragment>))}
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-chrome px-3 py-2 text-xs leading-relaxed">
+        {rows.map(([k, val]) => (<Fragment key={k}><dt className="text-fg-subtle">{k}</dt><dd className={cn("min-w-0 break-words text-fg", k === "Command" && "font-mono")}>{val}</dd></Fragment>))}
       </dl>
     );
   }
@@ -169,7 +199,7 @@ export default function ApprovalBar({
 function ApprovalItem({
   chatId, part, index, total, project,
 }: { chatId: string; part: ToolPart; index: number; total: number; project: Project | null }) {
-  const [open, setOpen] = useState(false);
+  const details = useDisclosure();
   const [busy, setBusy] = useState<"yes" | "no" | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -180,12 +210,16 @@ function ApprovalItem({
     if (busy) return;
     setBusy(approved ? "yes" : "no");
     setErr(null);
+    // On success the buttons stay busy until the chat update removes this card, so a quick
+    // second Enter cannot decide the same request again.
     try {
       const ok = await api.approveTool(chatId, part.id, approved);
-      if (!ok) setErr("This request is no longer active (the turn may have ended or been stopped).");
+      if (!ok) {
+        setErr("This request is no longer active (the turn may have ended or been stopped).");
+        setBusy(null);
+      }
     } catch (e) {
       setErr(errText(e));
-    } finally {
       setBusy(null);
     }
   };
@@ -226,39 +260,35 @@ function ApprovalItem({
       ref={root}
       role="region"
       aria-label="Approval needed"
-      className="animate-lf-fade mb-2 rounded-lg border border-warn/40 bg-warn/5"
+      className="mb-2 animate-lf-rise rounded-xl bg-raised px-4 pb-3 pt-3.5 shadow-composer"
     >
-      <div className="flex items-start gap-2.5 px-3 pt-2.5">
-        <ShieldQuestion className="mt-0.5 size-4 shrink-0 text-warn" />
+      <div className="flex items-start gap-3">
+        <Icon className={cn("mt-0.5 size-4 shrink-0", d.risky ? "text-warn" : "text-fg-muted")} />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[11px] text-fg-muted">
-            <span className="font-medium text-warn">The agent wants to</span>
-            {total > 1 && <span className="tabular">{index} of {total}</span>}
+          <div className="flex items-baseline gap-2">
+            <span className="min-w-0 flex-1 text-[13px] font-medium text-fg" title={d.plain}>{d.title}</span>
+            {total > 1 && <span className="tabular shrink-0 text-[11px] text-fg-subtle">{index} of {total}</span>}
           </div>
-          <div className="mt-0.5 flex min-w-0 items-start gap-1.5 text-sm text-fg">
-            <Icon className="mt-0.5 size-3.5 shrink-0 text-fg-muted" />
-            <span className="min-w-0 break-words" title={d.plain}>{d.text}</span>
-          </div>
+          {d.detail && (
+            <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs leading-relaxed text-fg">{d.detail}</pre>
+          )}
+          {d.meta && <div className="mt-1.5 text-[11px] text-fg-muted">{d.meta}</div>}
+          <Collapse open={details.open} mounted={details.mounted} className="pt-2">
+            <Preview part={part} project={project} />
+          </Collapse>
+          {err && <div className="mt-2"><ErrorNote error={err} /></div>}
         </div>
       </div>
-      {open && <div className="px-3 pt-2"><Preview part={part} project={project} /></div>}
-      {err && <div className="px-3 pt-2"><ErrorNote error={err} /></div>}
-      <div className="flex items-center gap-2 px-3 py-2">
-        <button
-          type="button"
-          onClick={() => setOpen((o) => !o)}
-          aria-expanded={open}
-          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-fg-muted hover:text-fg"
-        >
-          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-          {open ? "Hide details" : "Show details"}
-        </button>
+      <div className="mt-3 flex items-center gap-2 pl-7">
+        <DisclosureButton open={details.open} onClick={details.toggle} className="text-xs">
+          {details.open ? "Hide details" : "Details"}
+        </DisclosureButton>
         <div className="flex-1" />
         <Button size="sm" variant="ghost" loading={busy === "no"} disabled={!!busy} onClick={() => decide(false)}>
-          <X className="size-3.5" /> Deny <Kbd className="ml-0.5">Esc</Kbd>
+          Deny <Kbd className="ml-0.5">Esc</Kbd>
         </Button>
         <Button size="sm" variant="primary" loading={busy === "yes"} disabled={!!busy} onClick={() => decide(true)}>
-          <Check className="size-3.5" /> Approve <Kbd className="ml-0.5 border-accent-fg/50 bg-accent-fg/10 text-accent-fg">Enter</Kbd>
+          Allow <Kbd tone="inverse" className="ml-0.5">Enter</Kbd>
         </Button>
       </div>
     </div>

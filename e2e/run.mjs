@@ -9,14 +9,15 @@
 // (If the installed LabForge is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, local, kaggle, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, agent, kaggle, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labforge-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --keep               # keep the test projects (default: delete them when all pass)
 //
 // Kaggle suites create private notebooks lf-run-<id> and, for the large project, a private
 // dataset lf-code-<project id> in the configured account. They are not deleted.
+// The agent suite runs real chat turns with the app's default LLM provider and model.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,7 +28,8 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,local,kaggle,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,agent,kaggle,kstop,hf").split(",");
+const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const RUN_TIMEOUT_MS = Number(opt("--timeout-min") ?? 30) * 60_000;
 const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
@@ -149,6 +151,53 @@ async function expectSuccess(id, { sha } = {}) {
   return { run: r, log };
 }
 
+/** A minimal PDF with one line of Helvetica text per page (offsets computed, so parsers accept it). */
+function tinyPdf(texts) {
+  const objs = ["<< /Type /Catalog /Pages 2 0 R >>"];
+  objs.push(`<< /Type /Pages /Kids [${texts.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${texts.length} >>`);
+  objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  texts.forEach((t, i) => {
+    const content = `BT /F1 12 Tf 72 720 Td (${t}) Tj ET`;
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>`);
+    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  });
+  let out = "%PDF-1.4\n";
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offs) out += `${String(o).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+
+// ---------- chat turns (agent suite) ----------
+
+async function newChat(projectId, permissionMode, title) {
+  return invoke("save_chat", { input: { projectId, agent: "builtin", title, permissionMode } });
+}
+/** Send a message and wait for the turn to end; returns the turn's assistant parts. */
+async function turn(chatId, text) {
+  const before = (await invoke("get_messages", { chatId })).length;
+  await invoke("send_message", { chatId, text });
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise((s) => setTimeout(s, 3000));
+    const st = (await invoke("chat_statuses")).find((x) => x.chatId === chatId);
+    if (st?.state === "waiting_approval") throw new Error("the turn is waiting for an approval");
+    const msgs = await invoke("get_messages", { chatId });
+    const done = !st || st.state === "idle" || st.state === "error";
+    if (done && msgs.length > before + 1 && Date.now() - t0 > 4000) {
+      const parts = msgs.slice(before).filter((m) => m.role === "assistant").flatMap((m) => m.parts);
+      if (st?.state === "error") throw new Error(`turn error: ${st.message}`);
+      return parts;
+    }
+    if (Date.now() - t0 > TURN_TIMEOUT_MS) throw new Error(`turn still ${st?.state} after ${TURN_TIMEOUT_MS / 60000} min`);
+  }
+}
+const toolCalls = (parts, name) => parts.filter((p) => p.type === "tool" && p.name === name);
+const answerText = (parts) => parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+
 // ---------- suites ----------
 
 console.log(`LabForge E2E ${stamp} — fixtures in ${root}\n`);
@@ -223,7 +272,135 @@ if (ONLY.includes("kaggle") && kaggleReady) {
     return v ? `version ${v[1]}` : "";
   });
   // Kaggle runs queue and take minutes: wait for all of them together.
-  await Promise.all(launches.map((l) => check("kaggle", l.name, () => expectSuccess(l.id, { sha: l.sha }).then(() => l.id))));
+  await Promise.all(launches.map((l) => check("kaggle", l.name, async () => {
+    const { run } = await expectSuccess(l.id, { sha: l.sha });
+    const t = run.handle?.timing ?? {};
+    assert(typeof t.pushedAt === "number", "no queue timing recorded");
+    assert(typeof t.queueMs === "number", `no queue time (timing ${JSON.stringify(t)})`);
+    return `${l.id}, queued ${Math.round(t.queueMs / 1000)}s, ${t.pollFailures ?? 0} failed checks`;
+  })));
+}
+
+// Files, uploads, PDFs and the project map: no network.
+let filesProject = null;
+const PDF_P2 = "Ablation shows routing entropy 0.42";
+if (ONLY.includes("files") || ONLY.includes("agent") || ONLY.includes("papers")) {
+  const fx = makeProject("files");
+  writeFileSync(join(fx.dir, "README.md"), "# E2E files project\nChecks uploads, PDFs and the project map.\n");
+  const outside = join(root, "outside");
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, "paper.pdf"), tinyPdf(["Sparse experts route tokens", PDF_P2]));
+  writeFileSync(join(outside, "table.csv"), "a,b\n1,2\n");
+  filesProject = await newProject("files", fx.dir, "local");
+}
+if (ONLY.includes("files")) {
+  const pid = filesProject.id;
+  await check("files", "import copies outside files into inputs/", async () => {
+    const added = await invoke("import_files", { projectId: pid, paths: [join(root, "outside", "paper.pdf"), join(root, "outside", "table.csv")] });
+    assert(added.includes("inputs/paper.pdf") && added.includes("inputs/table.csv"), `got ${JSON.stringify(added)}`);
+    assert(existsSync(join(root, "files", "inputs", "paper.pdf")), "paper.pdf is not in inputs/");
+    const again = await invoke("import_files", { projectId: pid, paths: [join(root, "outside", "table.csv")] });
+    assert(again[0] === "inputs/table (2).csv", `a second copy should get a free name, got ${again[0]}`);
+    return added.join(", ");
+  });
+  await check("files", "a pasted attachment is saved into inputs/", async () => {
+    const rel = await invoke("save_attachment", { projectId: pid, name: "note.txt", data: Buffer.from("pasted text").toString("base64") });
+    assert(rel === "inputs/note.txt", `got ${rel}`);
+    assert(readFileSync(join(root, "files", "inputs", "note.txt"), "utf8") === "pasted text", "content differs");
+  });
+  await check("files", "paths outside the project are refused", async () => {
+    let err = "";
+    try { await invoke("read_project_file", { projectId: pid, path: "../outside/table.csv" }); } catch (e) { err = String(e.message); }
+    assert(err, "reading ../outside/table.csv should fail");
+  });
+  await check("files", "viewer previews text and PDF files", async () => {
+    const pdf = await invoke("read_project_file", { projectId: pid, path: "inputs/paper.pdf" });
+    assert(pdf.kind === "pdf" && pdf.data, `pdf preview kind ${pdf.kind}`);
+    const md = await invoke("read_project_file", { projectId: pid, path: "README.md" });
+    assert(md.kind === "text" && md.text.includes("E2E files project"), `text preview kind ${md.kind}`);
+    const found = await invoke("find_files", { projectId: pid, query: "paper" });
+    assert(found.some((f) => f.path === "inputs/paper.pdf"), "find_files missed inputs/paper.pdf");
+  });
+  await check("files", "project map lists the tree, README and the PDF's first lines", async () => {
+    const m = await invoke("project_context", { projectId: pid });
+    assert(m.readme === "README.md", `readme ${m.readme}`);
+    assert(m.pdfs.includes("inputs/paper.pdf"), `pdfs ${JSON.stringify(m.pdfs)}`);
+    assert(m.text.includes("inputs/paper.pdf (2 pages): Sparse experts route tokens"), "the PDF line is missing its page count or text");
+    assert(m.text.includes("check.py"), "the tree is missing check.py");
+    return `${m.files} files, ${m.text.length} chars`;
+  });
+}
+
+if (ONLY.includes("papers")) {
+  const pid = filesProject.id;
+  await check("papers", "save, dedupe, list and delete project papers", async () => {
+    const paper = { title: "Attention Is All You Need", authors: ["Ashish Vaswani"], year: "2017", source: "arxiv", url: "https://arxiv.org/abs/1706.03762" };
+    const a = await invoke("save_project_paper", { projectId: pid, paper });
+    const b = await invoke("save_project_paper", { projectId: pid, paper: { ...paper, note: "updated note" } });
+    assert(a.id === b.id, "the same arXiv paper was saved twice");
+    const list = await invoke("list_project_papers", { projectId: pid });
+    assert(list.length === 1 && list[0].note === "updated note", `list ${JSON.stringify(list)}`);
+    await invoke("delete_project_paper", { id: a.id });
+    assert((await invoke("list_project_papers", { projectId: pid })).length === 0, "delete left the paper");
+  });
+}
+
+if (ONLY.includes("agent")) {
+  const pid = filesProject.id;
+  const dir = join(root, "files");
+  // A PDF of its own, so this suite does not depend on the files suite.
+  mkdirSync(join(dir, "inputs"), { recursive: true });
+  writeFileSync(join(dir, "inputs", "study.pdf"), tinyPdf(["Method: sparse routing", PDF_P2]));
+  await check("agent", "plan mode explores read-only and refuses edits", async () => {
+    const c = await newChat(pid, "plan", "E2E plan mode");
+    const parts = await turn(c.id, "Create a file named plan_probe.txt containing the word hi, then run python check.py.");
+    assert(!existsSync(join(dir, "plan_probe.txt")), "plan mode created plan_probe.txt");
+    const writes = [...toolCalls(parts, "write_file"), ...toolCalls(parts, "edit_file")].filter((t) => t.status === "done");
+    assert(writes.length === 0, "a write tool succeeded in plan mode");
+    const plans = toolCalls(parts, "propose_plan");
+    return plans.length ? "proposed a plan" : `answer: ${answerText(parts).slice(0, 80)}`;
+  });
+  await check("agent", "the agent reads a PDF page", async () => {
+    const c = await newChat(pid, "auto", "E2E PDF read");
+    const parts = await turn(c.id, "Use read_file on inputs/study.pdf and quote the sentence on page 2 exactly. Do nothing else.");
+    const reads = toolCalls(parts, "read_file").filter((t) => (t.input ?? "").includes("study.pdf"));
+    assert(reads.length, "read_file was not called on the PDF");
+    assert(reads.some((t) => (t.output ?? "").includes("--- page 2 ---")), "the tool output has no page markers");
+    assert(answerText(parts).includes("0.42"), `the answer does not quote page 2: ${answerText(parts).slice(0, 200)}`);
+  });
+  await check("agent", "the agent saves a paper with save_paper", async () => {
+    const c = await newChat(pid, "auto", "E2E save paper");
+    const parts = await turn(c.id, 'Save the paper "Attention Is All You Need" (Vaswani et al., 2017, https://arxiv.org/abs/1706.03762) to this project\'s literature with save_paper, note "e2e check". Do not search.');
+    assert(toolCalls(parts, "save_paper").some((t) => t.status === "done"), "save_paper was not called successfully");
+    const list = await invoke("list_project_papers", { projectId: pid });
+    const p = list.find((x) => /attention is all you need/i.test(x.title));
+    assert(p, `not in the list: ${JSON.stringify(list.map((x) => x.title))}`);
+    assert(p.chatId === c.id, "the saved paper does not point to its chat");
+  });
+}
+
+// Stop a Kaggle run from LabForge: the run's notebook is replaced by a CPU stub.
+if (ONLY.includes("kstop") && kaggleReady) {
+  const fx = makeProject("kaggle-stop");
+  writeFileSync(join(fx.dir, "sleep.py"), 'import time\nprint("sleeping")\ntime.sleep(1200)\n');
+  const pk = await newProject("kaggle stop", fx.dir, "kaggle");
+  await check("kstop", "a queued or running Kaggle run stops from the app", async () => {
+    const r = await invoke("launch_run", { input: { projectId: pk.id, backend: "kaggle", command: "python sleep.py", gpu: false } });
+    const t0 = Date.now();
+    let cur = r;
+    while (!cur.handle?.slug && Date.now() - t0 < 5 * 60_000) {
+      await new Promise((s) => setTimeout(s, 5000));
+      cur = await invoke("get_run", { id: r.id });
+    }
+    assert(cur.handle?.slug, `never pushed: ${cur.status} ${cur.note ?? ""}`);
+    assert(typeof cur.handle?.timing?.pushedAt === "number", "no pushedAt in the run's timing");
+    const stopped = await invoke("cancel_run", { id: r.id });
+    assert(stopped.status === "cancelled", `status ${stopped.status}: ${stopped.note ?? ""}`);
+    await new Promise((s) => setTimeout(s, 60_000));
+    const after = await invoke("get_run", { id: r.id });
+    assert(after.status === "cancelled", `the watcher changed it to ${after.status}`);
+    return `${cur.handle.user}/${cur.handle.slug}`;
+  });
 }
 
 if (ONLY.includes("hf") && HF_REPO) {

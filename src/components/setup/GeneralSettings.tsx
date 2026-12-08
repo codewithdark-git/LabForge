@@ -1,24 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Bell, FolderOpen, Gauge, Laptop, Loader2, Moon, RotateCcw, ShieldCheck, Sun } from "lucide-react";
+import { FolderOpen } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
-import { Button, Card, ErrorNote, Field, Input, Tabs, Toggle } from "../ui";
+import { Button, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle } from "../ui";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
-import { Section, systemReportCache } from "./common";
+import { RowsSkeleton, TextButton, systemReportCache } from "./common";
 
 type Theme = "system" | "light" | "dark";
-
-const RPM_DEFAULT = 30;
-const RPM_MIN = 1;
-const RPM_MAX = 600;
-
-function readRpm(v: unknown): number {
-  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.trim()) : NaN;
-  return Number.isFinite(n) ? Math.min(RPM_MAX, Math.max(RPM_MIN, Math.round(n))) : RPM_DEFAULT;
-}
 
 /** Desktop notifications on/off (setting "ui.notifications", default on) with a test button. */
 function NotificationsRow({ initial }: { initial: boolean }) {
@@ -59,7 +50,7 @@ function NotificationsRow({ initial }: { initial: boolean }) {
         return;
       }
       sendNotification({ title: "LabForge", body: "Notifications work. You will see one when a run report arrives while LabForge is in the background." });
-      setMsg("Sent. If nothing appeared, check Focus assist / Do not disturb in Windows.");
+      setMsg("Sent. If nothing appeared, check Do not disturb in Windows.");
     } catch (e) {
       setError(`Could not send a test notification: ${errText(e)}`);
     } finally {
@@ -68,99 +59,19 @@ function NotificationsRow({ initial }: { initial: boolean }) {
   };
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex min-w-0 gap-3">
-          <Bell className="mt-0.5 size-4 shrink-0 text-fg-muted" aria-hidden />
-          <div className="min-w-0">
-            <div className="text-sm text-fg">Desktop notifications</div>
-            <div className="text-xs text-fg-muted">
-              While LabForge is in the background: a run report arrived in a chat, an agent is waiting for your approval, or a run failed.
-            </div>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={() => void test()} loading={testing} disabled={!on}>Send test</Button>
-          <Toggle checked={on} onChange={(v) => void change(v)} label="Desktop notifications" />
-        </div>
-      </div>
-      {msg && <p className="pl-7 text-xs text-fg-muted">{msg}</p>}
-      {error && <div className="pl-7"><ErrorNote error={error} /></div>}
-    </div>
-  );
-}
-
-/** Shared LLM request rate (setting "llm.rpm", 1–600, default 30). */
-function RpmRow({ initial }: { initial: number }) {
-  const [saved, setSaved] = useState(initial);
-  const [text, setText] = useState(String(initial));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-
-  const parsed = Number(text.trim());
-  const valid = text.trim() !== "" && Number.isInteger(parsed) && parsed >= RPM_MIN && parsed <= RPM_MAX;
-
-  const save = async (value: number) => {
-    setBusy(true);
-    setError(null);
-    setMsg(null);
-    try {
-      await api.setSetting("llm.rpm", value);
-      setSaved(value);
-      setText(String(value));
-      setMsg("Saved. Applies to the next request.");
-    } catch (e) {
-      setError(`Could not save the request rate: ${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <form
-      className="space-y-2"
-      onSubmit={(e: FormEvent) => { e.preventDefault(); if (valid && parsed !== saved) void save(parsed); }}
+    <SettingRow
+      label="Desktop notifications"
+      description="When LabForge is in the background: a run report arrives, an agent needs approval, or a run fails."
+      below={(msg || error) && (
+        <>
+          {msg && <p className="animate-lf-fade text-xs text-fg-muted">{msg}</p>}
+          <ErrorNote error={error} />
+        </>
+      )}
     >
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex min-w-0 gap-3">
-          <Gauge className="mt-0.5 size-4 shrink-0 text-fg-muted" aria-hidden />
-          <div className="min-w-0">
-            <label htmlFor="lf-rpm" className="text-sm text-fg">LLM requests per minute</label>
-            <div id="lf-rpm-help" className="text-xs text-fg-muted">
-              One limit shared by every chat and background report. NVIDIA NIM's free tier allows about 40 requests per minute, so the
-              default of 30 leaves headroom. Raise it for paid or local endpoints. When a provider still answers 429, LabForge waits and retries.
-            </div>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Input
-            id="lf-rpm"
-            type="number"
-            inputMode="numeric"
-            min={RPM_MIN}
-            max={RPM_MAX}
-            step={1}
-            value={text}
-            onChange={(e) => { setText(e.target.value); setMsg(null); }}
-            aria-describedby="lf-rpm-help"
-            aria-invalid={!valid}
-            className={`tabular w-20 text-right ${valid ? "" : "border-danger/60"}`}
-          />
-          <Button type="submit" size="sm" variant="primary" loading={busy} disabled={!valid || parsed === saved}>Save</Button>
-        </div>
-      </div>
-      <div className="flex items-center gap-2 pl-7 text-xs">
-        {!valid && <span className="text-danger">Enter a whole number from {RPM_MIN} to {RPM_MAX}.</span>}
-        {valid && msg && <span className="text-fg-muted">{msg}</span>}
-        {saved !== RPM_DEFAULT && (
-          <button type="button" className="text-accent hover:underline" onClick={() => void save(RPM_DEFAULT)} disabled={busy}>
-            Reset to {RPM_DEFAULT}
-          </button>
-        )}
-      </div>
-      <ErrorNote error={error} />
-    </form>
+      <Button size="sm" variant="secondary" onClick={() => void test()} loading={testing} disabled={!on}>Send a test</Button>
+      <Toggle checked={on} onChange={(v) => void change(v)} label="Desktop notifications" />
+    </SettingRow>
   );
 }
 
@@ -169,7 +80,7 @@ export function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
-/** App-wide basics: theme, notifications, request rate, Python interpreter, system check, setup wizard, privacy. */
+/** App-wide basics: theme, notifications, Python interpreter, system check, setup wizard, privacy. */
 export default function GeneralSettings() {
   const setView = useApp((s) => s.setView);
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
@@ -224,7 +135,7 @@ export default function GeneralSettings() {
       await api.setSetting("python.path", v || null);
       setPyPath(v);
       setPySaved(v);
-      setPyMsg(v ? "Saved. Re-checking with this interpreter…" : "Cleared. LabForge will auto-detect Python.");
+      setPyMsg(v ? "Saved. Checking this PC again with this interpreter." : "Cleared. LabForge will auto-detect Python.");
       systemReportCache.clear();
       setCheckKey((k) => k + 1);
     } catch (e) {
@@ -269,98 +180,94 @@ export default function GeneralSettings() {
       </div>
     );
   }
-  if (!settings) {
-    return <div className="flex items-center gap-2 py-8 text-xs text-fg-muted"><Loader2 className="size-4 animate-spin" /> Loading settings…</div>;
-  }
+  if (!settings) return <RowsSkeleton rows={4} />;
+
+  const pyDirty = pyPath.trim() !== pySaved;
 
   return (
     <div className="space-y-8">
-      <Section title="Appearance">
-        <Card>
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-sm text-fg">Theme</div>
-              <div className="text-xs text-fg-muted">System follows the Windows light/dark setting.</div>
-            </div>
-            <Tabs<Theme>
-              value={theme}
-              onChange={(t) => void changeTheme(t)}
-              items={[
-                { id: "system", label: <span className="flex items-center gap-1.5"><Laptop className="size-3.5" /> System</span> },
-                { id: "light", label: <span className="flex items-center gap-1.5"><Sun className="size-3.5" /> Light</span> },
-                { id: "dark", label: <span className="flex items-center gap-1.5"><Moon className="size-3.5" /> Dark</span> },
-              ]}
-            />
-          </div>
-          {themeError && <div className="mt-3"><ErrorNote error={themeError} /></div>}
-        </Card>
-      </Section>
+      <SettingGroup title="Appearance">
+        <SettingRow
+          label="Theme"
+          labelId="lf-theme-label"
+          description="System follows the Windows light or dark setting."
+          below={themeError && <ErrorNote error={themeError} />}
+        >
+          <Segmented<Theme>
+            value={theme}
+            onChange={(t) => void changeTheme(t)}
+            labelledBy="lf-theme-label"
+            items={[
+              { id: "system", label: "System" },
+              { id: "light", label: "Light" },
+              { id: "dark", label: "Dark" },
+            ]}
+          />
+        </SettingRow>
+      </SettingGroup>
 
-      <Section title="Notifications and requests" description="How LabForge tells you about background work, and how often it may call your model provider.">
-        <Card className="space-y-4">
-          <NotificationsRow initial={settings["ui.notifications"] !== false} />
-          <div className="border-t border-border" />
-          <RpmRow initial={readRpm(settings["llm.rpm"])} />
-        </Card>
-      </Section>
+      <SettingGroup title="Notifications">
+        <NotificationsRow initial={settings["ui.notifications"] !== false} />
+      </SettingGroup>
 
-      <Section title="This PC" description="The Python used for runs on this PC, and what LabForge found here.">
-        <Card>
-          <form
-            className="space-y-2"
-            onSubmit={(e: FormEvent) => { e.preventDefault(); void savePython(pyPath); }}
-          >
-            <Field label="Python interpreter" hint="Leave blank to auto-detect (python on PATH, then py -3). A venv or conda python.exe works too.">
-              <div className="flex gap-2">
-                <Input
-                  value={pyPath}
-                  onChange={(e) => { setPyPath(e.target.value); setPyMsg(null); }}
-                  placeholder="Auto-detect"
-                  className="font-mono text-xs"
-                  spellCheck={false}
-                />
-                <Button type="button" onClick={() => void browse()} aria-label="Browse for python.exe"><FolderOpen className="size-3.5" /> Browse</Button>
-              </div>
-            </Field>
-            <div className="flex items-center gap-2">
-              <Button type="submit" size="sm" variant="primary" loading={pyBusy} disabled={pyPath.trim() === pySaved}>Save</Button>
-              {pySaved && (
-                <Button type="button" size="sm" variant="ghost" onClick={() => void savePython("")} disabled={pyBusy}>Use auto-detect</Button>
-              )}
-              {pyMsg && <span className="text-xs text-fg-muted">{pyMsg}</span>}
-            </div>
-            <ErrorNote error={pyError} />
-          </form>
-        </Card>
-        <SystemCheck key={checkKey} />
-      </Section>
-
-      <Section title="Setup wizard" description="Walk through the setup steps again. Nothing you configured is lost.">
-        <div className="flex items-center gap-3">
-          <Button onClick={() => void rerunWizard()} loading={wizardBusy}>
-            {!wizardBusy && <RotateCcw className="size-3.5" />} Run setup wizard again
-          </Button>
-          <ErrorNote error={wizardError} />
+      <SettingGroup title="This PC">
+        <form onSubmit={(e: FormEvent) => { e.preventDefault(); void savePython(pyPath); }}>
+          <SettingRow
+            label="Python interpreter"
+            htmlFor="lf-python"
+            description="Blank auto-detects python on PATH, then py -3. A venv or conda python.exe works too."
+            below={
+              <>
+                <div className="flex gap-2">
+                  <Input
+                    id="lf-python"
+                    value={pyPath}
+                    onChange={(e) => { setPyPath(e.target.value); setPyMsg(null); }}
+                    placeholder="Auto-detect"
+                    className="font-mono text-xs"
+                    spellCheck={false}
+                  />
+                  <Button type="button" onClick={() => void browse()} aria-label="Browse for python.exe"><FolderOpen className="size-3.5" /> Browse</Button>
+                  {pyDirty && <Button type="submit" loading={pyBusy}>Save</Button>}
+                </div>
+                {(pyMsg || (pySaved && !pyDirty)) && (
+                  <div className="flex items-center gap-3 text-xs">
+                    {pyMsg && <span className="animate-lf-fade text-fg-muted">{pyMsg}</span>}
+                    {pySaved && !pyDirty && <TextButton onClick={() => void savePython("")} disabled={pyBusy}>Use auto-detect</TextButton>}
+                  </div>
+                )}
+                <ErrorNote error={pyError} />
+              </>
+            }
+          />
+        </form>
+        <div className="mt-2">
+          <SystemCheck key={checkKey} />
         </div>
-      </Section>
+      </SettingGroup>
 
-      <Section title="Data & privacy">
-        <Card>
-          <div className="flex gap-3">
-            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-good" />
-            <ul className="list-disc space-y-1 pl-4 text-xs text-fg-muted">
-              <li>LabForge has no server and no telemetry. Projects, chats, runs and settings live in a local SQLite database in your app data folder.</li>
-              <li>API keys{GOOGLE_ENABLED ? ", Kaggle keys and Google tokens are" : " and Kaggle keys are"} stored in Windows Credential Manager, never in the database or plain files.</li>
-              <li>
-                Data leaves this PC only when you use a service: prompts go to the model provider you chose,
-                {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
-                {" "}and literature search queries arXiv.
-              </li>
-              {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: LabForge can see only the files it created in your Drive.</li>}
-            </ul>
-          </div>
-        </Card>
-      </Section>
+      <SettingGroup title="Setup">
+        <SettingRow
+          label="Setup wizard"
+          description="Walk through the setup steps again. Nothing you configured is lost."
+          below={wizardError && <ErrorNote error={wizardError} />}
+        >
+          <Button size="sm" onClick={() => void rerunWizard()} loading={wizardBusy}>Run again</Button>
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup title="Data and privacy">
+        <ul className="space-y-2 py-1 text-xs leading-relaxed text-fg-muted">
+          <li>No server and no telemetry. Projects, chats, runs and settings live in a local SQLite database in your app data folder.</li>
+          <li>API keys{GOOGLE_ENABLED ? ", Kaggle keys and Google tokens are" : " and Kaggle keys are"} stored in Windows Credential Manager, never in the database or in plain files.</li>
+          <li>
+            Data leaves this PC only when you use a service: prompts go to the model provider you chose,
+            {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
+            {" "}and literature search queries arXiv.
+          </li>
+          {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: LabForge sees only the files it created in your Drive.</li>}
+        </ul>
+      </SettingGroup>
     </div>
   );
 }

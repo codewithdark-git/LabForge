@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import clsx from "clsx";
+// First run: a short, skippable setup in one centered column. Each step embeds the same setup
+// component Settings uses, so nothing configured here is special.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { TriangleAlert, ArrowLeft, Lock } from "lucide-react";
 import {
-  ArrowLeft, ArrowRight, Bot, Check, Circle, Cloud, Cpu, FlaskConical, KeyRound, Lock, Rocket, Server, ShieldCheck, Sparkles,
-} from "lucide-react";
-import {
-  api, errText, AGENT_LABELS,
+  api, errText,
   type AgentInfo, type GoogleStatus, type KaggleStatus, type Provider, type SystemReport,
 } from "../lib/api";
-import { Button, ErrorNote } from "../components/ui";
+import { agentLabel } from "../lib/labels";
+import { Button, ErrorNote, Kbd, MissingProviderNotice, Notice, Tooltip, cn, FOCUS_RING } from "../components/ui";
+import Brand from "../components/Brand";
 import SystemCheck from "../components/setup/SystemCheck";
 import GoogleSetup from "../components/setup/GoogleSetup";
 import ComputeSetup from "../components/setup/ComputeSetup";
@@ -20,14 +21,15 @@ import { GOOGLE_ENABLED, LOCAL_AGENTS_ENABLED } from "../lib/features";
 
 type StepId = "welcome" | "system" | "google" | "compute" | "providers" | "agents" | "finish";
 
-const ALL_STEPS: { id: StepId; label: string; title: string; subtitle: string; optional?: boolean }[] = [
-  { id: "welcome", label: "Welcome", title: "Welcome to LabForge", subtitle: "A local workspace for research agents." },
-  { id: "system", label: "System check", title: "System check", subtitle: "What this PC has for running experiments and agents." },
-  { id: "google", label: "Google", title: "Google sign-in", subtitle: "Optional. Needed only for Colab runs.", optional: true },
-  { id: "compute", label: "Compute", title: "Compute", subtitle: GOOGLE_ENABLED ? "Where experiments run: this PC, Kaggle, or Google Colab." : "Where experiments run: this PC or Kaggle." },
-  { id: "providers", label: "LLM providers", title: "LLM providers", subtitle: "Models for the built-in LabForge Agent." },
-  { id: "agents", label: "Local agents", title: "Local agents", subtitle: "Use Claude Code, Codex, Pi or OpenCode from LabForge." },
-  { id: "finish", label: "Finish", title: "You’re set", subtitle: "Here is what’s ready. You can change anything later in Settings." },
+// Subtitles only where they prevent a mistake; titles carry the rest.
+const ALL_STEPS: { id: StepId; label: string; title: string; subtitle?: string; optional?: boolean }[] = [
+  { id: "welcome", label: "Welcome", title: "Set up LabForge", subtitle: "A few minutes. Every step can be skipped and finished later in Settings." },
+  { id: "system", label: "This PC", title: "Check this PC" },
+  { id: "google", label: "Google", title: "Google sign-in", subtitle: "Only Colab runs need it.", optional: true },
+  { id: "compute", label: "Compute", title: "Choose where runs go" },
+  { id: "providers", label: "Model providers", title: "Add a model provider", subtitle: "The agent needs one to answer. NVIDIA NIM has a free tier." },
+  { id: "agents", label: "Local agents", title: "Local agents", subtitle: "Claude Code, Codex, Pi or OpenCode, when installed on this PC." },
+  { id: "finish", label: "Ready", title: "Ready to start" },
 ];
 const STEPS = ALL_STEPS.filter((s) => (LOCAL_AGENTS_ENABLED || s.id !== "agents") && (GOOGLE_ENABLED || s.id !== "google"));
 
@@ -82,6 +84,8 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
 
   const status = stepStatus(snap, visited);
   const anyAgent = !!(snap.providers?.some(providerUsable) || (LOCAL_AGENTS_ENABLED && snap.agents?.some(agentUsable)));
+  const isFinish = current.id === "finish";
+  const isWelcome = current.id === "welcome";
 
   const finish = async () => {
     setFinishing(true);
@@ -95,87 +99,62 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
   };
 
   return (
-    <div className="flex h-full bg-bg text-fg">
-      <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-surface">
-        <div className="flex items-center gap-2 px-5 pb-5 pt-5">
-          <div className="flex size-7 items-center justify-center rounded-md bg-accent text-accent-fg">
-            <Sparkles className="size-4" />
-          </div>
-          <div>
-            <div className="text-sm font-semibold leading-tight">LabForge</div>
-            <div className="text-[10px] text-fg-subtle">Setup</div>
-          </div>
-        </div>
-        <nav className="flex-1 space-y-0.5 px-3" aria-label="Setup steps">
-          {STEPS.map((s, i) => {
-            const st = status[s.id];
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => go(i)}
-                aria-current={i === step ? "step" : undefined}
-                className={clsx(
-                  "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
-                  i === step ? "bg-surface-2 font-medium text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg",
+    <div className="flex h-full bg-chrome p-2 text-fg">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
+        <Brand className="h-12 shrink-0 px-5" />
+        <div ref={mainRef} className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-[680px] px-8 pb-10 pt-[7vh]">
+            <StepDots current={step} status={status} onGo={go} />
+
+            <div key={current.id} className="animate-lf-rise">
+              <h1 className="mt-6 font-display text-[22px] font-semibold leading-tight text-fg">{current.title}</h1>
+              {current.subtitle && <p className="mt-1 text-[13px] leading-snug text-fg-muted">{current.subtitle}</p>}
+
+              <div className="mt-8">
+                {current.id === "welcome" && <Welcome />}
+                {current.id === "system" && <SystemCheck onReport={(report) => patch({ report })} />}
+                {current.id === "google" && <GoogleSetup onChange={(google) => patch({ google })} />}
+                {current.id === "compute" && (
+                  <ComputeSetup onGoToGoogle={() => go(STEPS.findIndex((s) => s.id === "google"))} onChange={refreshLight} />
                 )}
-              >
-                <RailMark index={i} state={st} active={i === step} />
-                <span className="flex-1 truncate">{s.label}</span>
-                {s.optional && <span className="text-[10px] text-fg-subtle">optional</span>}
-              </button>
-            );
-          })}
-        </nav>
-        <div className="space-y-1 px-5 py-4 text-[10px] text-fg-subtle">
-          <div className="flex items-center gap-1.5"><Lock className="size-3" /> Everything stays on this PC</div>
-          <div>Alt+← / Alt+→ to move between steps</div>
-        </div>
-      </aside>
+                {current.id === "providers" && <ProvidersSetup onChange={(providers) => patch({ providers })} />}
+                {current.id === "agents" && <AgentsSetup onChange={(agents) => patch({ agents })} />}
+                {isFinish && <Finish snap={snap} anyAgent={anyAgent} onJump={(id) => go(STEPS.findIndex((s) => s.id === id))} />}
+              </div>
+            </div>
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="border-b border-border px-8 py-5">
-          <div className="text-[11px] font-medium uppercase tracking-wide text-fg-subtle">Step {step + 1} of {STEPS.length}</div>
-          <h1 className="mt-1 text-lg font-semibold text-fg">{current.title}</h1>
-          <p className="mt-0.5 text-xs text-fg-muted">{current.subtitle}</p>
-        </header>
-
-        <div ref={mainRef} className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-3xl px-8 py-6">
-            {current.id === "welcome" && <Welcome />}
-            {current.id === "system" && <SystemCheck onReport={(report) => patch({ report })} />}
-            {current.id === "google" && <GoogleSetup onChange={(google) => patch({ google })} />}
-            {current.id === "compute" && (
-              <ComputeSetup onGoToGoogle={() => go(STEPS.findIndex((s) => s.id === "google"))} onChange={refreshLight} />
-            )}
-            {current.id === "providers" && <ProvidersSetup onChange={(providers) => patch({ providers })} />}
-            {current.id === "agents" && <AgentsSetup onChange={(agents) => patch({ agents })} />}
-            {current.id === "finish" && <Finish snap={snap} anyAgent={anyAgent} onJump={(id) => go(STEPS.findIndex((s) => s.id === id))} />}
+            {/* Actions sit right under the step, so short steps keep them close. */}
+            <footer className="mt-10">
+              {finishError && <div className="mb-3"><ErrorNote error={finishError} /></div>}
+              <div className="flex items-center gap-2">
+                {step > 0 ? (
+                  <Button variant="ghost" onClick={() => go(step - 1)} className="-ml-3">
+                    <ArrowLeft className="size-3.5" aria-hidden /> Back
+                  </Button>
+                ) : (
+                  <span className="flex items-center gap-1.5 text-xs text-fg-subtle">
+                    <Kbd>Alt</Kbd><Kbd>←</Kbd><Kbd>→</Kbd> move between steps
+                  </span>
+                )}
+                <div className="flex-1" />
+                {isFinish ? (
+                  <Button variant="primary" onClick={() => void finish()} loading={finishing} autoFocus>Open LabForge</Button>
+                ) : (
+                  <>
+                    {!isWelcome && (
+                      <Tooltip content="Set it up later in Settings">
+                        <Button variant="ghost" onClick={() => go(step + 1)}>Skip</Button>
+                      </Tooltip>
+                    )}
+                    <Button variant="primary" onClick={() => go(step + 1)} autoFocus={isWelcome}>
+                      {isWelcome ? "Start setup" : "Continue"}
+                    </Button>
+                  </>
+                )}
+              </div>
+            </footer>
           </div>
         </div>
-
-        <footer className="flex items-center gap-2 border-t border-border bg-surface px-8 py-3">
-          <Button variant="ghost" onClick={() => go(step - 1)} disabled={step === 0}>
-            <ArrowLeft className="size-3.5" /> Back
-          </Button>
-          <div className="flex-1">{finishError && <ErrorNote error={finishError} />}</div>
-          {current.id === "finish" ? (
-            <Button variant="primary" onClick={() => void finish()} loading={finishing} autoFocus>
-              {!finishing && <Rocket className="size-3.5" />} Open LabForge
-            </Button>
-          ) : (
-            <>
-              {current.id !== "welcome" && (
-                <Button variant="ghost" onClick={() => go(step + 1)} title="Skip this step; you can set it up later in Settings">
-                  Skip
-                </Button>
-              )}
-              <Button variant="primary" onClick={() => go(step + 1)} autoFocus={current.id === "welcome"}>
-                {current.id === "welcome" ? "Get started" : "Next"} <ArrowRight className="size-3.5" />
-              </Button>
-            </>
-          )}
-        </footer>
       </div>
     </div>
   );
@@ -201,63 +180,77 @@ function stepStatus(s: Snapshot, visited: Set<StepId>): Record<StepId, RailState
   };
 }
 
-function RailMark({ index, state, active }: { index: number; state: RailState; active: boolean }) {
-  if (state === "ok") {
-    return (
-      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-good/15 text-good" aria-label="done">
-        <Check className="size-3" />
-      </span>
-    );
-  }
-  if (state === "warn" || state === "bad") {
-    return <span className="flex size-5 shrink-0 items-center justify-center"><StatusIcon state={state} className="size-4" /></span>;
-  }
+const STATE_WORD: Record<RailState, string> = { ok: "done", warn: "needs attention", bad: "missing", loading: "checking", todo: "not visited" };
+
+/** Step indicator: one dot per step, the current one stretched; warn-coloured when a visited step needs attention. */
+function StepDots({ current, status, onGo }: { current: number; status: Record<StepId, RailState>; onGo: (i: number) => void }) {
   return (
-    <span
-      className={clsx(
-        "flex size-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-semibold",
-        active ? "border-accent text-accent" : "border-border text-fg-subtle",
-      )}
-    >
-      {index + 1}
-    </span>
+    <nav aria-label="Setup steps" className="flex items-center gap-3">
+      <ol className="-ml-1.5 flex items-center">
+        {STEPS.map((s, i) => {
+          const st = status[s.id];
+          const active = i === current;
+          return (
+            <li key={s.id}>
+              <Tooltip content={s.label} side="bottom">
+                <button
+                  type="button"
+                  onClick={() => onGo(i)}
+                  aria-current={active ? "step" : undefined}
+                  aria-label={`Step ${i + 1}: ${s.label}${s.optional ? " (optional)" : ""}, ${STATE_WORD[st]}`}
+                  className={`group flex h-6 items-center rounded-full px-1.5 ${FOCUS_RING}`}
+                >
+                  <span
+                    className={cn(
+                      "block h-1.5 rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)]",
+                      active ? "w-5 bg-fg" : "w-1.5",
+                      !active && (st === "warn" || st === "bad" ? "bg-warn group-hover:opacity-70" : st === "ok" ? "bg-fg-muted group-hover:bg-fg" : "bg-surface-3 group-hover:bg-fg-subtle"),
+                    )}
+                  />
+                </button>
+              </Tooltip>
+            </li>
+          );
+        })}
+      </ol>
+      <span className="tabular text-xs text-fg-subtle">
+        Step {current + 1} of {STEPS.length}
+        <span> · {STEPS[current].label}{STEPS[current].optional ? " (optional)" : ""}</span>
+      </span>
+    </nav>
   );
 }
 
 // ---------- welcome ----------
 
 function Welcome() {
-  const items: { icon: ReactNode; title: string; text: string }[] = [
-    { icon: <Bot className="size-4" />, title: "Chat with research agents", text: LOCAL_AGENTS_ENABLED ? "The built-in LabForge Agent (any OpenAI-compatible model) or Claude Code, Codex, Pi and OpenCode, working in your project folder." : "The built-in LabForge Agent, powered by any OpenAI-compatible model (NVIDIA NIM, OpenRouter, Groq, Ollama…), working in your project folder." },
-    { icon: <FlaskConical className="size-4" />, title: "Run experiments as immutable runs", text: "Every run is a snapshot with its own log and metrics. Scripts print ::lf:: {\"loss\": 1.2} lines and LabForge charts them." },
-    { icon: <Cpu className="size-4" />, title: "Compute where you have it", text: GOOGLE_ENABLED ? "Your local NVIDIA GPU, free Kaggle GPUs, or Google Colab through your own Drive." : "Your local NVIDIA GPU or free Kaggle GPUs (T4/P100)." },
-    { icon: <Server className="size-4" />, title: "Close the loop", text: "Results flow back to the agent, which plans the next experiment and grounds ideas in arXiv papers." },
-  ];
+  const items = STEPS.filter((s) => s.id !== "welcome" && s.id !== "finish");
+  const what: Partial<Record<StepId, string>> = {
+    system: "Python, Git and GPU on this PC",
+    google: "Google Drive for Colab runs",
+    compute: "Where experiments run",
+    providers: "A model provider for the agent",
+    agents: "Claude Code, Codex and other CLIs",
+  };
   return (
-    <div className="space-y-6">
-      <p className="text-sm leading-relaxed text-fg-muted">
-        LabForge is an open-source (MIT) desktop workspace where AI agents help you read papers, write code and run experiments. Setup takes
-        a few minutes, and every step can be skipped and finished later in Settings.
-      </p>
-      <div className="grid grid-cols-2 gap-3">
-        {items.map((it) => (
-          <div key={it.title} className="rounded-lg border border-border bg-surface p-4">
-            <div className="mb-2 flex size-7 items-center justify-center rounded-md bg-accent/10 text-accent">{it.icon}</div>
-            <div className="text-sm font-medium text-fg">{it.title}</div>
-            <p className="mt-1 text-xs leading-relaxed text-fg-muted">{it.text}</p>
-          </div>
+    <div className="space-y-8">
+      <ol className="space-y-0.5">
+        {items.map((s, i) => (
+          <li key={s.id} className="flex h-9 items-center gap-3 text-[13px]">
+            <span className="tabular w-4 text-right text-xs text-fg-subtle">{i + 1}</span>
+            <span className="w-32 shrink-0 truncate font-medium text-fg">{s.label}</span>
+            <span className="min-w-0 flex-1 truncate text-fg-muted">{what[s.id]}</span>
+            {s.optional && <span className="shrink-0 text-xs text-fg-subtle">Optional</span>}
+          </li>
         ))}
-      </div>
-      <div className="flex gap-3 rounded-lg border border-good/30 bg-good/5 p-4">
-        <ShieldCheck className="mt-0.5 size-5 shrink-0 text-good" />
-        <div className="space-y-1 text-xs text-fg-muted">
-          <div className="text-sm font-medium text-fg">Private by design</div>
-          <p>
-            There is no LabForge server or account and no telemetry. Projects, chats and runs stay in a local database; keys and tokens go to
-            Windows Credential Manager. Data leaves this PC only when you use a service you configure, such as your LLM provider or Kaggle.
-          </p>
-        </div>
-      </div>
+      </ol>
+      <p className="flex gap-2.5 text-xs leading-relaxed text-fg-muted">
+        <Lock className="mt-0.5 size-3.5 shrink-0 text-fg-subtle" aria-hidden />
+        <span>
+          There is no LabForge account, server or telemetry. Projects, chats and runs stay in a local database, and keys go to Windows
+          Credential Manager. Data leaves this PC only for services you set up, such as your model provider or Kaggle.
+        </span>
+      </p>
     </div>
   );
 }
@@ -271,81 +264,78 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
   const usableAgents = snap.agents?.filter(agentUsable) ?? [];
   const installedOff = snap.agents?.filter((a) => a.installed && !a.enabled) ?? [];
 
-  const allRows: { icon: ReactNode; label: string; state: CheckState; text: ReactNode; step: StepId }[] = [
+  const allRows: { label: string; state: CheckState; text: string; step: StepId }[] = [
     {
-      icon: <Cpu className="size-4" />, label: "This PC", step: "system",
+      label: "This PC", step: "system",
       state: !r ? "loading" : !r.python.found ? "bad" : gpu!.state,
-      text: !r ? "Checking…" : !r.python.found ? "Python not found: local runs need Python 3.10+" : gpu!.text,
+      text: !r ? "Checking" : !r.python.found ? "Python not found. Local runs need Python 3.10 or later." : gpu!.text,
     },
     {
-      icon: <Server className="size-4" />, label: "Kaggle", step: "compute",
+      label: "Kaggle", step: "compute",
       state: !snap.kaggle ? "loading" : snap.kaggle.configured ? (snap.kaggle.cliInstalled ? "ok" : "warn") : "warn",
-      text: !snap.kaggle ? "Checking…" : snap.kaggle.configured
+      text: !snap.kaggle ? "Checking" : snap.kaggle.configured
         ? `Connected as ${snap.kaggle.username}${snap.kaggle.cliInstalled ? "" : " · Kaggle CLI not installed"}`
         : "Not connected (optional)",
     },
     {
-      icon: <Cloud className="size-4" />, label: "Google / Colab", step: "google",
+      label: "Google", step: "google",
       state: !snap.google ? "loading" : snap.google.signedIn ? "ok" : "warn",
-      text: !snap.google ? "Checking…" : snap.google.signedIn ? `Signed in as ${snap.google.email}` : "Not signed in (optional, needed for Colab)",
+      text: !snap.google ? "Checking" : snap.google.signedIn ? `Signed in as ${snap.google.email}` : "Not signed in (optional, for Colab)",
     },
     {
-      icon: <KeyRound className="size-4" />, label: "LLM providers", step: "providers",
+      label: "Model providers", step: "providers",
       state: !snap.providers ? "loading" : usableProviders.length ? "ok" : "warn",
-      text: !snap.providers ? "Checking…" : usableProviders.length
-        ? `${usableProviders.map((p) => p.name).join(", ")}: LabForge Agent ready`
-        : "None configured: the built-in LabForge Agent needs one",
+      text: !snap.providers ? "Checking" : usableProviders.length
+        ? usableProviders.map((p) => p.name).join(", ")
+        : "None yet. The agent needs one to answer.",
     },
     {
-      icon: <Bot className="size-4" />, label: "Local agents", step: "agents",
+      label: "Local agents", step: "agents",
       state: !snap.agents ? "loading" : usableAgents.length ? "ok" : "warn",
-      text: !snap.agents ? "Detecting…" : usableAgents.length
-        ? `${usableAgents.map((a) => AGENT_LABELS[a.id]).join(", ")} enabled`
+      text: !snap.agents ? "Detecting" : usableAgents.length
+        ? `${usableAgents.map((a) => agentLabel(a.id)).join(", ")} enabled`
         : installedOff.length
-          ? `${installedOff.map((a) => AGENT_LABELS[a.id]).join(", ")} installed but not enabled`
+          ? `${installedOff.map((a) => agentLabel(a.id)).join(", ")} installed but not enabled`
           : "None installed or enabled",
     },
   ];
-  const rows = allRows.filter((r) => (LOCAL_AGENTS_ENABLED || r.step !== "agents") && (GOOGLE_ENABLED || r.step !== "google"));
+  const rows = allRows.filter((row) => (LOCAL_AGENTS_ENABLED || row.step !== "agents") && (GOOGLE_ENABLED || row.step !== "google"));
 
   return (
-    <div className="space-y-4">
-      {!anyAgent && (snap.providers || snap.agents) && (
-        <div className="flex gap-3 rounded-lg border border-warn/30 bg-warn/10 p-4">
-          <StatusIcon state="warn" className="mt-0.5" />
-          <div className="space-y-2 text-xs text-fg-muted">
-            <div className="text-sm font-medium text-fg">No agent is usable yet</div>
-            <p>
-              {LOCAL_AGENTS_ENABLED
-                ? "You can open LabForge now, but chats need either an LLM provider for the built-in LabForge Agent or an installed and enabled local agent CLI."
-                : "You can open LabForge now, but chats need an LLM provider for the built-in LabForge Agent."}
-            </p>
-            <div className="flex gap-2">
-              <Button size="sm" onClick={() => onJump("providers")}>Add a provider</Button>
-              {LOCAL_AGENTS_ENABLED && <Button size="sm" variant="ghost" onClick={() => onJump("agents")}>Enable a local agent</Button>}
-            </div>
-          </div>
-        </div>
+    <div className="space-y-6">
+      {/* The same missing-provider note as on Home. */}
+      {!anyAgent && (snap.providers || snap.agents) && !LOCAL_AGENTS_ENABLED && (
+        <MissingProviderNotice onAdd={() => onJump("providers")} />
       )}
-      <div className="divide-y divide-border rounded-lg border border-border bg-surface">
+      {!anyAgent && (snap.providers || snap.agents) && LOCAL_AGENTS_ENABLED && (
+        <Notice tone="warn" role="status" icon={<TriangleAlert />}>
+          <div className="font-medium">No agent can chat yet</div>
+          <p className="mt-0.5 text-fg-muted">
+            You can open LabForge now, but chats need a model provider for the agent, or an installed and enabled local agent.
+          </p>
+          <div className="mt-2 flex gap-2">
+            <Button size="sm" onClick={() => onJump("providers")}>Add provider</Button>
+            <Button size="sm" variant="ghost" onClick={() => onJump("agents")}>Enable a local agent</Button>
+          </div>
+        </Notice>
+      )}
+      <ul className="-mx-3">
         {rows.map((row) => (
-          <button
-            key={row.label}
-            type="button"
-            onClick={() => onJump(row.step)}
-            className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-surface-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-          >
-            <span className="text-fg-subtle">{row.icon}</span>
-            <span className="w-32 shrink-0 text-sm font-medium text-fg">{row.label}</span>
-            <span className="min-w-0 flex-1 truncate text-xs text-fg-muted">{row.text}</span>
-            <StatusIcon state={row.state} />
-          </button>
+          <li key={row.label}>
+            <button
+              type="button"
+              onClick={() => onJump(row.step)}
+              title={`Go to ${row.label}`}
+              className="lf-row flex h-11 w-full items-center gap-3 rounded-lg px-3 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+            >
+              <StatusIcon state={row.state} className="size-3.5" />
+              <span className="w-32 shrink-0 truncate text-[13px] font-medium text-fg">{row.label}</span>
+              <span className="min-w-0 flex-1 truncate text-xs text-fg-muted" title={row.text}>{row.text}</span>
+            </button>
+          </li>
         ))}
-      </div>
-      <p className="flex items-center gap-1.5 text-xs text-fg-subtle">
-        <Circle className="size-2.5" /> Next: create a project (a folder with your code) and start a chat. Everything here is in Settings
-        later.
-      </p>
+      </ul>
+      <p className="text-xs text-fg-subtle">Next, add a project folder and start a chat.</p>
     </div>
   );
 }

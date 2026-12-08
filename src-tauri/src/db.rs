@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS lessons(
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
+CREATE TABLE IF NOT EXISTS papers(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, title TEXT NOT NULL, authors_json TEXT DEFAULT '[]', year TEXT, source TEXT, url TEXT,
+  note TEXT, chat_id TEXT, created_at INTEGER, updated_at INTEGER, UNIQUE(project_id, key));
 "#;
 
 /// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.
@@ -70,6 +74,13 @@ const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
     "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
+    "ALTER TABLE chats ADD COLUMN autoresearch INTEGER DEFAULT 0",
+];
+
+/// Data migrations, idempotent, run at every start after the column migrations.
+const DATA_MIGRATIONS: &[&str] = &[
+    // v0.5: AutoResearch is a switch next to the effort slider, no longer a permission mode.
+    "UPDATE chats SET autoresearch=1, permission_mode='auto' WHERE permission_mode='autoresearch'",
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -84,6 +95,9 @@ pub fn open(path: &Path) -> Result<Connection> {
                 return Err(e.into());
             }
         }
+    }
+    for m in DATA_MIGRATIONS {
+        conn.execute(m, [])?;
     }
     Ok(conn)
 }
@@ -146,8 +160,10 @@ pub struct ProjectSettings {
     pub default_provider_id: Option<String>,
     /// Model for new chats; None = the provider's default model.
     pub default_model: Option<String>,
-    /// Permission mode for new chats: "ask" (Manual) | "auto" | "yolo". None = "ask".
+    /// Permission mode for new chats: "ask" (Manual) | "auto" | "yolo" | "plan". None = "ask".
     pub default_permission: Option<String>,
+    /// New chats start with AutoResearch on.
+    pub default_autoresearch: bool,
     /// Request a GPU for Kaggle runs by default.
     pub kaggle_gpu: bool,
     /// Kaggle accelerator when kaggle_gpu: e.g. "NvidiaTeslaT4" (see compute::kaggle::ACCELERATORS).
@@ -245,13 +261,16 @@ pub struct Chat {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub native_session_id: Option<String>,
-    /// builtin: "ask" | "auto" | "yolo" | "autoresearch"; external agents: passed to the adapter
+    /// builtin: "ask" | "auto" | "yolo" | "plan"; external agents: passed to the adapter
     pub permission_mode: String,
     pub created_at: i64,
     pub updated_at: i64,
     /// "low" | "medium" | "high" | "xhigh" | "ultra"
     #[serde(default = "default_effort")]
     pub effort: String,
+    /// The AutoResearch loop is on for this chat (any effort, any permission mode but Plan).
+    #[serde(default)]
+    pub autoresearch: bool,
 }
 
 pub fn default_effort() -> String {
@@ -271,11 +290,12 @@ fn row_chat(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
         created_at: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
         updated_at: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
         effort: r.get::<_, Option<String>>(10)?.filter(|e| !e.is_empty()).unwrap_or_else(default_effort),
+        autoresearch: r.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
     })
 }
 
 const CHAT_COLS: &str =
-    "id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort";
+    "id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort,autoresearch";
 
 pub fn list_chats(st: &AppState, project_id: &str) -> Result<Vec<Chat>> {
     let db = st.db.lock().unwrap();
@@ -294,14 +314,14 @@ pub fn get_chat(st: &AppState, id: &str) -> Result<Chat> {
 pub fn upsert_chat(st: &AppState, c: &Chat) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        "INSERT INTO chats(id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        "INSERT INTO chats(id,project_id,title,agent,provider_id,model,native_session_id,permission_mode,created_at,updated_at,effort,autoresearch)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(id) DO UPDATE SET title=excluded.title, agent=excluded.agent, provider_id=excluded.provider_id,
          model=excluded.model, native_session_id=excluded.native_session_id, permission_mode=excluded.permission_mode,
-         updated_at=excluded.updated_at, effort=excluded.effort",
+         updated_at=excluded.updated_at, effort=excluded.effort, autoresearch=excluded.autoresearch",
         params![
             c.id, c.project_id, c.title, c.agent, c.provider_id, c.model, c.native_session_id,
-            c.permission_mode, c.created_at, c.updated_at, c.effort
+            c.permission_mode, c.created_at, c.updated_at, c.effort, c.autoresearch as i64
         ],
     )?;
     Ok(())

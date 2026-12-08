@@ -1,14 +1,15 @@
 // Dependency-free SVG metric charts: one small multiple per metric key.
-// The scale helpers (niceStep, ticks, downsample, useWidth) are shared with ResourceChart.
+// The scale helpers and chart chrome live in chart.tsx (shared with ResourceChart and Research).
 // Hover or arrow keys read exact step/value; long series are downsampled (min/max per bucket)
 // so extremes survive; an optional EMA smoothing line sits over the faint raw line.
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import clsx from "clsx";
-import { LineChart } from "lucide-react";
+import { useMemo, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { MetricPoint } from "../lib/api";
-import { Toggle } from "./ui";
+import { EmptyState, ErrorNote, SectionHeader, Toggle } from "./ui";
+import { AXIS_TEXT, CHART_PAD, ChartTip, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
 
-export interface Pt { x: number; y: number }
+// The chart kit moved to chart.tsx; re-exported for old imports.
+export { AXIS_TEXT, ChartTip, Legend, SERIES_COLORS, TipRow, downsample, niceStep, seriesColor, ticks, useWidth, type Pt } from "./chart";
+
 interface Series {
   key: string;
   /** Finite points, sorted by x, downsampled to at most MAX_POINTS. */
@@ -21,8 +22,10 @@ interface Series {
   usesStep: boolean;
 }
 
-const H = 148;
-const PAD = { l: 46, r: 10, t: 8, b: 20 };
+/** Height of one metric chart's plot; loading skeletons reserve the same space. */
+export const METRIC_CHART_H = 148;
+const H = METRIC_CHART_H;
+const PAD = CHART_PAD;
 const MAX_POINTS = 2000;
 const SMOOTH_WEIGHT = 0.6;
 const SMOOTH_KEY = "lf.metrics.smooth";
@@ -38,46 +41,9 @@ export function fmtMetric(v: number): string {
   return v.toPrecision(3);
 }
 
-/** "Nice" tick step (1, 2, 5 × 10^n) for about `count` intervals over [lo, hi]. */
-export function niceStep(lo: number, hi: number, count: number) {
-  const raw = (hi - lo) / Math.max(1, count);
-  if (!(raw > 0) || !Number.isFinite(raw)) return 0;
-  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-  const norm = raw / mag;
-  return (norm > 5 ? 10 : norm > 2 ? 5 : norm > 1 ? 2 : 1) * mag;
-}
-
-export function ticks(lo: number, hi: number, step: number): number[] {
-  if (!(step > 0)) return [lo];
-  const out: number[] = [];
-  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) {
-    out.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(12)));
-    if (out.length > 12) break;
-  }
-  return out;
-}
-
-/** Keep the first/last point and the min and max of each bucket, in x order. */
-export function downsample(pts: Pt[], max: number): Pt[] {
-  if (pts.length <= max) return pts;
-  const buckets = Math.max(1, Math.floor((max - 2) / 2));
-  const size = (pts.length - 2) / buckets;
-  const out: Pt[] = [pts[0]];
-  for (let b = 0; b < buckets; b++) {
-    const start = 1 + Math.floor(b * size);
-    const end = Math.min(pts.length - 1, 1 + Math.floor((b + 1) * size));
-    if (end <= start) continue;
-    let lo = start, hi = start;
-    for (let i = start; i < end; i++) {
-      if (pts[i].y < pts[lo].y) lo = i;
-      if (pts[i].y > pts[hi].y) hi = i;
-    }
-    if (lo === hi) out.push(pts[lo]);
-    else if (lo < hi) out.push(pts[lo], pts[hi]);
-    else out.push(pts[hi], pts[lo]);
-  }
-  out.push(pts[pts.length - 1]);
-  return out;
+/** Stable, readable metric order: loss-like keys first, then alphabetical. */
+export function metricOrder(a: string, b: string): number {
+  return (/loss/i.test(a) ? 0 : 1) - (/loss/i.test(b) ? 0 : 1) || a.localeCompare(b);
 }
 
 /** Debiased exponential moving average (the TensorBoard smoothing). */
@@ -118,27 +84,10 @@ function buildSeries(points: MetricPoint[]): Series[] {
       min, max, usesStep,
     });
   }
-  // Stable, readable order: loss-like keys first, then alphabetical.
-  return out.sort((a, b) => {
-    const la = /loss/i.test(a.key) ? 0 : 1;
-    const lb = /loss/i.test(b.key) ? 0 : 1;
-    return la - lb || a.key.localeCompare(b.key);
-  });
+  return out.sort((a, b) => metricOrder(a.key, b.key));
 }
 
-export function useWidth<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [w, setW] = useState(0);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const ro = new ResizeObserver((e) => setW(Math.floor(e[0].contentRect.width)));
-    ro.observe(el);
-    setW(Math.floor(el.getBoundingClientRect().width));
-    return () => ro.disconnect();
-  }, []);
-  return [ref, w] as const;
-}
+// ---------- one small multiple ----------
 
 function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
   const [ref, width] = useWidth<HTMLDivElement>();
@@ -164,8 +113,9 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
       sx, sy,
       raw: path(pts.map((p) => p.y)),
       smoothed, smoothPath: smoothed ? path(smoothed) : "",
-      xt: ticks(x0, x1, niceStep(x0, x1, Math.max(2, Math.floor(iw / 90)))).filter((t) => (s.usesStep ? true : Number.isInteger(t))),
-      yt: ticks(y0, y1, ystep),
+      // One point: label just that x, not the padded -1..1 domain around it.
+      xt: pts.length === 1 ? [pts[0].x] : ticks(x0, x1, niceStep(x0, x1, Math.max(2, Math.floor(iw / 90)))).filter((t) => (s.usesStep ? true : Number.isInteger(t))),
+      yt: ticks(y0, y1, ystep), ystep,
     };
   }, [pts, s.min, s.max, s.usesStep, W]);
 
@@ -198,28 +148,31 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
     if (next != null) { e.preventDefault(); setHover(next); }
   };
 
-  const hp = hover != null ? pts[hover] : null;
-  const hs = hover != null && smooth && geom?.smoothed ? geom.smoothed[hover] : null;
+  // A live series can shrink under a still pointer; drop a stale index.
+  const hi = hover != null && hover >= 0 && hover < pts.length ? hover : null;
+  const hp = hi != null ? pts[hi] : null;
+  const hs = hi != null && smooth && geom?.smoothed ? geom.smoothed[hi] : null;
   const best = lossLike ? s.min : s.max;
   const hx = hp && geom ? geom.sx(hp.x) : 0;
+  const showSmooth = smooth && !!geom?.smoothed;
 
   return (
-    <figure className="m-0 min-w-0 rounded-md border border-border bg-surface px-2.5 pb-1.5 pt-2">
-      <figcaption className="mb-0.5 flex items-baseline gap-2">
+    <figure className="m-0 min-w-0">
+      <figcaption className="mb-2 flex items-baseline gap-2">
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-muted" title={s.key}>{s.key}</span>
         {best != null && s.points.length > 1 && (
           <span className="tabular shrink-0 text-[11px] text-fg-subtle" title={lossLike ? "Lowest value" : "Highest value"}>
             {lossLike ? "min" : "max"} {fmtMetric(best)}
           </span>
         )}
-        <span className="tabular shrink-0 font-mono text-xs font-semibold text-fg" title="Latest value">
+        <span className="tabular shrink-0 text-[13px] font-medium text-fg" title="Latest value">
           {s.last != null ? fmtMetric(s.last) : "–"}
         </span>
       </figcaption>
       <div ref={ref} className="relative">
         {!geom ? (
-          <div className="flex h-[148px] items-center justify-center text-xs text-fg-subtle">
-            {s.total ? "All values are NaN or infinite" : "No data"}
+          <div className="flex items-center text-xs text-fg-subtle" style={{ height: H }}>
+            {s.total ? "Every value is NaN or infinite" : "No data yet"}
           </div>
         ) : width === 0 ? (
           <div style={{ height: H }} />
@@ -229,53 +182,54 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
             onMouseMove={onMove} onMouseLeave={() => setHover(null)}
             onKeyDown={onKey} onBlur={() => setHover(null)}
             tabIndex={0}
-            className="block select-none rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
             role="img"
             aria-label={`${s.key}: ${s.total} point${s.total === 1 ? "" : "s"}, latest ${s.last != null ? fmtMetric(s.last) : "none"}. Use the arrow keys to read values.`}
           >
             {geom.yt.map((t) => (
               <g key={`y${t}`}>
                 <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} stroke="var(--lf-border)" strokeWidth={1} shapeRendering="crispEdges" />
-                <text x={PAD.l - 6} y={geom.sy(t) + 3} textAnchor="end" fontSize={10} fill="var(--lf-fg-subtle)" className="tabular">{fmtMetric(t)}</text>
+                <text x={PAD.l - 8} y={geom.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{fmtTick(t, geom.ystep)}</text>
               </g>
             ))}
             {geom.xt.map((t) => (
-              <text key={`x${t}`} x={geom.sx(t)} y={H - 5} textAnchor="middle" fontSize={10} fill="var(--lf-fg-subtle)" className="tabular">{fmtMetric(t)}</text>
+              <text key={`x${t}`} x={geom.sx(t)} y={H - 4} textAnchor="middle" {...AXIS_TEXT}>{fmtMetric(t)}</text>
             ))}
             <path
               d={geom.raw} fill="none" stroke="var(--lf-accent)"
-              strokeOpacity={smooth && geom.smoothed ? 0.28 : 1}
+              strokeOpacity={showSmooth ? 0.25 : 1}
               strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round"
+              className="transition-[stroke-opacity] duration-200"
             />
-            {smooth && geom.smoothed && (
-              <path d={geom.smoothPath} fill="none" stroke="var(--lf-accent)" strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />
+            {showSmooth && (
+              <path d={geom.smoothPath} fill="none" stroke="var(--lf-accent)" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
             )}
-            {pts.length === 1 && <circle cx={geom.sx(pts[0].x)} cy={geom.sy(pts[0].y)} r={3.5} fill="var(--lf-accent)" />}
+            {pts.length === 1 && <circle cx={geom.sx(pts[0].x)} cy={geom.sy(pts[0].y)} r={3} fill="var(--lf-accent)" />}
             {hp && (
               <g pointerEvents="none">
-                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-fg-subtle)" strokeDasharray="2 3" />
-                <circle cx={hx} cy={geom.sy(hp.y)} r={3.5} fill="var(--lf-surface)" stroke="var(--lf-accent)" strokeWidth={2} />
+                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-border-strong)" strokeWidth={1} shapeRendering="crispEdges" />
+                <circle cx={hx} cy={geom.sy(hs ?? hp.y)} r={3.5} fill="var(--lf-accent)" stroke="var(--lf-bg)" strokeWidth={1.5} />
               </g>
             )}
           </svg>
         )}
         {hp && geom && width > 0 && (
-          <div
-            role="status"
-            className={clsx(
-              "tabular pointer-events-none absolute top-1 rounded-md border border-border bg-surface px-2 py-1 font-mono text-[11px] leading-snug text-fg shadow-pop",
+          <ChartTip x={hx} width={W}>
+            <div className="text-fg-subtle">{s.usesStep ? "Step" : "Point"} {fmtMetric(hp.x)}</div>
+            {hs != null ? (
+              <>
+                <TipRow color="var(--lf-accent)" label="Smoothed" value={fmtMetric(hs)} />
+                <TipRow color="transparent" label="Raw" value={fmtMetric(hp.y)} />
+              </>
+            ) : (
+              <TipRow color="var(--lf-accent)" value={fmtMetric(hp.y)} />
             )}
-            style={hx > W / 2 ? { right: W - hx + 8 } : { left: hx + 8 }}
-          >
-            <div className="text-fg-subtle">{s.usesStep ? "step" : "point"} {fmtMetric(hp.x)}</div>
-            <div>{fmtMetric(hp.y)}</div>
-            {hs != null && <div className="text-fg-subtle">smoothed {fmtMetric(hs)}</div>}
-          </div>
+          </ChartTip>
         )}
       </div>
       {(s.nonFinite > 0 || s.total > s.points.length + s.nonFinite) && (
-        <div className="mt-0.5 flex gap-3 text-[10px] text-fg-subtle">
-          {s.nonFinite > 0 && <span className="text-warn">{s.nonFinite} NaN/Inf value{s.nonFinite > 1 ? "s" : ""} skipped</span>}
+        <div className="tabular mt-2 flex flex-wrap gap-x-3 text-[11px] leading-4 text-fg-subtle">
+          {s.nonFinite > 0 && <span className="text-warn">{s.nonFinite} NaN or infinite value{s.nonFinite > 1 ? "s" : ""} skipped</span>}
           {s.total > s.points.length + s.nonFinite && <span>{s.points.length.toLocaleString()} of {(s.total - s.nonFinite).toLocaleString()} points drawn</span>}
         </div>
       )}
@@ -287,35 +241,47 @@ function readSmooth() {
   try { return localStorage.getItem(SMOOTH_KEY) === "1"; } catch { return false; }
 }
 
-export default function MetricChart({ points }: { points: MetricPoint[] }) {
+/**
+ * Metric small multiples. With `title`, it renders its own section header and puts the
+ * smoothing switch in it; without, the switch sits right-aligned above the charts. `titleId` goes on
+ * the heading (for aria-labelledby). `error` (a failed read) replaces the empty state, or sits above
+ * charts that are already drawn.
+ */
+export default function MetricChart({
+  points, title, titleId, error,
+}: { points: MetricPoint[]; title?: ReactNode; titleId?: string; error?: string | null }) {
   const series = useMemo(() => buildSeries(points ?? []), [points]);
   const [smooth, setSmooth] = useState(readSmooth);
   const changeSmooth = (v: boolean) => {
     setSmooth(v);
     try { localStorage.setItem(SMOOTH_KEY, v ? "1" : "0"); } catch { /* per-viewer convenience only */ }
   };
-
-  if (!series.length) {
-    return (
-      <div className="flex items-start gap-2 rounded-md border border-dashed border-border px-3 py-4 text-xs text-fg-muted">
-        <LineChart className="mt-px size-4 shrink-0 text-fg-subtle" />
-        <span>
-          No metrics yet. Print lines like <code className="font-mono text-fg">{'::lf:: {"step": 10, "loss": 1.23}'}</code> from your script to chart them here.
-        </span>
-      </div>
-    );
-  }
   const canSmooth = series.some((s) => s.points.length > 2);
+  const toggle = canSmooth ? (
+    <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-fg-muted">
+      Smoothing <Toggle checked={smooth} onChange={changeSmooth} label="Smooth metric lines" />
+    </label>
+  ) : null;
+
   return (
-    <div className="space-y-2">
-      {canSmooth && (
-        <label className="flex items-center justify-end gap-2 text-xs text-fg-muted">
-          Smoothing <Toggle checked={smooth} onChange={changeSmooth} label="Smooth metric lines" />
-        </label>
+    <div>
+      {title != null ? (
+        <SectionHeader id={titleId} title={title} actions={toggle} />
+      ) : toggle && <div className="mb-2 flex min-h-8 items-center justify-end">{toggle}</div>}
+      {error && series.length > 0 && <div className="mb-3"><ErrorNote error={error} /></div>}
+      {error && !series.length ? (
+        <ErrorNote error={error} />
+      ) : !series.length ? (
+        <EmptyState align="start" title="No metrics yet">
+          Print lines like{" "}
+          <code className="rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-fg">{'::lf:: {"step": 10, "loss": 1.23}'}</code>{" "}
+          from your script to chart them here.
+        </EmptyState>
+      ) : (
+        <div className="grid gap-x-8 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))" }}>
+          {series.map((s) => <SmallChart key={s.key} s={s} smooth={smooth && canSmooth} />)}
+        </div>
       )}
-      <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))" }}>
-        {series.map((s) => <SmallChart key={s.key} s={s} smooth={smooth && canSmooth} />)}
-      </div>
     </div>
   );
 }

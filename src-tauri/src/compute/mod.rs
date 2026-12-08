@@ -667,6 +667,11 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
     if let Some(u) = &r.external_url {
         s.push_str(&format!("\nurl: {u}"));
     }
+    if r.backend == "kaggle" {
+        if let Some(t) = kaggle::timing_line(r, db::now_ms()) {
+            s.push_str(&format!("\nkaggle timing: {t}"));
+        }
+    }
     let tail = log_tail(st, &r.id, 3000);
     if !tail.is_empty() {
         s.push_str("\n--- log tail ---\n");

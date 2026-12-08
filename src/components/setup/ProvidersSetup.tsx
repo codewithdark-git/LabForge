@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import clsx from "clsx";
-import { KeyRound, Loader2, Pencil, Plug, Plus, Search, Star, Trash2 } from "lucide-react";
+import { Check, MoreHorizontal, Pencil, Plus, Search } from "lucide-react";
 import {
   api, errText, PROVIDER_PRESETS,
   type Provider, type ProviderPreset, type ProviderTest,
 } from "../../lib/api";
-import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Select, Toggle } from "../ui";
-import { LOCAL_AGENTS_ENABLED } from "../../lib/features";
-import { ExtLink, StatusIcon, providerUsable } from "./common";
+import {
+  Button, EmptyState, ErrorNote, Field, IconButton, Input, SecretInput, Select, SettingGroup, SettingRow, Status, Toggle, Tooltip, cn, type StatusTone,
+} from "../ui";
+import { MenuItem, MenuSeparator, Popover } from "../PermissionPicker";
+import { ExtLink, InlineConfirm, RowsSkeleton, TextButton, providerUsable } from "./common";
 
 const PRESET_ORDER: ProviderPreset[] = ["nim", "openrouter", "groq", "together", "openai", "ollama", "lmstudio", "custom"];
 const PRESET_LABELS = new Set(Object.values(PROVIDER_PRESETS).map((p) => p.label));
@@ -51,7 +52,7 @@ function draftFrom(p: Provider): Draft {
   };
 }
 
-/** LLM provider list + add/edit/test, and the default provider for the built-in agent. */
+/** Model provider list + add/edit/test, and the default provider for the agent. */
 export default function ProvidersSetup({ onChange }: { onChange?: (providers: Provider[]) => void }) {
   const [providers, setProviders] = useState<Provider[] | null>(null);
   const [defaultId, setDefaultId] = useState<string>("");
@@ -153,70 +154,79 @@ export default function ProvidersSetup({ onChange }: { onChange?: (providers: Pr
     );
   }
   if (!providers) {
-    return <div className="flex items-center gap-2 py-8 text-xs text-fg-muted"><Loader2 className="size-4 animate-spin" /> Loading providers…</div>;
+    return <RowsSkeleton rows={3} variant="list" />;
   }
 
   // Mirrors the backend: the saved default if it exists and is enabled, else the first enabled provider.
   const effectiveDefault =
     providers.find((p) => p.id === defaultId && p.enabled)?.id ?? providers.find((p) => p.enabled)?.id ?? null;
 
+  const editor = draft && (
+    <Editor
+      key={editorKey}
+      initial={draft}
+      settings={settings}
+      onClose={closeEditor}
+      onSaved={async (id) => { setEditingId(id); await refreshList(); }}
+    />
+  );
+
+  const empty = providers.length === 0 && !draft;
+
   return (
-    <div className="space-y-4">
-      <p className="text-xs text-fg-muted">
-        The LabForge Agent can use any OpenAI-compatible model service. The <b className="font-medium text-fg">default</b> one is used by
-        every project unless a project or a chat picks another. Keys are kept in Windows Credential Manager, never in the database.
-        {LOCAL_AGENTS_ENABLED && " OpenCode, Codex and Pi can also be routed through these providers (Local agents)."}
-      </p>
+    <div className="space-y-8">
       <ErrorNote error={error} />
 
-      {providers.length === 0 && !draft ? (
-        <Card>
-          <Empty icon={<Plug className="size-6" />} title="No LLM providers yet">
-            Add NVIDIA NIM, OpenRouter, Groq, a local Ollama / LM Studio server, or any OpenAI-compatible endpoint. NIM and OpenRouter
-            have free tiers.
-            <div className="mt-3">
-              <Button variant="primary" size="sm" onClick={() => openEditor(newDraft())}><Plus className="size-3.5" /> Add provider</Button>
-            </div>
-          </Empty>
-        </Card>
+      <SettingGroup
+        title="Providers"
+        description={empty ? undefined : "Keys are kept in Windows Credential Manager."}
+        actions={!draft && !empty && (
+          <Button size="sm" variant="ghost" onClick={() => openEditor(newDraft())}><Plus className="size-3.5" /> Add provider</Button>
+        )}
+      >
+      {empty ? (
+        <EmptyState
+          align="start"
+          title="No model providers yet"
+          action={<Button variant="primary" onClick={() => openEditor(newDraft())}><Plus className="size-3.5" /> Add provider</Button>}
+        >
+          NVIDIA NIM and OpenRouter have free tiers. A local Ollama or LM Studio server, or any OpenAI-compatible endpoint, works too.
+        </EmptyState>
       ) : (
-        <div className="space-y-2">
-          {providers.map((p) =>
-            editingId === p.id ? null : (
-              <ProviderRow
-                key={p.id}
-                p={p}
-                isDefault={effectiveDefault === p.id}
-                contextOverride={readCtx(settings, p.defaultModel)}
-                busy={busyId === p.id}
-                confirming={confirmDelete === p.id}
-                editingOther={!!draft}
-                onEdit={() => openEditor(draftFrom(p))}
-                onToggle={(v) => void toggleEnabled(p, v)}
-                onAskDelete={() => setConfirmDelete(p.id)}
-                onCancelDelete={() => setConfirmDelete(null)}
-                onDelete={() => void remove(p)}
-                onMakeDefault={() => void setDefault(p.id)}
-              />
-            ),
-          )}
-        </div>
+          <ul className="-mx-2">
+            {providers.map((p) => {
+              // An existing provider is edited in place; a new one opens below the list.
+              if (draft?.id === p.id) return <li key={p.id} className="px-2 py-2">{editor}</li>;
+              if (editingId === p.id) return null;
+              return (
+                <ProviderRow
+                  key={p.id}
+                  p={p}
+                  isDefault={effectiveDefault === p.id}
+                  contextOverride={readCtx(settings, p.defaultModel)}
+                  busy={busyId === p.id}
+                  confirming={confirmDelete === p.id}
+                  editingOther={!!draft}
+                  onEdit={() => openEditor(draftFrom(p))}
+                  onToggle={(v) => void toggleEnabled(p, v)}
+                  onAskDelete={() => setConfirmDelete(p.id)}
+                  onCancelDelete={() => setConfirmDelete(null)}
+                  onDelete={() => void remove(p)}
+                  onMakeDefault={() => void setDefault(p.id)}
+                />
+              );
+            })}
+          </ul>
       )}
 
-      {draft ? (
-        <Editor
-          key={editorKey}
-          initial={draft}
-          settings={settings}
-          onClose={closeEditor}
-          onSaved={async (id) => { setEditingId(id); await refreshList(); }}
-        />
-      ) : (
-        providers.length > 0 && (
-          <Button size="sm" onClick={() => openEditor(newDraft())}><Plus className="size-3.5" /> Add provider</Button>
-        )
-      )}
+      {draft && !draft.id && <div className="mt-3">{editor}</div>}
+      </SettingGroup>
 
+      {providers.length > 0 && (
+        <SettingGroup title="Requests">
+          <RpmRow initial={readRpm(settings["llm.rpm"])} />
+        </SettingGroup>
+      )}
     </div>
   );
 }
@@ -228,53 +238,85 @@ function ProviderRow({
   onEdit: () => void; onToggle: (v: boolean) => void; onAskDelete: () => void; onCancelDelete: () => void; onDelete: () => void;
   onMakeDefault: () => void;
 }) {
+  const [menu, setMenu] = useState(false);
+  const moreRef = useRef<HTMLButtonElement>(null);
   const preset = PROVIDER_PRESETS[p.preset] ?? PROVIDER_PRESETS.custom;
-  const keyTone = p.hasKey ? "good" : preset.needsKey ? "warn" : "neutral";
-  const keyText = p.hasKey ? "Key saved" : preset.needsKey ? "Key missing" : "No key";
+  const host = (() => { try { return new URL(p.baseUrl).host; } catch { return p.baseUrl; } })();
+  const status: { tone: StatusTone; word: string } = busy
+    ? { tone: "live", word: "Saving" }
+    : !p.enabled
+    ? { tone: "neutral", word: "Off" }
+    : !providerUsable(p)
+      ? { tone: "warn", word: "Key missing" }
+      : !p.defaultModel
+        ? { tone: "warn", word: "No model" }
+        : { tone: "good", word: "Ready" };
+  const ctx = p.defaultModel ? (contextOverride ? `${fmtTokens(contextOverride)} context (set by you)` : null) : null;
   return (
-    <div className={clsx("rounded-lg border border-border bg-surface px-4 py-3", !p.enabled && "opacity-70")}>
-      <div className="flex items-start gap-3">
-        <StatusIcon state={providerUsable(p) ? (p.defaultModel ? "ok" : "warn") : p.enabled ? "warn" : "bad"} className="mt-0.5" />
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-sm font-medium text-fg">{p.name}</span>
-            <Badge>{preset.label}</Badge>
-            <Badge tone={keyTone}><KeyRound className="size-3" /> {keyText}</Badge>
-            {isDefault && p.enabled && <Badge tone="info"><Star className="size-3" /> Default</Badge>}
-          </div>
-          <div className="truncate font-mono text-[11px] text-fg-subtle" title={p.baseUrl}>{p.baseUrl}</div>
-          <div className="text-xs text-fg-muted">
-            {p.defaultModel ? <>Model <span className="font-mono text-fg">{p.defaultModel}</span></> : <span className="text-warn">No default model: edit and run Test to pick one.</span>}
-            {p.defaultModel && (
-              <span className="ml-2 text-fg-subtle" title="Context window the agent budgets its history against">
-                {contextOverride ? `context ${fmtTokens(contextOverride)} tokens (set by you)` : "context: auto"}
-              </span>
-            )}
-          </div>
+    <li className="group lf-row flex min-h-11 items-center gap-4 rounded-lg px-2 py-1.5 hover:bg-surface-2">
+      <div className={cn("min-w-0 flex-1 transition-opacity duration-150", !p.enabled && "opacity-55")}>
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="truncate text-[13px] font-medium leading-5 text-fg" title={p.name}>{p.name}</span>
+          {isDefault && p.enabled && <span className="shrink-0 text-xs text-fg-subtle">Default</span>}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {confirming ? (
-            <>
-              <span className="text-xs text-fg-muted">Delete {p.name}?</span>
-              <Button size="sm" variant="danger" onClick={onDelete} loading={busy} autoFocus>Delete</Button>
-              <Button size="sm" variant="ghost" onClick={onCancelDelete}>Cancel</Button>
-            </>
-          ) : (
-            <>
-              {busy && <Loader2 className="size-3.5 animate-spin text-fg-subtle" />}
-              {!isDefault && p.enabled && (
-                <Button size="sm" variant="ghost" onClick={onMakeDefault} title="Use this provider for every project unless a project picks another">
-                  Make default
-                </Button>
-              )}
-              <Toggle checked={p.enabled} onChange={onToggle} label={`${p.enabled ? "Disable" : "Enable"} ${p.name}`} />
-              <Button size="sm" variant="ghost" onClick={onEdit} disabled={editingOther} aria-label={`Edit ${p.name}`}><Pencil className="size-3.5" /> Edit</Button>
-              <Button size="sm" variant="ghost" onClick={onAskDelete} aria-label={`Delete ${p.name}`}><Trash2 className="size-3.5" /></Button>
-            </>
-          )}
+        <div className="flex min-w-0 items-baseline gap-1.5 text-xs leading-4 text-fg-subtle">
+          {p.defaultModel
+            ? <span className="truncate font-mono text-fg-muted" title={p.defaultModel}>{p.defaultModel}</span>
+            : <span className="text-warn">No default model: edit and test to pick one</span>}
+          <span aria-hidden>·</span>
+          <span className="min-w-0 truncate" title={p.baseUrl}>{p.name === preset.label ? host : `${preset.label}, ${host}`}</span>
+          {ctx && <><span aria-hidden>·</span><span className="shrink-0" title="Context window the agent budgets its history against">{ctx}</span></>}
         </div>
       </div>
-    </div>
+      {confirming ? (
+        <InlineConfirm
+          className="max-w-[60%] shrink-0"
+          question={`Delete ${p.name}?`}
+          verb="Delete provider"
+          busy={busy}
+          onConfirm={onDelete}
+          onCancel={onCancelDelete}
+          returnFocus={() => moreRef.current}
+        />
+      ) : (
+        <div className="flex shrink-0 items-center gap-3">
+          {/* Off is already said by the toggle; keep the column so rows stay aligned. */}
+          {p.enabled || busy ? <Status tone={status.tone} className="w-24">{status.word}</Status> : <span className="w-24" aria-hidden />}
+          {/* Secondary row actions appear on hover or keyboard focus; the toggle and status always show. */}
+          <div
+            className={cn(
+              "flex items-center gap-0.5 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100",
+              menu ? "opacity-100" : "opacity-0",
+            )}
+          >
+            <IconButton label={`Edit ${p.name}`} tip="Edit" onClick={onEdit} disabled={editingOther || busy}><Pencil className="size-4" /></IconButton>
+            <Tooltip content="More" suppress={menu}>
+            <Popover
+              open={menu}
+              onOpenChange={setMenu}
+              side="bottom"
+              align="end"
+              panelClass="w-56"
+              triggerLabel={`More actions for ${p.name}`}
+              triggerSize="icon"
+              triggerRef={moreRef}
+              trigger={<MoreHorizontal className="size-4" />}
+            >
+              <MenuItem
+                label="Make default"
+                hint="Used by every project unless it picks another"
+                disabled={isDefault || !p.enabled}
+                onSelect={() => { setMenu(false); onMakeDefault(); }}
+              />
+              <MenuSeparator />
+              <MenuItem label="Delete provider…" tone="danger" onSelect={() => { setMenu(false); onAskDelete(); }} />
+            </Popover>
+            </Tooltip>
+          </div>
+          <Toggle checked={p.enabled} onChange={onToggle} label={p.name} />
+        </div>
+      )}
+    </li>
   );
 }
 
@@ -282,6 +324,8 @@ function Editor({
   initial, settings, onClose, onSaved,
 }: { initial: Draft; settings: Record<string, unknown>; onClose: () => void; onSaved: (id: string) => Promise<void> }) {
   const [d, setD] = useState<Draft>(initial);
+  // True right after a save, until the next edit: then nothing would be lost, so the button reads "Close".
+  const [clean, setClean] = useState(false);
   const initialCtx = readCtx(settings, initial.defaultModel);
   const [ctx, setCtx] = useState(initialCtx ? String(initialCtx) : "");
   const ctxNum = Number(ctx.trim());
@@ -299,9 +343,10 @@ function Editor({
   const [error, setError] = useState<string | null>(null);
   const preset = PROVIDER_PRESETS[d.preset] ?? PROVIDER_PRESETS.custom;
   const isNew = !initial.id;
-  const set = (patch: Partial<Draft>) => setD((prev) => ({ ...prev, ...patch }));
+  const set = (patch: Partial<Draft>) => { setD((prev) => ({ ...prev, ...patch })); setClean(false); };
 
   const changePreset = (next: ProviderPreset) => {
+    setClean(false);
     const np = PROVIDER_PRESETS[next];
     setD((prev) => ({
       ...prev,
@@ -331,6 +376,7 @@ function Editor({
       }
     }
     await onSaved(saved.id);
+    setClean(true);
     return saved;
   };
 
@@ -373,11 +419,15 @@ function Editor({
     }
   };
 
-  const keyPlaceholder = d.hasKey ? "saved — leave blank to keep" : preset.needsKey ? "paste your API key" : "optional for local servers";
+  const sectionRef = useRef<HTMLElement>(null);
+  useEffect(() => { sectionRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, []);
+
+  const keyPlaceholder = d.hasKey ? "Saved. Leave blank to keep it" : preset.needsKey ? "Paste your API key" : "Optional for local servers";
 
   return (
-    <Card title={isNew ? "Add provider" : `Edit ${initial.name}`}>
-      <form className="space-y-3" onSubmit={saveAndTest}>
+    <section ref={sectionRef} className="animate-lf-rise scroll-my-4 rounded-xl bg-surface p-5 shadow-sheet" aria-label={isNew ? "Add provider" : `Edit ${initial.name}`}>
+      <h3 className="mb-4 truncate text-[13px] font-medium text-fg">{isNew ? "Add provider" : `Edit ${initial.name}`}</h3>
+      <form className="space-y-4" onSubmit={saveAndTest}>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Preset">
             <Select value={d.preset} onChange={(e) => changePreset(e.target.value as ProviderPreset)} autoFocus={isNew}>
@@ -407,16 +457,16 @@ function Editor({
           label={preset.needsKey ? "API key" : "API key (optional)"}
           hint={preset.keyUrl ? <>Get a key at <ExtLink href={preset.keyUrl}>{new URL(preset.keyUrl).host}</ExtLink></> : undefined}
         >
-          <Input type="password" value={d.apiKey} onChange={(e) => set({ apiKey: e.target.value })} placeholder={keyPlaceholder} autoComplete="off" spellCheck={false} />
+          <SecretInput value={d.apiKey} onChange={(e) => set({ apiKey: e.target.value })} placeholder={keyPlaceholder} autoComplete="off" spellCheck={false} />
         </Field>
 
         {d.test && !d.test.ok && (
           <ErrorNote error={`Test failed: ${d.test.error || "the endpoint did not return a model list."} Check the base URL and key, then test again.`} />
         )}
         {d.test?.ok && (
-          <p className="flex items-center gap-1.5 text-xs text-good">
-            <StatusIcon state="ok" className="size-3.5" /> Connected. {d.test.models.length} model{d.test.models.length === 1 ? "" : "s"} available.
-          </p>
+          <Status tone="good" detail={`${d.test.models.length} model${d.test.models.length === 1 ? "" : "s"} available`} className="animate-lf-fade">
+            Connected
+          </Status>
         )}
 
         <Field label="Default model" hint={preset.hint}>
@@ -426,7 +476,7 @@ function Editor({
         <Field
           label="Context window (optional)"
           hint={d.defaultModel.trim()
-            ? <>Tokens the agent may use for <span className="font-mono">{d.defaultModel.trim()}</span>. Leave blank to use LabForge's built-in table for known models (32k otherwise, 8k for local servers). Set it when a model has a smaller or larger window than LabForge assumes.</>
+            ? <>Tokens the agent may use with <span className="font-mono">{d.defaultModel.trim()}</span>. Blank uses LabForge's table for known models (32k otherwise, 8k for local servers).</>
             : "Pick a default model first."}
         >
           <Input
@@ -435,30 +485,34 @@ function Editor({
             min={1024}
             step={1024}
             value={ctx}
-            onChange={(e) => setCtx(e.target.value)}
+            onChange={(e) => { setCtx(e.target.value); setClean(false); }}
             placeholder="Automatic"
             disabled={!d.defaultModel.trim()}
             aria-invalid={!ctxValid}
-            className={clsx("tabular w-40", !ctxValid && "border-danger/60")}
+            className={cn("tabular w-40", !ctxValid && "border-danger/60")}
           />
         </Field>
 
-        <label className="flex items-center gap-2 text-xs text-fg-muted">
-          <Toggle checked={d.enabled} onChange={(v) => set({ enabled: v })} label="Enabled" /> Enabled
-        </label>
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-medium text-fg-muted">Enabled</span>
+            <Toggle checked={d.enabled} onChange={(v) => set({ enabled: v })} label="Enabled" />
+          </div>
+          <span className="block text-xs text-fg-subtle">Disabled providers are hidden from model pickers.</span>
+        </div>
 
         <ErrorNote error={error} />
-        <div className="flex items-center gap-2 pt-1">
-          <Button type="submit" variant={d.test?.ok ? "secondary" : "primary"} loading={busy === "test"} disabled={!!busy || !d.name.trim() || !d.baseUrl.trim()}>
-            {busy === "test" ? "Testing…" : d.test ? "Save & test again" : "Save & test"}
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <Button type="button" variant="ghost" onClick={onClose} disabled={!!busy}>{clean ? "Close" : "Cancel"}</Button>
+          <Button type="submit" variant="secondary" loading={busy === "test"} disabled={!!busy || !d.name.trim() || !d.baseUrl.trim()}>
+            {busy === "test" ? "Testing…" : d.test ? "Test again" : "Save and test"}
           </Button>
-          <Button type="button" variant={d.test?.ok ? "primary" : "secondary"} onClick={() => void saveAndClose()} loading={busy === "save"} disabled={!!busy || !d.name.trim() || !d.baseUrl.trim()}>
+          <Button type="button" variant="primary" onClick={() => void saveAndClose()} loading={busy === "save"} disabled={!!busy || !d.name.trim() || !d.baseUrl.trim()}>
             Save
           </Button>
-          <Button type="button" variant="ghost" onClick={onClose} disabled={!!busy}>{d.id ? "Close" : "Cancel"}</Button>
         </div>
       </form>
-    </Card>
+    </section>
   );
 }
 
@@ -483,7 +537,7 @@ function ModelPicker({ models, value, onChange }: { models: string[]; value: str
       <Input
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder="Run Save & test to list models, or type a model id"
+        placeholder="Save and test to list models, or type a model id"
         className="font-mono text-xs"
         spellCheck={false}
       />
@@ -502,29 +556,26 @@ function ModelPicker({ models, value, onChange }: { models: string[]; value: str
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center gap-2 text-xs">
-        <span className="text-fg-muted">Selected:</span>
-        {value ? <span className="font-mono text-fg">{value}</span> : <span className="text-warn">none</span>}
+      <div className="flex min-w-0 items-center gap-1.5 text-xs">
+        <span className="text-fg-subtle">Selected</span>
+        {value ? <span className="truncate font-mono text-fg" title={value}>{value}</span> : <span className="text-warn">None</span>}
       </div>
-      <div className="rounded-md border border-border bg-surface">
-        <div className="flex items-center gap-2 border-b border-border px-2.5">
-          <Search className="size-3.5 text-fg-subtle" />
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={onKey}
-            placeholder={`Search ${models.length} models… (↑↓ Enter)`}
-            className="h-8 flex-1 bg-transparent text-xs text-fg placeholder:text-fg-subtle focus:outline-none"
-            spellCheck={false}
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="lf-model-list"
-            aria-label="Search models"
-          />
-        </div>
-        <div ref={listRef} id="lf-model-list" role="listbox" className="max-h-44 overflow-y-auto py-1">
+      <Input
+        leading={<Search />}
+        value={filter}
+        onChange={(e) => setFilter(e.target.value)}
+        onKeyDown={onKey}
+        placeholder={`Search ${models.length} models`}
+        spellCheck={false}
+        role="combobox"
+        aria-expanded="true"
+        aria-controls="lf-model-list"
+        aria-label="Search models"
+      />
+      <div className="overflow-hidden rounded-lg border border-border-strong bg-surface">
+        <div ref={listRef} id="lf-model-list" role="listbox" className="max-h-44 overflow-y-auto p-1">
           {matches.length === 0 ? (
-            <div className="px-3 py-2 text-xs text-fg-muted">
+            <div className="px-2 py-1.5 text-xs text-fg-muted">
               No match.{filter.trim() && <> Press Enter to use <span className="font-mono text-fg">{filter.trim()}</span> anyway.</>}
             </div>
           ) : (
@@ -538,18 +589,103 @@ function ModelPicker({ models, value, onChange }: { models: string[]; value: str
                 tabIndex={-1}
                 onMouseEnter={() => setActive(i)}
                 onClick={() => onChange(m)}
-                className={clsx(
-                  "block w-full truncate px-3 py-1 text-left font-mono text-xs",
+                className={cn(
+                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left font-mono text-xs transition-colors duration-100",
                   i === active ? "bg-surface-2 text-fg" : "text-fg-muted",
-                  m === value && "font-semibold text-accent",
+                  m === value && "text-fg",
                 )}
               >
-                {m}
+                <span className="min-w-0 flex-1 truncate" title={m}>{m}</span>
+                {m === value && <Check className="size-3.5 shrink-0 text-accent" aria-hidden />}
               </button>
             ))
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+// ---------- rate limit ----------
+
+const RPM_DEFAULT = 30;
+const RPM_MIN = 1;
+const RPM_MAX = 600;
+
+function readRpm(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.trim()) : NaN;
+  return Number.isFinite(n) ? Math.min(RPM_MAX, Math.max(RPM_MIN, Math.round(n))) : RPM_DEFAULT;
+}
+
+/** Shared LLM request rate (setting "llm.rpm", 1–600, default 30). */
+function RpmRow({ initial }: { initial: number }) {
+  const [saved, setSaved] = useState(initial);
+  const [text, setText] = useState(String(initial));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const parsed = Number(text.trim());
+  const valid = text.trim() !== "" && Number.isInteger(parsed) && parsed >= RPM_MIN && parsed <= RPM_MAX;
+
+  const save = async (value: number) => {
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await api.setSetting("llm.rpm", value);
+      setSaved(value);
+      setText(String(value));
+      setMsg("Saved. Applies to the next request.");
+    } catch (e) {
+      setError(`Could not save the request rate: ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showMeta = !valid || (valid && msg) || saved !== RPM_DEFAULT || error;
+
+  return (
+    <form onSubmit={(e: FormEvent) => { e.preventDefault(); if (valid && parsed !== saved) void save(parsed); }}>
+      <SettingRow
+        label="Rate limit"
+        htmlFor="lf-rpm"
+        description={
+          <span id="lf-rpm-help">
+            One limit for every chat and background report. LabForge waits and retries when a provider says slow down.
+          </span>
+        }
+        below={showMeta && (
+          <>
+            <div className="flex items-center gap-3 text-xs">
+              {!valid && <span className="text-danger">Enter a whole number from {RPM_MIN} to {RPM_MAX}.</span>}
+              {valid && msg && <span className="animate-lf-fade text-fg-muted">{msg}</span>}
+              {saved !== RPM_DEFAULT && (
+                <TextButton onClick={() => void save(RPM_DEFAULT)} disabled={busy}>Reset to {RPM_DEFAULT}</TextButton>
+              )}
+            </div>
+            <ErrorNote error={error} />
+          </>
+        )}
+      >
+        <Input
+          id="lf-rpm"
+          type="number"
+          inputMode="numeric"
+          min={RPM_MIN}
+          max={RPM_MAX}
+          step={1}
+          value={text}
+          onChange={(e) => { setText(e.target.value); setMsg(null); }}
+          aria-describedby="lf-rpm-help"
+          aria-invalid={!valid}
+          aria-label="Requests per minute"
+          className={cn("tabular w-20 text-right", !valid && "border-danger/60")}
+        />
+        <span className="text-xs text-fg-subtle">per minute</span>
+        <Button type="submit" loading={busy} disabled={!valid || parsed === saved}>Save</Button>
+      </SettingRow>
+    </form>
   );
 }

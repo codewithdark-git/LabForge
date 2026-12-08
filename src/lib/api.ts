@@ -21,13 +21,16 @@ export interface Project {
 }
 
 /** Built-in agent permission modes. "ask" is labelled Manual. */
-export type PermissionMode = "ask" | "auto" | "yolo" | "autoresearch";
+export type PermissionMode = "ask" | "auto" | "yolo" | "plan";
 export const PERMISSION_INFO: Record<PermissionMode, { label: string; hint: string }> = {
   ask: { label: "Manual", hint: "You approve every file change, shell command and run." },
   auto: { label: "Auto", hint: "Reads, edits inside the project and Kaggle CPU runs go ahead, and so does a local run of the project command. Shell commands, Kaggle GPU runs and a local run after the agent changed files ask first." },
   yolo: { label: "YOLO", hint: "Everything runs without asking, including shell commands and Kaggle GPU runs." },
-  autoresearch: { label: "AutoResearch", hint: "The agent runs an autonomous research loop: it proposes an idea, edits, runs, keeps or discards by the goal metric and goes again, without asking, until the target or the experiment budget is reached." },
+  plan: { label: "Plan", hint: "The agent only reads, searches and runs read-only commands, then proposes a plan you can run or revise. Nothing is changed." },
 };
+
+export const AUTORESEARCH_HINT =
+  "The agent runs an autonomous research loop: it proposes an idea, edits, runs, keeps or discards by the goal metric and goes again, until the target or the experiment budget is reached. With Auto, edits and runs of a project script go ahead without asking.";
 
 /** How hard the agent works per turn. */
 export type Effort = "low" | "medium" | "high" | "xhigh" | "ultra";
@@ -48,6 +51,7 @@ export interface ProjectSettings {
   defaultProviderId?: string | null;
   defaultModel?: string | null;
   defaultPermission?: PermissionMode | null;
+  defaultAutoresearch?: boolean;
   kaggleGpu: boolean;
   kaggleAccelerator?: string | null;
   instructions: string;
@@ -69,6 +73,8 @@ export interface Chat {
   providerId?: string | null; model?: string | null; nativeSessionId?: string | null;
   permissionMode: string; createdAt: number; updatedAt: number;
   effort: Effort;
+  /** AutoResearch switch (next to the effort slider). */
+  autoresearch?: boolean;
 }
 
 export type ToolStatus = "pending_approval" | "running" | "done" | "error" | "denied";
@@ -161,6 +167,21 @@ export interface KaggleStatus { configured: boolean; username?: string | null; c
 export interface Paper {
   id: string; title: string; authors: string[]; summary: string; published: string;
   url: string; pdfUrl?: string | null; source: "arxiv";
+}
+
+/** The project map the agent gets at the start of each turn. */
+export interface ContextMap {
+  text: string; files: number; dirs: number; readme?: string | null; configs: string[]; pdfs: string[]; truncated: boolean;
+}
+
+/** A paper saved to a project's literature list (by the user or an agent's save_paper). */
+export interface SavedPaper {
+  id: string; projectId: string; title: string; authors: string[]; year?: string | null;
+  source?: string | null; url?: string | null; note?: string | null; chatId?: string | null;
+  createdAt: number; updatedAt: number;
+}
+export interface PaperInput {
+  title: string; authors: string[]; year?: string | null; source?: string | null; url?: string | null; note?: string | null;
 }
 
 export interface LaunchInput {
@@ -274,7 +295,7 @@ export const api = {
   listChats: (projectId: string) => invoke<Chat[]>("list_chats", { projectId }),
   saveChat: (input: {
     id?: string; projectId: string; agent: AgentId; providerId?: string | null;
-    model?: string | null; title?: string; permissionMode?: string; effort?: Effort;
+    model?: string | null; title?: string; permissionMode?: string; effort?: Effort; autoresearch?: boolean;
   }) => invoke<Chat>("save_chat", { input }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
@@ -307,6 +328,10 @@ export const api = {
 
   // literature
   searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+  projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
+  listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
+  saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
+  deleteProjectPaper: (id: string) => invoke<void>("delete_project_paper", { id }),
 
   // hugging face
   hfStatus: () => invoke<HfStatus>("hf_status"),
@@ -332,7 +357,27 @@ export const api = {
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
   saveAgentDef: (d: { name: string; description: string; tools: string[]; prompt: string }) => invoke<AgentDef>("save_agent_def", d),
   deleteAgentDef: (name: string) => invoke<void>("delete_agent_def", { name }),
+
+  // project files (right panel) and attachments
+  listDir: (projectId: string, path = "") => invoke<FileEntry[]>("list_dir", { projectId, path }),
+  findFiles: (projectId: string, query: string) => invoke<FileEntry[]>("find_files", { projectId, query }),
+  readProjectFile: (projectId: string, path: string) => invoke<FilePreview>("read_project_file", { projectId, path }),
+  importFiles: (projectId: string, paths: string[], dest?: string) => invoke<string[]>("import_files", { projectId, paths, dest: dest ?? null }),
+  saveAttachment: (projectId: string, name: string, data: string, dest?: string) =>
+    invoke<string>("save_attachment", { projectId, name, data, dest: dest ?? null }),
+
+  // terminal
+  termOpen: (projectId: string, cols: number, rows: number) => invoke<string>("term_open", { projectId, cols, rows }),
+  termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),
+  termResize: (id: string, cols: number, rows: number) => invoke<void>("term_resize", { id, cols, rows }),
+  termClose: (id: string) => invoke<void>("term_close", { id }),
 };
+
+export interface FileEntry { name: string; path: string; dir: boolean; size: number; modified: number; ignored: boolean }
+export interface FilePreview {
+  path: string; size: number; kind: "text" | "image" | "pdf" | "binary" | "too_large";
+  text?: string | null; data?: string | null; mime?: string | null;
+}
 
 // ---------- events ----------
 
@@ -352,6 +397,8 @@ export const events = {
     listen<{ runId: string; samples: ResourceSample[] }>("run://resources", (e) => cb(e.payload)),
   /** New log bytes are available for runId. */
   onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
+  onTermData: (cb: (d: { id: string; data: string }) => void) => listen<{ id: string; data: string }>("term:data", (e) => cb(e.payload)),
+  onTermExit: (cb: (d: { id: string }) => void) => listen<{ id: string }>("term:exit", (e) => cb(e.payload)),
 };
 
 export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: string; keyUrl?: string; needsKey: boolean; hint?: string }> = {
@@ -366,7 +413,7 @@ export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: 
 };
 
 export const AGENT_LABELS: Record<AgentId, string> = {
-  builtin: "LabForge Agent", mlintern: "ML Intern", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
+  builtin: "Agent", mlintern: "ML Intern", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
 };
 
 export function errText(e: unknown): string {

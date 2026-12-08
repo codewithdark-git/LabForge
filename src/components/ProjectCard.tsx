@@ -1,29 +1,12 @@
-// One project on the global dashboard, plus the small compute badge used in the sidebar.
-import clsx from "clsx";
-import { Cloud, Cpu, ShieldQuestion, Sparkles, Zap } from "lucide-react";
+// One project on the home screen, as a list row.
 import type { Project, ProjectUsage, Run } from "../lib/api";
 import {
-  COMPUTE_HINT, COMPUTE_LABEL, fmtMetric, headlineMetric, isTerminalRun, projectCompute, runName, RUN_STATUS_TEXT,
-  type ComputeKind,
+  COMPUTE_HINT, fmtMetric, headlineMetric, isTerminalRun, projectCompute, runName, RUN_STATUS_TEXT,
 } from "../lib/status";
-import { formatClock, formatHours, timeAgo } from "./ui";
+import { Dot, RelTime, Skeleton, Status, formatClock, formatHours, type StatusTone } from "./ui";
 
-export function ComputeBadge({ kind, className }: { kind: ComputeKind; className?: string }) {
-  const Icon = kind === "kaggle-gpu" ? Zap : kind === "kaggle-cpu" ? Cloud : Cpu;
-  return (
-    <span
-      title={COMPUTE_HINT[kind]}
-      className={clsx(
-        "inline-flex h-[18px] shrink-0 items-center gap-1 rounded px-1.5 text-[10px] font-medium",
-        kind === "kaggle-gpu" ? "bg-accent/12 text-accent" : "bg-surface-3/70 text-fg-muted",
-        className,
-      )}
-    >
-      <Icon className="size-2.5" aria-hidden />
-      {COMPUTE_LABEL[kind]}
-    </span>
-  );
-}
+// The one relative-time rule lives in ui.tsx; re-exported for old imports.
+export { shortAgo } from "./ui";
 
 /** Last two segments of a folder path: "...\\research\\nanogpt". */
 export function shortPath(p: string) {
@@ -31,8 +14,8 @@ export function shortPath(p: string) {
   return parts.length <= 2 ? p : `…\\${parts.slice(-2).join("\\")}`;
 }
 
-const RESULT_TONE: Record<string, string> = {
-  succeeded: "text-good", failed: "text-danger", lost: "text-danger", cancelled: "text-fg-muted",
+const RESULT_TONE: Record<string, StatusTone> = {
+  succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral",
 };
 
 export interface ProjectCardData {
@@ -47,84 +30,85 @@ export interface ProjectCardData {
   attentionChatId?: string | null;
 }
 
-export default function ProjectCard({ d, now, onOpen }: { d: ProjectCardData; now: number; onOpen: () => void }) {
-  const { project, usage, activeRuns, latestRun, lastActivity, needsApproval, unseen } = d;
-  const metric = latestRun ? headlineMetric(latestRun.metrics) : null;
-  const week: { label: string; s: number }[] = usage
+/** What the project is doing, as a dot and a word: approval first, then live runs, then the last result. */
+function ProjectState({ d, now, loading }: { d: ProjectCardData; now: number; loading?: boolean }) {
+  const { activeRuns, latestRun, needsApproval } = d;
+  if (needsApproval > 0) {
+    return <Status tone="warn">{needsApproval === 1 ? "Needs approval" : `${needsApproval} chats need approval`}</Status>;
+  }
+  if (activeRuns.length) {
+    const r = activeRuns[0];
+    const word = activeRuns.length > 1
+      ? `${activeRuns.length} runs active`
+      : r.status === "running" ? "Running" : RUN_STATUS_TEXT[r.status];
+    return (
+      <Status
+        tone="live"
+        pulse
+        title={activeRuns.map(runName).join("\n")}
+        detail={activeRuns.length === 1 && r.status === "running"
+          ? <span className="tabular">{formatClock(now - (r.startedAt ?? r.createdAt))}</span>
+          : undefined}
+      >
+        {word}
+      </Status>
+    );
+  }
+  if (latestRun && isTerminalRun(latestRun.status)) {
+    const metric = headlineMetric(latestRun.metrics);
+    return (
+      <Status
+        tone={RESULT_TONE[latestRun.status] ?? "neutral"}
+        title={runName(latestRun)}
+        detail={metric
+          ? <span className="tabular">{metric[0]} <span className="text-fg-muted">{fmtMetric(metric[1])}</span></span>
+          : undefined}
+      >
+        {RUN_STATUS_TEXT[latestRun.status]}
+      </Status>
+    );
+  }
+  if (loading) return <Skeleton className="h-3 w-24" />;
+  return <span className="text-xs text-fg-subtle">No runs yet</span>;
+}
+
+export default function ProjectCard({
+  d, now, onOpen, loading,
+}: { d: ProjectCardData; now: number; onOpen: () => void; loading?: boolean }) {
+  const { project, usage, lastActivity, needsApproval, unseen } = d;
+  const kind = projectCompute(project);
+  const week = usage
     ? [
-        { label: "CPU on this PC", s: usage.localSecondsWeek },
+        { label: "This PC", s: usage.localSecondsWeek },
         { label: "Kaggle CPU", s: usage.kaggleCpuSecondsWeek },
         { label: "Kaggle GPU", s: usage.kaggleGpuSecondsWeek },
-      ].filter((x) => x.s > 0)
+      ].filter((x) => x.s > 0).map((x) => `${x.label} ${formatHours(x.s)}`)
     : [];
+  const tip = [project.path, COMPUTE_HINT[kind], week.length ? `This week: ${week.join(", ")}` : null].filter(Boolean).join("\n");
+  const reports = unseen === 1 ? "New report" : `${unseen} new reports`;
 
   return (
     <button
       type="button"
       onClick={onOpen}
-      className="group flex min-h-[168px] flex-col rounded-xl border border-border bg-surface p-4 text-left transition-[border-color,box-shadow] hover:border-accent/40 hover:shadow-pop focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45"
-      aria-label={needsApproval > 0 ? `Open project ${project.name} at the chat that needs approval` : `Open project ${project.name}`}
+      title={tip}
+      className="lf-row grid min-h-11 w-full grid-cols-[minmax(0,1fr)_minmax(0,200px)_2.5rem] items-center gap-4 rounded-lg px-3 py-1.5 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
     >
-      <div className="flex w-full items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-semibold text-fg">{project.name}</div>
-          <div className="truncate font-mono text-[11px] text-fg-subtle" title={project.path}>{shortPath(project.path)}</div>
-        </div>
-        <ComputeBadge kind={projectCompute(project)} />
-      </div>
-
-      {(needsApproval > 0 || unseen > 0) && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {needsApproval > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-warn/12 px-2 py-0.5 text-[11px] font-medium text-warn">
-              <ShieldQuestion className="size-3" aria-hidden />
-              {needsApproval === 1 ? "A chat needs approval" : `${needsApproval} chats need approval`}
-            </span>
-          )}
-          {unseen > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
-              <Sparkles className="size-3" aria-hidden />
-              {unseen === 1 ? "New report" : `${unseen} new reports`}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="mt-3 flex-1 space-y-1.5 text-xs">
-        {activeRuns.map((r) => (
-          <div key={r.id} className="flex items-center gap-2">
-            <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
-            <span className="min-w-0 flex-1 truncate text-fg">{runName(r)}</span>
-            <span className="tabular shrink-0 text-fg-muted">{r.status === "running" ? formatClock(now - (r.startedAt ?? r.createdAt)) : RUN_STATUS_TEXT[r.status]}</span>
-          </div>
-        ))}
-        {latestRun && isTerminalRun(latestRun.status) && (
-          <div className="flex items-center gap-2">
-            <span className={clsx("shrink-0 font-medium", RESULT_TONE[latestRun.status] ?? "text-fg-muted")}>{RUN_STATUS_TEXT[latestRun.status]}</span>
-            <span className="min-w-0 flex-1 truncate text-fg-muted">{runName(latestRun)}</span>
-            {metric && (
-              <span className="tabular shrink-0 font-mono text-[11px] text-fg-muted">
-                {metric[0]} <span className="text-fg">{fmtMetric(metric[1])}</span>
-              </span>
-            )}
-          </div>
-        )}
-        {!activeRuns.length && !latestRun && <div className="text-fg-subtle">No runs yet. Open the project and ask the agent to run an experiment.</div>}
-      </div>
-
-      <div className="mt-3 flex w-full items-end gap-3 border-t border-border/70 pt-2.5">
-        {week.length > 0 ? (
-          <div className="flex min-w-0 flex-1 flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-fg-muted">
-            {week.map((w) => (
-              <span key={w.label} className="tabular whitespace-nowrap">{w.label} <span className="font-medium text-fg">{formatHours(w.s)}</span></span>
-            ))}
-            <span className="text-fg-subtle">this week</span>
-          </div>
-        ) : (
-          <span className="flex-1 text-[11px] text-fg-subtle">No compute used this week</span>
-        )}
-        {lastActivity ? <span className="tabular shrink-0 text-[11px] text-fg-subtle">{timeAgo(lastActivity, now)}</span> : null}
-      </div>
+      {/* No aria-label: the row's own text (name, state, report dot, time) names the button. */}
+      <span className="min-w-0">
+        <span className="flex items-center gap-2">
+          <span className="truncate text-[13px] font-medium leading-5 text-fg" title={project.name}>{project.name}</span>
+          {needsApproval > 0 && <span className="sr-only">, opens the chat that needs approval</span>}
+          {unseen > 0 && <Dot tone="live" label={reports} />}
+        </span>
+        <span className="block truncate font-mono text-xs leading-4 text-fg-subtle">{shortPath(project.path)}</span>
+      </span>
+      <span className="flex min-w-0">
+        <ProjectState d={d} now={now} loading={loading} />
+      </span>
+      <span className="flex justify-end">
+        <RelTime ms={lastActivity} now={now} />
+      </span>
     </button>
   );
 }

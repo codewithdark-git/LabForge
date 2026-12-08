@@ -1,19 +1,19 @@
-// Chats: per-project conversation list, transcript and composer.
-// Model, permissions and tool approvals live in the composer (components/Composer.tsx).
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import clsx from "clsx";
-import { ArrowDown, Bot, FolderCog, GraduationCap, MessagesSquare, MoreHorizontal, Pencil, Plus, Settings2, SquareTerminal, Trash2 } from "lucide-react";
+// Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
+// (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { TriangleAlert, ArrowDown, Plus } from "lucide-react";
 import {
-  AGENT_LABELS, api, errText, events, isBuiltinAgent, type AgentId, type Chat, type ExternalAgentId, type Message, type Provider,
+  api, errText, events, isBuiltinAgent, type AgentId, type Chat, type Message, type Provider,
 } from "../lib/api";
 import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { useApp } from "../lib/store";
-import { isBusy, useChatStatus, useLive } from "../lib/status";
-import { Button, EmptyState, ErrorNote, Input, Skeleton, timeAgo, useNow } from "../components/ui";
-import MessageView from "../components/MessageView";
-import StatusBadge, { Dots } from "../components/StatusBadge";
+import { useChats } from "../lib/chats";
+import { isBusy, useChatStatus } from "../lib/status";
+import { agentLabel } from "../lib/labels";
+import { Button, EmptyState, ErrorNote, IconButton, MissingProviderNotice, Notice, SectionHeader, Skeleton, cn } from "../components/ui";
+import MessageView, { planItems } from "../components/MessageView";
+import { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
-import { MenuItem, Popover } from "../components/PermissionPicker";
 import type { ToolPart } from "../components/ApprovalBar";
 
 const EXAMPLES: { title: string; prompt: string }[] = [
@@ -30,6 +30,9 @@ const INTERN_EXAMPLES: { title: string; prompt: string }[] = [
   { title: "Beat my best result", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
 ];
 
+/** Last known message count per chat, so reopening a chat picks its layout before the transcript loads. */
+const knownCounts = new Map<string, number>();
+
 /** Run ids named by a hidden notice message (for the "No new findings from run X" line). */
 function runIdsOf(m?: Message): string[] | undefined {
   if (!m?.hidden) return undefined;
@@ -37,207 +40,28 @@ function runIdsOf(m?: Message): string[] | undefined {
   return ids.length ? Array.from(new Set(ids)) : undefined;
 }
 
-// ---------- chat list ----------
-
-function ChatList({
-  chats, chatId, running, creating, error, onNew,
-}: {
-  chats: Chat[] | null; chatId: string | null; running: Set<string>; creating: boolean; error: string | null; onNew: (agent: AgentId) => void;
-}) {
-  const [menu, setMenu] = useState(false);
-  const statuses = useLive((s) => s.byChat);
-  const unseen = useLive((s) => s.unseen);
-  const now = useNow(true, 60_000);
-  return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-border">
-      <div className="flex h-12 items-center justify-between px-3">
-        <span className="text-xs font-semibold text-fg-muted">Chats</span>
-        <Popover
-          open={menu}
-          onOpenChange={setMenu}
-          side="bottom"
-          align="end"
-          disabled={creating}
-          triggerLabel="New chat"
-          triggerTitle="New chat"
-          triggerClass="px-1.5"
-          trigger={<Plus className="size-4" />}
-          panelClass="w-72"
-        >
-          <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-fg-subtle">New chat with</div>
-          <MenuItem
-            icon={<Bot className="size-3.5" />}
-            label="Research agent"
-            hint="Reads and edits your code, runs experiments locally or on Kaggle, reports results."
-            onSelect={() => { setMenu(false); onNew("builtin"); }}
-          />
-          <MenuItem
-            icon={<GraduationCap className="size-3.5 text-accent" />}
-            label="ML Intern"
-            hint="An ML engineer for the Hugging Face ecosystem: researches papers, models and datasets, validates, trains and pushes to the Hub."
-            onSelect={() => { setMenu(false); onNew("mlintern"); }}
-          />
-        </Popover>
-      </div>
-      {error && <div className="px-3 pb-2"><ErrorNote error={error} /></div>}
-      <nav className="min-h-0 flex-1 space-y-px overflow-y-auto px-2 pb-6" aria-label="Chats">
-        {!chats && (
-          <div className="space-y-3 px-2 py-2">
-            <Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-1/2" /><Skeleton className="h-3 w-2/3" />
-          </div>
-        )}
-        {chats?.length === 0 && (
-          <div className="px-2 py-2 text-xs leading-relaxed text-fg-muted">No chats yet. Press + to start one.</div>
-        )}
-        {chats?.map((c) => {
-          const st = statuses[c.id];
-          const active = c.id === chatId;
-          const isNew = !!unseen[c.id] && !active;
-          return (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => useApp.getState().openChat(c.id)}
-              aria-current={active || undefined}
-              className={clsx(
-                "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors",
-                active ? "bg-surface-2" : "hover:bg-surface-2/60",
-              )}
-            >
-              <span className="min-w-0 flex-1">
-                <span className={clsx("block truncate text-[13px]", isNew ? "font-semibold text-fg" : active ? "text-fg" : "text-fg-muted")}>
-                  {c.title || "New chat"}
-                </span>
-                <span className="block truncate text-[11px] text-fg-subtle">
-                  {c.agent === "mlintern" || (LOCAL_AGENTS_ENABLED && !isBuiltinAgent(c.agent)) ? `${AGENT_LABELS[c.agent] ?? c.agent} · ` : ""}
-                  {c.permissionMode === "autoresearch" ? "AutoResearch · " : ""}{timeAgo(c.updatedAt, now)}
-                </span>
-              </span>
-              {st && st.state !== "idle" ? (
-                <StatusBadge status={st} variant="icon" />
-              ) : running.has(c.id) ? (
-                <StatusBadge status="thinking" variant="icon" />
-              ) : isNew ? (
-                <span className="size-2 shrink-0 rounded-full bg-accent" role="status" aria-label="New report" title="New report" />
-              ) : null}
-            </button>
-          );
-        })}
-      </nav>
-    </aside>
-  );
-}
-
-// ---------- header ----------
-
-function ChatHeader({
-  chat, running, onRename, onDelete, onOpenTerminal,
-}: {
-  chat: Chat; running: boolean; onRename: (t: string) => Promise<void>; onDelete: () => Promise<void>; onOpenTerminal: () => void;
-}) {
-  const status = useChatStatus(chat.id);
-  const [menu, setMenu] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [title, setTitle] = useState(chat.title);
-
-  useEffect(() => { setEditing(false); setConfirmDelete(false); setTitle(chat.title); }, [chat.id, chat.title]);
-  useEffect(() => { if (!menu) setConfirmDelete(false); }, [menu]);
-
-  const commit = async () => {
-    const t = title.trim();
-    setEditing(false);
-    if (t && t !== chat.title) await onRename(t);
-    else setTitle(chat.title);
-  };
-
-  return (
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border px-5">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        {editing ? (
-          <Input
-            autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") { e.preventDefault(); commit(); }
-              if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setTitle(chat.title); setEditing(false); }
-            }}
-            aria-label="Chat title"
-            className="h-7 max-w-md text-sm"
-          />
-        ) : (
-          <h1 className="truncate text-sm font-semibold text-fg" title={chat.title} onDoubleClick={() => setEditing(true)}>
-            {chat.title || "New chat"}
-          </h1>
-        )}
-        {chat.agent === "mlintern" && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
-            <GraduationCap className="size-3" /> ML Intern
-          </span>
-        )}
-        <StatusBadge status={status ?? (running ? "thinking" : null)} className="shrink-0" />
-      </div>
-      <Popover
-        open={menu}
-        onOpenChange={setMenu}
-        side="bottom"
-        align="end"
-        triggerLabel="Chat actions"
-        triggerTitle="Chat actions"
-        triggerClass="px-1.5"
-        trigger={<MoreHorizontal className="size-4" />}
-        panelClass="w-56"
-      >
-        {confirmDelete ? (
-          <div className="space-y-2 p-2">
-            <div className="text-xs text-fg">Delete this chat and its messages? This cannot be undone.</div>
-            <div className="flex justify-end gap-1.5">
-              <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>Keep</Button>
-              <Button size="sm" variant="danger" onClick={async () => { setMenu(false); await onDelete(); }}>Delete</Button>
-            </div>
-          </div>
-        ) : (
-          <>
-            <MenuItem icon={<Pencil className="size-3.5" />} label="Rename" onSelect={() => { setMenu(false); setEditing(true); }} />
-            <MenuItem
-              icon={<FolderCog className="size-3.5" />}
-              label="Project settings"
-              hint="Default model, permissions and compute"
-              onSelect={() => { setMenu(false); useApp.getState().setView("project-settings"); }}
-            />
-            {LOCAL_AGENTS_ENABLED && !isBuiltinAgent(chat.agent) && (
-              <MenuItem icon={<SquareTerminal className="size-3.5" />} label="Open in terminal" onSelect={() => { setMenu(false); onOpenTerminal(); }} />
-            )}
-            <div className="my-1 border-t border-border" />
-            <MenuItem icon={<Trash2 className="size-3.5 text-danger" />} tone="danger" label="Delete chat" onSelect={() => setConfirmDelete(true)} />
-          </>
-        )}
-      </Popover>
-    </header>
-  );
-}
-
 // ---------- page ----------
 
 export default function ChatPage() {
   const projectId = useApp((s) => s.projectId);
-  const chatId = useApp((s) => s.chatId);
+  const storeChatId = useApp((s) => s.chatId);
   const project = useApp((s) => s.projects.find((p) => p.id === s.projectId) ?? null);
 
-  const [chats, setChats] = useState<Chat[] | null>(null);
-  const [listError, setListError] = useState<string | null>(null);
+  const chats = useChats((s) => (s.projectId === projectId ? s.chats : null));
+  // The open chat, or (in the same render) the default one: the most recent chat of the project. The
+  // store catches up in an effect below; resolving it here avoids a frame of "No chat open".
+  const chatId = chats && !(storeChatId && chats.some((c) => c.id === storeChatId)) ? chats[0]?.id ?? null : storeChatId;
+  const running = useChats((s) => s.running);
+  const creating = useChats((s) => s.creating);
+  const listError = useChats((s) => s.error);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providersLoading, setProvidersLoading] = useState(true);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
-  const [running, setRunning] = useState<Set<string>>(new Set());
   const [messages, setMessages] = useState<Message[] | null>(null);
   const [msgError, setMsgError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [stuck, setStuck] = useState(true);
 
@@ -252,15 +76,7 @@ export default function ChatPage() {
   const isRunning = !!chatId && (running.has(chatId) || isBusy(status?.state));
 
   const loadChats = useCallback(async () => {
-    if (!projectId) return;
-    try {
-      const list = await api.listChats(projectId);
-      setChats(list.sort((a, b) => b.updatedAt - a.updatedAt));
-      setListError(null);
-    } catch (e) {
-      setListError(`Could not load chats: ${errText(e)}`);
-      setChats((c) => c ?? []);
-    }
+    if (projectId) await useChats.getState().load(projectId);
   }, [projectId]);
 
   const loadProviders = useCallback(async () => {
@@ -280,10 +96,9 @@ export default function ChatPage() {
 
   // Initial data.
   useEffect(() => {
-    setChats(null);
     loadChats();
     loadProviders();
-    api.runningTurns().then((ids) => setRunning(new Set(ids))).catch(() => { /* ignore */ });
+    api.runningTurns().then((ids) => ids.forEach((id) => useChats.getState().setRunning(id, true))).catch(() => { /* ignore */ });
   }, [loadChats, loadProviders]);
 
   // Pick up providers added in Settings when the window regains focus.
@@ -296,9 +111,9 @@ export default function ChatPage() {
   // Default selection: most recent chat of this project.
   useEffect(() => {
     if (!chats) return;
-    if (chatId && chats.some((c) => c.id === chatId)) return;
+    if (storeChatId && chats.some((c) => c.id === storeChatId)) return;
     useApp.setState({ chatId: chats[0]?.id ?? null });
-  }, [chats, chatId]);
+  }, [chats, storeChatId]);
 
   // Load the transcript of the open chat.
   useEffect(() => {
@@ -330,108 +145,98 @@ export default function ChatPage() {
       });
     });
     const unDone = events.onChatDone((d) => {
-      setRunning((prev) => {
-        if (!prev.has(d.chatId)) return prev;
-        const n = new Set(prev); n.delete(d.chatId); return n;
-      });
+      useChats.getState().setRunning(d.chatId, false);
       if (d.chatId === chatRef.current && d.error) setTurnError(d.error);
       loadChats(); // titles and ordering may have changed
     });
     return () => { unUpdate.then((f) => f()); unDone.then((f) => f()); };
   }, [loadChats]);
 
-  // Auto-scroll to bottom unless the user scrolled up.
-  useLayoutEffect(() => {
+  // Auto-scroll to the bottom unless the user scrolled up: a new message glides into view, streamed
+  // text follows instantly (smooth scrolling while text streams would lag behind it).
+  const msgCount = messages?.length ?? 0;
+  const lastCount = useRef(0);
+  const gliding = useRef(false);
+  const glideTimer = useRef<number | undefined>(undefined);
+  const scrollToEnd = (smooth: boolean) => {
     const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages, isRunning, turnError, status?.state]);
+    if (!el) return;
+    if (!smooth) { el.scrollTop = el.scrollHeight; return; }
+    gliding.current = true;
+    window.clearTimeout(glideTimer.current);
+    glideTimer.current = window.setTimeout(() => { gliding.current = false; }, 700);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+  useLayoutEffect(() => {
+    const grew = msgCount > lastCount.current && lastCount.current > 0;
+    lastCount.current = msgCount;
+    if (stick.current) scrollToEnd(grew);
+  }, [messages, isRunning, turnError, status?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => window.clearTimeout(glideTimer.current), []);
 
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
     const at = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    // While gliding to the end the intermediate positions are not the user scrolling away.
+    if (gliding.current) { if (at) gliding.current = false; else return; }
     stick.current = at;
     if (at !== stuck) setStuck(at);
   };
   const jumpToBottom = () => {
-    const el = scroller.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
     stick.current = true;
     setStuck(true);
+    scrollToEnd(true);
   };
 
-  const replaceChat = (c: Chat) => setChats((prev) => (prev ?? []).map((x) => (x.id === c.id ? c : x)));
+  const replaceChat = (c: Chat) => useChats.getState().upsert(c);
 
   const newChat = async (agent: AgentId = "builtin") => {
-    if (!projectId || creating) return;
-    setCreating(true);
-    setListError(null);
-    try {
-      // No provider/model/permission: the backend applies the project's defaults.
-      const c = await api.saveChat({ projectId, agent });
-      setChats((prev) => [c, ...(prev ?? []).filter((x) => x.id !== c.id)]);
-      useApp.getState().openChat(c.id);
-      loadProviders();
-    } catch (e) {
-      setListError(`Could not start a chat: ${errText(e)}`);
-    } finally {
-      setCreating(false);
-    }
+    if (await useChats.getState().create(agent)) loadProviders();
   };
 
+  // The last message sent, so a failed turn can be retried without retyping it.
+  const lastSent = useRef("");
   const send = async (text: string): Promise<boolean> => {
     if (!chatId) return false;
+    lastSent.current = text;
     setTurnError(null);
     setActionError(null);
     stick.current = true;
     setStuck(true);
-    setRunning((prev) => new Set(prev).add(chatId));
+    useChats.getState().setRunning(chatId, true);
     try {
       await api.sendMessage(chatId, text);
       if (chat && (chat.title === "New chat" || !chat.title.trim())) setTimeout(loadChats, 400);
       return true;
     } catch (e) {
-      setRunning((prev) => { const n = new Set(prev); n.delete(chatId); return n; });
+      useChats.getState().setRunning(chatId, false);
       setTurnError(errText(e));
       return false;
     }
   };
 
+  // A failed send leaves its text in the box; once the retry goes through, clear it so it is not sent twice.
+  const retry = async () => {
+    const text = lastSent.current;
+    if (!text || isRunning) return;
+    const typed = draft.trim();
+    if (await send(text) && typed && text.startsWith(typed)) setDraft("");
+  };
+  const turnNote = turnError && (
+    <Notice
+      tone="danger"
+      role="alert"
+      icon={<TriangleAlert />}
+      action={lastSent.current ? <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button> : undefined}
+    >
+      {turnError}
+    </Notice>
+  );
+
   const stop = async () => {
     if (!chatId) return;
     try { await api.stopTurn(chatId); } catch (e) { setActionError(`Could not stop: ${errText(e)}`); }
-  };
-
-  const rename = async (title: string) => {
-    if (!chat) return;
-    try {
-      replaceChat(await api.saveChat({
-        id: chat.id, projectId: chat.projectId, agent: chat.agent, providerId: chat.providerId ?? null,
-        model: chat.model ?? null, permissionMode: chat.permissionMode, title,
-      }));
-    } catch (e) {
-      setActionError(`Could not rename the chat: ${errText(e)}`);
-    }
-  };
-
-  const openTerminal = async () => {
-    if (!chat || isBuiltinAgent(chat.agent) || !projectId) return;
-    setActionError(null);
-    try { await api.openAgentTerminal(chat.agent as ExternalAgentId, projectId); }
-    catch (e) { setActionError(`Could not open a terminal: ${errText(e)}`); }
-  };
-
-  const deleteChat = async () => {
-    if (!chat) return;
-    try {
-      if (running.has(chat.id)) await api.stopTurn(chat.id).catch(() => { /* ignore */ });
-      await api.deleteChat(chat.id);
-      setChats((prev) => (prev ?? []).filter((c) => c.id !== chat.id));
-      useApp.setState({ chatId: null });
-    } catch (e) {
-      setActionError(`Could not delete chat: ${errText(e)}`);
-    }
   };
 
   const enabledProviders = providers.filter((p) => p.enabled);
@@ -447,131 +252,236 @@ export default function ChatPage() {
     if (!isRunning || !lastMsg || lastMsg.role === "user") return [];
     return lastMsg.parts.filter((p): p is ToolPart => p.type === "tool" && p.status === "pending_approval");
   }, [messages, isRunning]);
+  // Publish the plan and sub-agents of this chat for the Tasks panel.
+  useEffect(() => {
+    const setWork = useChats.getState().setWork;
+    if (!chatId || !messages) { setWork(null); return; }
+    let plan: ReturnType<typeof planItems> = [];
+    const subAgents: { id: string; agent: string; task: string; running: boolean }[] = [];
+    for (const m of messages) {
+      for (const p of m.parts) {
+        if (p.type !== "tool") continue;
+        if (p.name === "update_plan" && p.status !== "error") plan = planItems(p as ToolPart);
+        if (p.name === "delegate") {
+          let a: { agent?: string; task?: string } = {};
+          try { a = JSON.parse(p.input || "{}"); } catch { /* partial input while streaming */ }
+          subAgents.push({ id: p.id, agent: a.agent || "sub-agent", task: a.task || "", running: p.status === "running" && isRunning });
+        }
+      }
+    }
+    setWork({ chatId, plan, subAgents: subAgents.slice(-6).reverse(), live: isRunning });
+  }, [messages, chatId, isRunning]);
+  useEffect(() => () => useChats.getState().setWork(null), []);
+
+  // Buttons of a proposed plan card: Run switches Plan to Auto and starts; Revise prefills the box.
+  const planAction = useChats((s) => s.planAction);
+  const handledPlan = useRef(0);
+  useEffect(() => {
+    if (!planAction || planAction.n === handledPlan.current || planAction.chatId !== chatId || !chat) return;
+    handledPlan.current = planAction.n;
+    if (planAction.kind === "revise") {
+      setDraft("Revise the plan: ");
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
+      return;
+    }
+    void (async () => {
+      if (chat.permissionMode === "plan") {
+        try {
+          replaceChat(await api.saveChat({
+            id: chat.id, projectId: chat.projectId, agent: chat.agent, providerId: chat.providerId ?? null,
+            model: chat.model ?? null, permissionMode: "auto", title: chat.title, effort: chat.effort, autoresearch: !!chat.autoresearch,
+          }));
+        } catch (e) {
+          setActionError(`Could not switch to Auto: ${errText(e)}`);
+          return;
+        }
+      }
+      await send("Run the plan you proposed above, step by step. Keep the plan checklist current with update_plan.");
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planAction]);
+
   const last = messages?.[messages.length - 1];
   const waitingFirstToken = isRunning && (!last || last.role === "user");
+  // One "thinking" cue, in the transcript: trailing dots while nothing in the live message shows
+  // progress itself (a running step, live reasoning or streaming text already does).
+  const lastShowsProgress = !!last && last.role !== "user" && !last.hidden && (
+    last.parts.some((p) => p.type === "tool" && (p.status === "running" || p.status === "pending_approval"))
+    || (() => { const t = last.parts[last.parts.length - 1]; return !!t && (t.type === "text" || t.type === "reasoning") && !!t.text.trim(); })()
+  );
+  const showThinking = isRunning && !!messages && status?.state !== "waiting_run" && status?.state !== "waiting_approval"
+    && (waitingFirstToken || !lastShowsProgress);
+  useEffect(() => { if (chatId && messages) knownCounts.set(chatId, messages.length); }, [chatId, messages]);
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => { if (chatId) setDrafts((d) => ({ ...d, [chatId]: s })); };
 
-  return (
-    <div className="flex min-h-0 flex-1">
-      <ChatList chats={chats} chatId={chatId} running={running} creating={creating} error={listError} onNew={newChat} />
+  // A chat with no messages yet: the greeting and the composer sit together in the middle; with the
+  // first message the composer docks at the bottom. The composer keeps its place in the tree either
+  // way, so its attachments and focus survive the switch.
+  // Before the transcript arrives, guess from what we know so the layout does not jump on load: the
+  // last count seen in this window, else an untouched chat (never renamed, never updated) is empty.
+  const known = chatId ? knownCounts.get(chatId) : undefined;
+  const probablyEmpty = !!chat && (known != null ? known === 0 : chat.createdAt === chat.updatedAt || chat.title === "New chat");
+  const empty = !isRunning && !msgError && (messages ? messages.length === 0 : probablyEmpty);
+  const notes = chat && (
+    <>
+      {noProviders && (
+        // The composer's model chip is the action here, so the note only points to it.
+        <MissingProviderNotice hint="Add one from the model menu below." />
+      )}
+      {providerGone && (
+        <Notice tone="warn" role="status" icon={<TriangleAlert />}>
+          This chat's model provider was removed or turned off. Pick another model below.
+        </Notice>
+      )}
+      {localAgentOff && (
+        <Notice tone="warn" role="status" icon={<TriangleAlert />}>
+          This chat uses {agentLabel(chat.agent)}, and local agents are turned off for now. Start a new chat to keep working.
+        </Notice>
+      )}
+      <ErrorNote error={providersError} />
+      <ErrorNote error={listError} />
+      <ErrorNote error={msgError} />
+    </>
+  );
 
-      <section className="flex min-w-0 flex-1 flex-col bg-bg">
-        {!chat ? (
-          <div className="flex flex-1 items-center justify-center px-6">
-            <EmptyState
-              icon={<MessagesSquare className="size-5" />}
-              title={chats === null ? "Loading chats…" : chats.length ? "Pick a chat on the left" : "Start your first chat"}
-              action={chats === null ? undefined : (
-                <div className="flex gap-2">
-                  <Button variant="primary" size="sm" loading={creating} onClick={() => newChat("builtin")}><Plus className="size-3.5" /> New chat</Button>
-                  <Button variant="secondary" size="sm" disabled={creating} onClick={() => newChat("mlintern")}><GraduationCap className="size-3.5" /> ML Intern</Button>
-                </div>
-              )}
-            >
-              The agent works inside {project?.name ?? "this project"}: it reads code, edits files, searches papers and launches runs.
-            </EmptyState>
-          </div>
+  if (!chat) {
+    if (chats === null && !listError) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="mx-auto w-full max-w-[760px] flex-1 px-8 pt-8"><TranscriptSkeleton /></div>
+        </div>
+      );
+    }
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center px-8">
+        {chats === null ? (
+          <div className="w-full max-w-[480px]"><ErrorNote error={listError} /></div>
         ) : (
-          <>
-            <ChatHeader chat={chat} running={isRunning} onRename={rename} onDelete={deleteChat} onOpenTerminal={openTerminal} />
-
-            <div className="relative min-h-0 flex-1">
-              <div ref={scroller} onScroll={onScroll} className="lf-transcript absolute inset-0 overflow-y-auto">
-                <div className="mx-auto max-w-3xl space-y-6 px-5 pb-4 pt-6">
-                  {noProviders && (
-                    <Banner
-                      text="The agent needs a model provider before it can answer (NVIDIA NIM, OpenRouter, Groq, Ollama…)."
-                      action={<Button size="sm" variant="secondary" onClick={() => useApp.getState().openSettings("providers")}><Settings2 className="size-3.5" /> Add a provider</Button>}
-                    />
-                  )}
-                  {providerGone && <Banner text="This chat's model provider was removed or turned off. Pick another model in the box below." />}
-                  {localAgentOff && (
-                    <Banner text={`This chat uses ${AGENT_LABELS[chat.agent] ?? chat.agent}, and local agents are turned off for now. Start a new chat to use the LabForge Agent.`} />
-                  )}
-                  <ErrorNote error={providersError} />
-                  <ErrorNote error={msgError} />
-                  {!messages && !msgError && (
-                    <div className="space-y-3 py-6">
-                      <Skeleton className="ml-auto h-8 w-1/2" /><Skeleton className="h-3 w-5/6" /><Skeleton className="h-3 w-2/3" />
-                    </div>
-                  )}
-                  {messages && messages.length === 0 && !isRunning && (
-                    <div className="pt-8">
-                      <div className="text-lg font-semibold text-fg">{chat.agent === "mlintern" ? "What should ML Intern build?" : "What should we work on?"}</div>
-                      <div className="mt-1 text-xs leading-relaxed text-fg-muted">
-                        Ask about {project?.name ?? "this project"} or pick a starting point. Long runs keep going after the reply; the result is reported here when they finish.
-                      </div>
-                      <div className="mt-5 grid gap-2 sm:grid-cols-2">
-                        {(chat.agent === "mlintern" ? INTERN_EXAMPLES : EXAMPLES).map((ex) => (
-                          <button
-                            key={ex.prompt}
-                            type="button"
-                            onClick={() => setDraft(ex.prompt)}
-                            className="rounded-lg bg-surface px-3.5 py-3 text-left transition-colors hover:bg-surface-2"
-                          >
-                            <span className="block text-xs font-medium text-fg">{ex.title}</span>
-                            <span className="mt-1 block text-xs leading-relaxed text-fg-muted">{ex.prompt}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {messages?.map((m, i) => (
-                    <MessageView
-                      key={m.id}
-                      message={m}
-                      chatId={chat.id}
-                      live={isRunning && i === messages.length - 1}
-                      noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
-                    />
-                  ))}
-                  {waitingFirstToken && (
-                    <div className="flex h-5 items-center px-1 text-fg-subtle" role="status" aria-label="The agent is thinking"><Dots /></div>
-                  )}
-                  <ErrorNote error={turnError} />
-                  <ErrorNote error={actionError} />
-                </div>
-              </div>
-              {!stuck && (
-                <button
-                  type="button"
-                  onClick={jumpToBottom}
-                  className="animate-lf-fade absolute bottom-2 left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 text-xs text-fg-muted shadow-pop hover:text-fg"
-                >
-                  {isRunning ? <Dots /> : <ArrowDown className="size-3.5" />} Jump to latest
-                </button>
-              )}
-            </div>
-
-            <Composer
-              chat={chat}
-              project={project}
-              providers={providers}
-              defaultProviderId={defaultProviderId}
-              providersLoading={providersLoading}
-              running={isRunning}
-              status={status ?? (isRunning ? { chatId: chat.id, state: "thinking", message: "", updatedAt: 0 } : undefined)}
-              pending={pending}
-              draft={draft}
-              setDraft={setDraft}
-              onSend={send}
-              onStop={stop}
-              onChatChange={replaceChat}
-              onError={setActionError}
-            />
-          </>
+          <EmptyState
+            title={chats.length ? "No chat open" : "No chats yet"}
+            action={<Button variant="primary" loading={creating} onClick={() => newChat("builtin")}>{!creating && <Plus className="size-3.5" />}New chat</Button>}
+          >
+            {chats.length ? "Pick a chat in the sidebar, or start a new one." : `Start a chat to work on ${project?.name ?? "this project"}.`}
+            {listError && <div className="mt-3 text-left"><ErrorNote error={listError} /></div>}
+          </EmptyState>
         )}
-      </section>
-    </div>
+      </div>
+    );
+  }
+
+  const examples = chat.agent === "mlintern" ? INTERN_EXAMPLES : EXAMPLES;
+
+  return (
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scroller}
+          onScroll={onScroll}
+          onWheel={() => { gliding.current = false; }}
+          className={cn(
+            "lf-transcript absolute inset-0 overflow-y-auto [scrollbar-gutter:stable_both-edges]",
+            !empty && "[mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)]",
+          )}
+        >
+          {empty ? (
+            <div key={chat.id} className="mx-auto flex min-h-full max-w-[760px] animate-lf-rise flex-col justify-end gap-3 px-8 pb-7 pt-8">
+              {notes}
+              <div className="px-1">
+                <h1 className="font-display text-[28px] font-medium leading-tight text-fg">
+                  {chat.agent === "mlintern" ? "What should ML Intern build?" : "What should we work on?"}
+                </h1>
+                {project?.path && (
+                  <p className="mt-1.5 truncate font-mono text-xs text-fg-subtle" title={project.path}>{project.path}</p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[760px] space-y-6 px-8 pb-8 pt-8">
+              {notes}
+              {!messages && !msgError && <TranscriptSkeleton />}
+              {messages?.map((m, i) => (
+                <MessageView
+                  key={m.id}
+                  message={m}
+                  chatId={chat.id}
+                  live={isRunning && i === messages.length - 1}
+                  noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
+                  last={i === messages.length - 1}
+                />
+              ))}
+              {showThinking && (
+                <div className="flex h-6 animate-lf-fade items-center text-fg-subtle" role="status" aria-label="The agent is thinking"><Dots /></div>
+              )}
+              {turnNote}
+              <ErrorNote error={actionError} />
+            </div>
+          )}
+        </div>
+        {!stuck && !empty && (
+          <IconButton
+            label="Jump to latest"
+            onClick={jumpToBottom}
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 animate-lf-pop rounded-full bg-raised shadow-pop hover:bg-surface-2"
+          >
+            <ArrowDown />
+            {isRunning && <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent" aria-hidden />}
+          </IconButton>
+        )}
+      </div>
+
+      <div className={empty ? "flex min-h-0 flex-1 flex-col" : "shrink-0"}>
+        <Composer
+          chat={chat}
+          project={project}
+          providers={providers}
+          defaultProviderId={defaultProviderId}
+          providersLoading={providersLoading}
+          running={isRunning}
+          status={status ?? (isRunning ? { chatId: chat.id, state: "thinking", message: "", updatedAt: 0 } : undefined)}
+          pending={pending}
+          draft={draft}
+          setDraft={setDraft}
+          onSend={send}
+          onStop={stop}
+          onChatChange={replaceChat}
+          onError={setActionError}
+          centered={empty}
+        />
+        {empty && (
+          <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-8">
+            {(turnError || actionError) && <div className="mb-3 space-y-2">{turnNote}<ErrorNote error={actionError} /></div>}
+            <SectionHeader title="Suggestions" className="mb-0 px-3" />
+            <ul>
+              {examples.map((ex) => (
+                <li key={ex.prompt}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(ex.prompt);
+                      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
+                    }}
+                    title={ex.prompt}
+                    className="lf-row group flex h-9 w-full min-w-0 items-center gap-3 rounded-lg px-3 text-left text-[13px] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+                  >
+                    <span className="shrink-0 text-fg">{ex.title}</span>
+                    <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle group-hover:text-fg-muted">{ex.prompt}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
-function Banner({ text, action }: { text: string; action?: ReactNode }) {
+function TranscriptSkeleton() {
   return (
-    <div className="flex items-center gap-3 rounded-lg border border-warn/30 bg-warn/5 px-3 py-2 text-xs text-fg">
-      <span className="min-w-0 flex-1 leading-relaxed">{text}</span>
-      {action}
+    <div className="space-y-4" aria-hidden>
+      <Skeleton className="ml-auto h-10 w-2/5 rounded-xl" />
+      <div className="space-y-2.5"><Skeleton className="h-3 w-5/6" /><Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-1/2" /></div>
     </div>
   );
 }

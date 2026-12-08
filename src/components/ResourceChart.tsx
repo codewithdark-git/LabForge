@@ -2,21 +2,35 @@
 // CPU runs (local or Kaggle CPU) -> CPU % and RAM; Kaggle GPU runs -> GPU utilization, GPU memory,
 // power and temperature, one line per GPU (2 x T4 gives two lines).
 import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
-import clsx from "clsx";
-import { Activity, Cpu, Zap } from "lucide-react";
 import type { ResourceSample, ResourceSummary, Run } from "../lib/api";
-import { downsample, niceStep, ticks, useWidth, type Pt } from "./MetricChart";
-import { formatMb } from "./ui";
+import { isTerminalRun } from "../lib/status";
+import { AXIS_TEXT, CHART_PAD, ChartTip, Legend, TipRow, downsample, niceStep, seriesColor, ticks, useWidth, type Pt } from "./chart";
+import { EmptyState, Stat, formatDuration, formatMb } from "./ui";
 
-const H = 120;
-const PAD = { l: 40, r: 10, t: 8, b: 20 };
+/** Height of one resource chart's plot; loading skeletons reserve the same space. */
+export const RESOURCE_CHART_H = 120;
+const H = RESOURCE_CHART_H;
+const PAD = CHART_PAD;
 const MAX_POINTS = 1500;
-const LIVE: Run["status"][] = ["submitting", "waiting_user", "queued", "running"];
 
 const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
-/** "0:00", "4:30", "1:05:00" from seconds. */
-function clock(s: number) {
+// ---------- unit formatters (shared with GpuActivity) ----------
+
+/** "42%". "–" when missing. */
+export const formatPct = (v?: number | null) => (num(v) ? `${Math.round(v)}%` : "–");
+/** "70 W". "–" when missing. */
+export const formatW = (v?: number | null) => (num(v) ? `${Math.round(v)} W` : "–");
+/** "4.2 Wh", "36 Wh", "1.25 kWh". "–" when missing. */
+export const formatWh = (v?: number | null) =>
+  !num(v) ? "–" : v >= 1000 ? `${(v / 1000).toFixed(2)} kWh` : `${v.toFixed(v < 10 ? 1 : 0)} Wh`;
+const celsius = (v: number) => `${Math.round(v)} °C`;
+
+/**
+ * Time-axis label from seconds since the start: "0:00", "4:30", "1:05:00". Unlike ui's formatClock
+ * it keeps the m:ss shape under a minute, so axis ticks line up as one sequence.
+ */
+function axisClock(s: number) {
   const t = Math.max(0, Math.round(s));
   const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), r = t % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
@@ -33,6 +47,8 @@ interface Line { label: string; pts: Pt[] }
 interface ChartSpec {
   id: string;
   title: string;
+  /** Scope of the reading, shown on hover over the title. */
+  hint?: string;
   /** Formats a value with its unit. */
   fmt: (v: number) => string;
   /** Fixed y range (e.g. 0..100 for percentages); otherwise fitted to the data from 0. */
@@ -98,39 +114,29 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
   const h = hover != null && hover >= 0 && hover < base.length ? hover : null;
   const hx = h != null && geom ? geom.sx(base[h].x) : 0;
   const hoverVals = h != null
-    ? lines.map((l) => {
+    ? lines.map((l, i) => {
       const tx = base[h].x;
       // Closest point of this line to the hovered time.
       let best: Pt | null = null;
       for (const p of l.pts) if (!best || Math.abs(p.x - tx) < Math.abs(best.x - tx)) best = p;
-      return { label: l.label, v: best?.y ?? null };
+      return { label: l.label, v: best?.y ?? null, color: seriesColor(i) };
     })
     : [];
   const latest = lines.map((l) => l.pts[l.pts.length - 1]?.y).filter(num);
   const multi = lines.length > 1;
 
   return (
-    <figure className="m-0 min-w-0 rounded-md border border-border bg-surface px-2.5 pb-1.5 pt-2">
-      <figcaption className="mb-0.5 flex items-baseline gap-2">
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-muted">{spec.title}</span>
-        {multi && (
-          <span className="flex shrink-0 items-center gap-2 text-[10px] text-fg-subtle" aria-hidden>
-            {lines.map((l, i) => (
-              <span key={l.label} className="inline-flex items-center gap-1">
-                <svg width="14" height="4"><line x1="0" x2="14" y1="2" y2="2" stroke="var(--lf-accent)" strokeWidth="2" strokeDasharray={i ? "3 2" : undefined} /></svg>
-                {l.label}
-              </span>
-            ))}
-          </span>
-        )}
+    <figure className="m-0 min-w-0">
+      <figcaption className="mb-2 flex items-baseline gap-2">
+        <span className="min-w-0 flex-1 truncate text-xs text-fg-muted" title={spec.hint ?? spec.title}>{spec.title}</span>
+        {multi && <Legend items={lines.map((l, i) => ({ label: l.label, color: seriesColor(i) }))} />}
         {!multi && latest.length > 0 && (
-          <span className="tabular shrink-0 text-xs font-semibold text-fg" title="Latest value">{spec.fmt(latest[0])}</span>
+          <span className="tabular shrink-0 text-[13px] font-medium text-fg" title="Latest value">{spec.fmt(latest[0])}</span>
         )}
       </figcaption>
       <div ref={ref} className="relative">
-        {!geom ? (
-          <div className="flex items-center justify-center text-xs text-fg-subtle" style={{ height: H }}>Not reported</div>
-        ) : width === 0 ? (
+        {/* Charts are filtered to ones with points, so a missing geometry only means "not measured yet". */}
+        {!geom || width === 0 ? (
           <div style={{ height: H }} />
         ) : (
           <svg
@@ -139,37 +145,39 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
             tabIndex={0}
             role="img"
             aria-label={`${spec.title}. Use the arrow keys to read values.`}
-            className="block select-none rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
           >
             {geom.yt.map((t) => (
               <g key={`y${t}`}>
                 <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} stroke="var(--lf-border)" strokeWidth={1} shapeRendering="crispEdges" />
-                <text x={PAD.l - 6} y={geom.sy(t) + 3} textAnchor="end" fontSize={10} fill="var(--lf-fg-subtle)" className="tabular">{spec.fmt(t)}</text>
+                <text x={PAD.l - 8} y={geom.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{spec.fmt(t)}</text>
               </g>
             ))}
             {geom.xt.map((t) => (
-              <text key={`x${t}`} x={geom.sx(t)} y={H - 5} textAnchor="middle" fontSize={10} fill="var(--lf-fg-subtle)" className="tabular">{clock(t - t0)}</text>
+              <text key={`x${t}`} x={geom.sx(t)} y={H - 4} textAnchor="middle" {...AXIS_TEXT}>{axisClock(t - t0)}</text>
             ))}
-            {geom.paths.map((d, i) => (
-              <path key={i} d={d} fill="none" stroke="var(--lf-accent)" strokeWidth={1.5} strokeDasharray={i ? "4 3" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+            {/* Draw later series first so the accent line stays on top. */}
+            {geom.paths.map((d, i) => ({ d, i })).reverse().map(({ d, i }) => (
+              <path key={i} d={d} fill="none" stroke={seriesColor(i)} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
             ))}
             {lines.length === 1 && base.length === 1 && <circle cx={geom.sx(base[0].x)} cy={geom.sy(base[0].y)} r={3} fill="var(--lf-accent)" />}
             {h != null && (
-              <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-fg-subtle)" strokeDasharray="2 3" pointerEvents="none" />
+              <g pointerEvents="none">
+                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-border-strong)" strokeWidth={1} shapeRendering="crispEdges" />
+                {hoverVals.map((v) => v.v != null && (
+                  <circle key={v.label} cx={hx} cy={geom.sy(v.v)} r={3.5} fill={v.color} stroke="var(--lf-bg)" strokeWidth={1.5} />
+                ))}
+              </g>
             )}
           </svg>
         )}
         {h != null && geom && width > 0 && (
-          <div
-            role="status"
-            className="tabular pointer-events-none absolute top-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] leading-snug text-fg shadow-pop"
-            style={hx > W / 2 ? { right: W - hx + 8 } : { left: hx + 8 }}
-          >
-            <div className="text-fg-subtle">at {clock(base[h].x - t0)}</div>
-            {hoverVals.map((h) => (
-              <div key={h.label}>{multi && <span className="text-fg-subtle">{h.label} </span>}{h.v != null ? spec.fmt(h.v) : "–"}</div>
+          <ChartTip x={hx} width={W}>
+            <div className="text-fg-subtle">At {axisClock(base[h].x - t0)}</div>
+            {hoverVals.map((v) => (
+              <TipRow key={v.label} color={v.color} label={multi ? v.label : undefined} value={v.v != null ? spec.fmt(v.v) : "–"} />
             ))}
-          </div>
+          </ChartTip>
         )}
       </div>
     </figure>
@@ -177,11 +185,6 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
 }
 
 // ---------- building the charts from samples ----------
-
-const pct = (v: number) => `${Math.round(v)}%`;
-const watts = (v: number) => `${Math.round(v)} W`;
-const celsius = (v: number) => `${Math.round(v)} °C`;
-const gb = (v: number) => (v >= 1024 ? `${(v / 1024).toFixed(v >= 10240 ? 0 : 1)} GB` : `${Math.round(v)} MB`);
 
 function series(samples: ResourceSample[], pick: (s: ResourceSample) => number | null | undefined): Pt[] {
   const pts: Pt[] = [];
@@ -204,9 +207,9 @@ function gpuCharts(samples: ResourceSample[]): ChartSpec[] {
     idx.map((i) => ({ label: `GPU ${i}`, pts: series(gpu.filter((s) => (s.gpuIndex ?? 0) === i), pick) }));
   const memTotal = Math.max(0, ...gpu.map((s) => s.gpuMemTotalMb).filter(num));
   const charts: ChartSpec[] = [
-    { id: "util", title: "GPU utilization", fmt: pct, yMax: 100, lines: per((s) => s.gpuUtil) },
-    { id: "mem", title: memTotal ? `GPU memory (of ${gb(memTotal)} each)` : "GPU memory", fmt: gb, yMax: memTotal || undefined, lines: per((s) => s.gpuMemMb) },
-    { id: "power", title: "Power draw", fmt: watts, lines: per((s) => s.powerW) },
+    { id: "util", title: "GPU utilization", fmt: formatPct, yMax: 100, lines: per((s) => s.gpuUtil) },
+    { id: "mem", title: memTotal ? `GPU memory (of ${formatMb(memTotal)} each)` : "GPU memory", fmt: formatMb, yMax: memTotal || undefined, lines: per((s) => s.gpuMemMb) },
+    { id: "power", title: "Power draw", fmt: formatW, lines: per((s) => s.powerW) },
     { id: "temp", title: "Temperature", fmt: celsius, lines: per((s) => s.tempC) },
   ];
   // Drop charts the GPU never reported (nvidia-smi prints [N/A] for some fields).
@@ -217,28 +220,13 @@ function gpuCharts(samples: ResourceSample[]): ChartSpec[] {
 function cpuCharts(samples: ResourceSample[], kaggle: boolean): ChartSpec[] {
   const cpu = samples.filter((s) => num(s.cpuPct) || num(s.ramMb));
   const charts: ChartSpec[] = [
-    { id: "cpu", title: kaggle ? "CPU (Kaggle machine)" : "CPU used by this run (share of this PC)", fmt: pct, yMax: 100, lines: [{ label: "CPU", pts: series(cpu, (s) => s.cpuPct) }] },
-    { id: "ram", title: kaggle ? "Memory (Kaggle machine)" : "Memory used by this run", fmt: gb, lines: [{ label: "RAM", pts: series(cpu, (s) => s.ramMb) }] },
+    { id: "cpu", title: "CPU", hint: kaggle ? "Whole Kaggle machine" : "This run's processes, as a share of this PC", fmt: formatPct, yMax: 100, lines: [{ label: "CPU", pts: series(cpu, (s) => s.cpuPct) }] },
+    { id: "ram", title: "Memory", hint: kaggle ? "Whole Kaggle machine" : "This run's processes", fmt: formatMb, lines: [{ label: "RAM", pts: series(cpu, (s) => s.ramMb) }] },
   ];
   return charts.filter((c) => c.lines.some((l) => l.pts.length));
 }
 
-// ---------- summary chips ----------
-
-function Chip({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <div className="min-w-0 rounded-md bg-surface-2 px-2.5 py-1.5" title={hint}>
-      <div className="truncate text-[11px] text-fg-subtle">{label}</div>
-      <div className="tabular truncate text-sm font-medium text-fg">{value}</div>
-    </div>
-  );
-}
-
-function fmtDuration(s: number) {
-  if (s < 60) return `${Math.round(s)} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
-  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
-}
+// ---------- summary ----------
 
 /**
  * Resource panel body for one run. `samples` and `summary` come from api.getRunResources plus live
@@ -258,15 +246,16 @@ export default function ResourceChart({
     const first = ts.length ? Math.min(...ts) : Date.now();
     return (run.startedAt && run.startedAt <= first ? run.startedAt : first) / 1000;
   }, [samples, run.startedAt]);
-  const live = LIVE.includes(run.status);
-  const durationS = run.startedAt ? ((run.endedAt ?? (live ? now ?? Date.now() : run.startedAt)) - run.startedAt) / 1000 : null;
+  const live = !isTerminalRun(run.status);
+  const endedAt = run.endedAt ?? (live ? now ?? Date.now() : run.startedAt);
 
   const chips: { label: string; value: string; hint?: string }[] = [];
-  if (durationS != null && durationS > 0) {
+  // Local runs: the status stepper already shows the run time. Kaggle time counts against the quota, so it stays.
+  if (kaggle && run.startedAt && endedAt && endedAt > run.startedAt) {
     chips.push({
-      label: kaggle ? (live ? "Running on Kaggle for" : "Time on Kaggle") : live ? "Running for" : "Run time",
-      value: fmtDuration(durationS),
-      hint: kaggle ? "From when the notebook started on Kaggle to when it stopped (not including upload and queueing)." : undefined,
+      label: "Time on Kaggle",
+      value: formatDuration(run.startedAt, endedAt),
+      hint: "From when the notebook started on Kaggle to when it stopped (not including upload and queueing).",
     });
   }
   const s = summary;
@@ -275,46 +264,49 @@ export default function ResourceChart({
     const count = s?.gpuCount || new Set(samples.filter(isGpuSample).map((x) => x.gpuIndex ?? 0)).size;
     if (name) chips.push({ label: "GPU", value: count > 1 ? `${count} × ${name}` : name });
     else if (accelerator) chips.push({ label: "GPU", value: accelerator });
-    if (num(s?.avgGpuUtil)) chips.push({ label: "Avg utilization", value: pct(s!.avgGpuUtil!), hint: num(s?.peakGpuUtil) ? `Peak ${pct(s!.peakGpuUtil!)}` : undefined });
-    if (num(s?.peakGpuMemMb)) chips.push({ label: "Peak GPU memory", value: num(s?.gpuMemTotalMb) ? `${gb(s!.peakGpuMemMb!)} of ${gb(s!.gpuMemTotalMb!)}` : gb(s!.peakGpuMemMb!) });
-    if (num(s?.avgPowerW)) chips.push({ label: "Avg power", value: watts(s!.avgPowerW!), hint: num(s?.peakPowerW) ? `Peak ${watts(s!.peakPowerW!)}` : undefined });
-    if (num(s?.energyWh)) chips.push({ label: "Energy", value: `${s!.energyWh! < 10 ? s!.energyWh!.toFixed(1) : Math.round(s!.energyWh!)} Wh`, hint: "Power integrated over the run, all GPUs together." });
+    if (num(s?.avgGpuUtil)) chips.push({ label: "Avg utilization", value: formatPct(s!.avgGpuUtil!), hint: num(s?.peakGpuUtil) ? `Peak ${formatPct(s!.peakGpuUtil!)}` : undefined });
+    if (num(s?.peakGpuMemMb)) chips.push({ label: "Peak GPU memory", value: num(s?.gpuMemTotalMb) ? `${formatMb(s!.peakGpuMemMb!)} of ${formatMb(s!.gpuMemTotalMb!)}` : formatMb(s!.peakGpuMemMb!) });
+    if (num(s?.avgPowerW)) chips.push({ label: "Avg power", value: formatW(s!.avgPowerW!), hint: num(s?.peakPowerW) ? `Peak ${formatW(s!.peakPowerW!)}` : undefined });
+    if (num(s?.energyWh)) chips.push({ label: "Energy", value: formatWh(s!.energyWh), hint: "Power integrated over the run, all GPUs together." });
     if (num(s?.peakTempC)) chips.push({ label: "Peak temperature", value: celsius(s!.peakTempC!) });
   } else {
-    if (num(s?.avgCpuPct)) chips.push({ label: "Avg CPU", value: pct(s!.avgCpuPct!), hint: kaggle ? "Share of the whole Kaggle machine." : "CPU used by this run's processes, as a share of all cores on this PC." });
-    if (num(s?.peakCpuPct)) chips.push({ label: "Peak CPU", value: pct(s!.peakCpuPct!) });
+    if (num(s?.avgCpuPct)) chips.push({ label: "Avg CPU", value: formatPct(s!.avgCpuPct!), hint: kaggle ? "Share of the whole Kaggle machine" : "This run's processes, as a share of all cores on this PC" });
+    if (num(s?.peakCpuPct)) chips.push({ label: "Peak CPU", value: formatPct(s!.peakCpuPct!) });
     if (num(s?.peakRamMb)) chips.push({ label: "Peak memory", value: formatMb(s!.peakRamMb!) });
   }
 
-  const Icon = showGpu ? Zap : Cpu;
   const what = showGpu ? "GPU activity" : "CPU and memory";
+  const empty = live
+    ? {
+      title: "Waiting for the first sample",
+      body: kaggle
+        ? `Kaggle sends ${what} about every 15 seconds while the run is live, and the full record when it finishes.`
+        : "The run's processes are sampled every few seconds.",
+    }
+    : {
+      title: "Nothing recorded",
+      body: !run.startedAt
+        ? "The run never started, so nothing was sampled."
+        : kaggle
+          ? "Kaggle sent no samples for this run."
+          : run.endedAt && run.endedAt - run.startedAt < 5000
+            ? "The run ended before the first CPU and memory sample, taken every 2 seconds."
+            : "No CPU or memory samples were saved for this run.",
+    };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-6">
       {chips.length > 0 && (
-        <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))" }}>
-          {chips.map((c) => <Chip key={c.label} {...c} />)}
-        </div>
+        <dl className="m-0 grid gap-x-6 gap-y-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))" }}>
+          {chips.map((c) => <Stat key={c.label} dl label={c.label} value={c.value} hint={c.hint} />)}
+        </dl>
       )}
       {charts.length > 0 ? (
-        <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
+        <div className="grid gap-x-8 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
           {charts.map((c) => <MiniChart key={c.id} spec={c} t0={t0} />)}
         </div>
       ) : (
-        <div className={clsx("flex items-start gap-2 rounded-md border border-dashed border-border px-3 py-4 text-xs text-fg-muted")}>
-          {live ? <Activity className="mt-px size-4 shrink-0 text-fg-subtle" /> : <Icon className="mt-px size-4 shrink-0 text-fg-subtle" />}
-          <span>
-            {kaggle
-              ? live
-                ? `Kaggle sends ${what} every ~15 s while the run is live, and the full record when it finishes.`
-                : `No ${what} was recorded for this run. Runs launched with an older LabForge version have no record.`
-              : live
-                ? "CPU and memory of the run's process are sampled every few seconds. The first values appear shortly."
-                : run.startedAt && run.endedAt && run.endedAt - run.startedAt < 5000
-                  ? "The run ended before the first CPU and memory sample (taken every 2 s)."
-                  : "No CPU or memory record for this run. Runs launched with an older LabForge version have no record."}
-          </span>
-        </div>
+        <EmptyState align="start" title={empty.title}>{empty.body}</EmptyState>
       )}
     </div>
   );

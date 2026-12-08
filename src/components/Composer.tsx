@@ -1,20 +1,103 @@
-// Bottom of the chat: a slim status line, the approval bar (when a tool call waits for the user),
-// the message box and a toolbar with the model picker, the permission picker and Send / Stop.
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Bot, Cloud, FlaskConical, Play, Square } from "lucide-react";
+// Bottom of the chat: a quiet status line, the approval card (when a tool call waits for the user),
+// the AutoResearch strip, and the message box with attachment chips and a toolbar with attach, the
+// model picker, effort + AutoResearch, the permission picker, project context and Send / Stop.
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { ArrowUp, Bot, Cloud, FileText, ImageIcon, Loader2, Paperclip, Play, Plus, Square, X } from "lucide-react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  AGENT_LABELS, api, errText, isBuiltinAgent, type Chat, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
+  api, errText, isBuiltinAgent, type Chat, type ChatState, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
 } from "../lib/api";
+import ContextChip from "./ContextChip";
 import EffortPicker from "./EffortPicker";
-import { Button, Kbd } from "./ui";
-import StatusBadge from "./StatusBadge";
+import { Button, Dot, IconButton, Kbd, Status, Tooltip, cn, FOCUS_RING } from "./ui";
 import ApprovalBar, { type ToolPart } from "./ApprovalBar";
 import ModelPicker from "./ModelPicker";
-import PermissionPicker from "./PermissionPicker";
+import { fmtMetric } from "./MetricChart";
+import PermissionPicker, { normalizePermission } from "./PermissionPicker";
+import { useApp } from "../lib/store";
+import { agentLabel, backendLabel } from "../lib/labels";
+
+/** Attachments are listed at the end of the message so the agent (and the transcript) see them. */
+export const ATTACH_PREFIX = "Attached files: ";
+export function withAttachments(text: string, paths: string[]): string {
+  return paths.length ? `${text}\n\n${ATTACH_PREFIX}${paths.map((p) => `\`${p}\``).join(", ")}` : text;
+}
+/** Split a user message into its text and attachment paths. */
+export function splitAttachments(text: string): { text: string; paths: string[] } {
+  const i = text.lastIndexOf(`\n\n${ATTACH_PREFIX}`);
+  if (i < 0) return { text, paths: [] };
+  const paths = Array.from(text.slice(i + 2 + ATTACH_PREFIX.length).matchAll(/`([^`]+)`/g), (m) => m[1]);
+  return paths.length ? { text: text.slice(0, i), paths } : { text, paths: [] };
+}
+
+const isImage = (p: string) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(p);
+
+function readAsBase64(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+export function AttachmentChip({ path, onRemove }: { path: string; onRemove?: () => void }) {
+  const Icon = isImage(path) ? ImageIcon : FileText;
+  const name = path.split("/").pop() ?? path;
+  return (
+    <span className={cn("inline-flex h-7 max-w-[240px] items-center gap-0.5 rounded-md bg-surface-2 text-xs text-fg-muted", onRemove ? "pl-2 pr-0.5" : "px-2")}>
+      <button
+        type="button"
+        className="flex min-w-0 items-center gap-1.5 transition-colors duration-150 hover:text-fg focus:outline-none focus-visible:underline"
+        title={`Open ${path}`}
+        onClick={() => useApp.getState().openFile(path)}
+      >
+        <Icon className="size-3.5 shrink-0 text-fg-subtle" />
+        <span className="truncate">{name}</span>
+      </button>
+      {onRemove && (
+        <IconButton
+          label={`Remove ${name}`}
+          tip="Remove"
+          size="sm"
+          onClick={onRemove}
+          className="text-fg-subtle hover:bg-surface-3"
+        >
+          <X />
+        </IconButton>
+      )}
+    </span>
+  );
+}
+
+const STATE_LABEL: Partial<Record<ChatState, string>> = {
+  waiting_approval: "Needs approval", waiting_run: "Waiting for run",
+};
+
+/**
+ * States the transcript cannot show, as one quiet line above the box. Thinking and working are shown
+ * once, in the transcript (the running step or the trailing dots), so they are not repeated here.
+ * An error shows only with the backend's message; the turn error itself renders inline.
+ */
+function StatusLine({ status }: { status?: ChatStatus }) {
+  const state = status?.state;
+  const msg = status?.message?.trim() ?? "";
+  const label = state === "error" ? msg : state ? STATE_LABEL[state] : undefined;
+  if (!state || !label) return null;
+  const title = msg && msg !== label ? `${label}: ${msg}` : label;
+  return (
+    <span role="status" className="inline-flex min-w-0 animate-lf-fade">
+      {state === "error"
+        ? <Status tone="bad" detail={msg} title={msg}>Error</Status>
+        : <Status tone={state === "waiting_approval" ? "warn" : "neutral"} title={title}>{label}</Status>}
+    </span>
+  );
+}
 
 export default function Composer({
   chat, project, providers, defaultProviderId, providersLoading, running, status, pending, draft, setDraft,
-  onSend, onStop, onChatChange, onError,
+  onSend, onStop, onChatChange, onError, centered = false,
 }: {
   chat: Chat; project: Project | null; providers: Provider[];
   /** The app-wide default provider (setting "builtin.providerId"), used when the chat names none. */
@@ -25,6 +108,8 @@ export default function Composer({
   /** Called with the saved chat after the model or permission changed. */
   onChatChange: (c: Chat) => void;
   onError: (msg: string | null) => void;
+  /** Empty chat: the box sits under the greeting instead of docked at the bottom. */
+  centered?: boolean;
 }) {
   const ta = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
@@ -32,7 +117,60 @@ export default function Composer({
   const [saving, setSaving] = useState(false);
   const approvalPending = pending.length > 0;
   const builtin = isBuiltinAgent(chat.agent);
-  const autoresearch = builtin && chat.permissionMode === "autoresearch";
+  const planMode = builtin && normalizePermission(chat.permissionMode) === "plan";
+  const autoresearch = builtin && !planMode && (!!chat.autoresearch || chat.permissionMode === "autoresearch");
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => { setAttachments([]); }, [chat.id]);
+
+  const addPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    setAttaching(true);
+    onError(null);
+    try {
+      const added = await api.importFiles(chat.projectId, paths);
+      setAttachments((a) => Array.from(new Set([...a, ...added])));
+    } catch (e) {
+      onError(`Could not attach: ${errText(e)}`);
+    } finally {
+      setAttaching(false);
+    }
+  };
+  const pickFiles = async () => {
+    const picked = await openDialog({ multiple: true, title: "Attach files to the message (copied into inputs/)" }).catch(() => null);
+    const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    await addPaths(list.map(String));
+  };
+  // Files dropped on the window come from Tauri with their paths.
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    getCurrentWebview().onDragDropEvent((e) => {
+      if (e.payload.type === "enter" || e.payload.type === "over") setDragging(true);
+      else if (e.payload.type === "leave") setDragging(false);
+      else if (e.payload.type === "drop") { setDragging(false); void addPaths(e.payload.paths); }
+    }).then((f) => { un = f; }).catch(() => { /* not in Tauri */ });
+    return () => un?.();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.id]);
+  // Pasted images (screenshots) have no path: save their bytes.
+  const onPaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files);
+    if (!files.length) return;
+    e.preventDefault();
+    setAttaching(true);
+    try {
+      for (const f of files) {
+        const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
+        const rel = await api.saveAttachment(chat.projectId, name, await readAsBase64(f));
+        setAttachments((a) => [...a, rel]);
+      }
+    } catch (err) {
+      onError(`Could not attach the pasted file: ${errText(err)}`);
+    } finally {
+      setAttaching(false);
+    }
+  };
   const remoteEnv = project && project.defaultBackend !== "local" ? project.defaultBackend : null;
   // Live research state for the AutoResearch banner. The agent sets the goal and records
   // experiments during a turn, so re-read it whenever a turn ends or the run state changes.
@@ -46,7 +184,6 @@ export default function Composer({
   const goal = overview?.goal ?? project?.settings.goal ?? null;
   const mine = overview?.experiments.filter((e) => e.chatId === chat.id) ?? [];
   const best = overview?.experiments.find((e) => e.id === overview.bestId);
-  const fmt = (v: number) => (Math.abs(v) >= 100 ? v.toFixed(1) : Number(v.toPrecision(4)).toString());
   const runsLine = `${mine.length} of ${goal?.maxRuns ?? 20} runs used in this chat`;
 
   useLayoutEffect(() => {
@@ -60,13 +197,23 @@ export default function Composer({
   useEffect(() => { if (!running) setStopping(false); }, [running]);
 
   const send = async () => {
-    const t = draft.trim();
-    if (!t || running || sending) return;
+    const t = draft.trim() || (attachments.length ? "Please look at the attached files." : "");
+    if (!t || running || sending || attaching) return;
     setSending(true);
-    const ok = await onSend(t);
+    const ok = await onSend(withAttachments(t, attachments));
     setSending(false);
-    if (ok) setDraft("");
+    if (ok) { setDraft(""); setAttachments([]); }
     ta.current?.focus();
+  };
+
+  // AutoResearch's Start uses the normal send path, so attachments go along and the guards apply.
+  const startAr = async () => {
+    if (running || sending || attaching) return;
+    const t = draft.trim() || "Start AutoResearch: establish the baseline if needed, then keep improving the goal metric.";
+    setSending(true);
+    const ok = await onSend(withAttachments(t, attachments));
+    setSending(false);
+    if (ok) { setDraft(""); setAttachments([]); }
   };
 
   const stop = () => { setStopping(true); onStop(); };
@@ -83,14 +230,14 @@ export default function Composer({
     }
   };
 
-  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort }) => {
+  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort; autoresearch?: boolean }) => {
     setSaving(true);
     onError(null);
     try {
       const c = await api.saveChat({
         id: chat.id, projectId: chat.projectId, agent: chat.agent, title: chat.title,
         providerId: chat.providerId ?? null, model: chat.model ?? null, permissionMode: chat.permissionMode,
-        effort: chat.effort,
+        effort: chat.effort, autoresearch: !!chat.autoresearch,
         ...patch,
       });
       onChatChange(c);
@@ -114,77 +261,104 @@ export default function Composer({
   };
 
   const busyState = !!status && status.state !== "idle";
-  const hint = approvalPending
-    ? null
-    : running
-      ? <><Kbd>Esc</Kbd> to stop</>
-      : <><Kbd>Enter</Kbd> to send · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> new line</>;
+  const canSend = (!!draft.trim() || attachments.length > 0) && !attaching;
+  const placeholder = approvalPending ? "Allow or deny the request above"
+    : running ? "The agent is working. Press Esc to stop."
+      : planMode ? "Describe the goal. The agent explores and proposes a plan without changing anything."
+        : centered ? `Ask about ${project?.name ?? "this project"}, launch a run, or explain a result`
+          : "Reply to the agent";
 
   return (
-    <div data-composer className="@container bg-bg px-4 pb-6 pt-1">
-      <div className="mx-auto max-w-3xl">
-        <div className="flex h-6 items-center gap-2 px-1 text-[11px] text-fg-subtle" aria-live="polite">
-          {busyState && !approvalPending && <StatusBadge status={status} showMessage className="min-w-0" />}
-          {status?.state === "waiting_run" && !running && (
-            <span className="truncate">The result will be reported here when the run finishes. You can leave this chat.</span>
-          )}
-        </div>
+    <div data-composer className={cn("@container px-8", centered ? "pb-6" : "pb-5")}>
+      <div className="mx-auto max-w-[760px]">
+        {!centered && (
+          <div className="flex h-7 items-center gap-2 px-1 text-xs" aria-live="polite">
+            {busyState && !approvalPending && <StatusLine status={status} />}
+            {status?.state === "waiting_run" && !running && (
+              <span className="truncate text-fg-subtle">The result is reported here when the run finishes. You can leave this chat.</span>
+            )}
+          </div>
+        )}
 
         <ApprovalBar chatId={chat.id} pending={pending} project={project} />
 
-        {autoresearch && !running && !approvalPending && (
-          <div className="animate-lf-fade mb-2 flex items-center gap-3 rounded-xl border border-accent/30 bg-gradient-to-r from-accent/10 to-transparent px-3.5 py-2.5">
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/15 text-accent">
-              <FlaskConical className="size-4" />
-            </span>
-            <div className="min-w-0 flex-1 text-xs leading-relaxed">
-              <div className="font-medium text-fg">
-                {overview?.targetReached ? "AutoResearch reached the target" : "AutoResearch is on"}
+        {/* Stays mounted for the whole AutoResearch session (only its text changes), so the
+            composer does not jump when a turn starts or ends. */}
+        {autoresearch && (
+          <div className="mb-2 flex animate-lf-rise items-center gap-3 rounded-xl bg-surface px-4 py-3 shadow-sheet">
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2 text-[13px]">
+                <Dot tone={overview?.targetReached ? "good" : "live"} />
+                <span className="shrink-0 font-medium text-fg">
+                  {overview?.targetReached ? "AutoResearch reached the target" : "AutoResearch is on"}
+                </span>
                 {goal?.metric && best?.metric != null && (
-                  <span className="ml-2 font-normal text-fg-muted">
-                    best {goal.metric} <span className="font-mono text-fg">{fmt(best.metric)}</span>
-                    {goal.target != null && <> / target <span className="font-mono">{fmt(goal.target)}</span></>}
+                  <span className="tabular truncate text-xs text-fg-muted">
+                    Best {goal.metric} <span className="font-mono text-fg">{fmtMetric(best.metric)}</span>
+                    {goal.target != null && <> of <span className="font-mono">{fmtMetric(goal.target)}</span></>}
                   </span>
                 )}
               </div>
-              <div className="text-fg-muted">
-                {status?.state === "waiting_run"
-                  ? `An experiment is running. The loop continues by itself when it finishes. ${runsLine}.`
+              <div className="mt-0.5 pl-3.5 text-xs leading-snug text-fg-muted">
+                {running
+                  ? `The agent is working on the next step. ${runsLine}.`
+                  : status?.state === "waiting_run"
+                  ? `An experiment is running; the loop continues when it finishes. ${runsLine}.`
                   : overview?.targetReached
-                    ? `${runsLine}. Raise the target on the Research page or type a new direction to keep going.`
+                    ? `${runsLine}. Raise the target on the Research page, or write a new direction to keep going.`
                     : goal?.metric
-                      ? `The agent optimizes ${goal.metric} on its own (${runsLine}). Start it, or type a direction first.`
-                      : "No research goal yet: the agent will infer the metric from your code, or set one on the Research page."}
+                      ? `The agent optimizes ${goal.metric} on its own (${runsLine}). Start it, or write a direction first.`
+                      : "No research goal yet. The agent infers the metric from your code, or set one on the Research page."}
               </div>
             </div>
-            {status?.state !== "waiting_run" && (
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => void onSend(draft.trim() ? draft.trim() : "Start AutoResearch: establish the baseline if needed, then keep improving the goal metric.").then((ok) => ok && setDraft(""))}
-              >
-                <Play className="size-3.5" /> {draft.trim() ? "Start with my note" : "Start"}
+            {!running && !approvalPending && status?.state !== "waiting_run" && (
+              <Button size="sm" variant="secondary" loading={sending} disabled={attaching} onClick={() => void startAr()}>
+                {!sending && <Play className="size-3.5" />} {draft.trim() || attachments.length ? "Start with my note" : "Start"}
               </Button>
             )}
           </div>
         )}
 
-        <div className="rounded-xl border border-border bg-surface shadow-sm transition-[border-color,box-shadow] focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/15">
+        <div
+          className={cn(
+            "relative rounded-[20px] bg-raised shadow-composer transition-[box-shadow,outline-color] duration-150 focus-within:ring-1 focus-within:ring-border-strong",
+            dragging ? "outline-2 outline-offset-[3px] outline-dashed outline-fg-subtle" : "outline-0 outline-transparent",
+          )}
+        >
+          {dragging && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex animate-lf-fade items-center justify-center gap-2 rounded-[20px] bg-raised/95 text-[13px] text-fg-muted">
+              <Paperclip className="size-4 text-fg-subtle" /> Drop files to attach to <span className="font-mono text-xs">inputs/</span>
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+              {attachments.map((p) => <AttachmentChip key={p} path={p} onRemove={() => setAttachments((a) => a.filter((x) => x !== p))} />)}
+            </div>
+          )}
           <textarea
             ref={ta}
             rows={1}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKey}
-            placeholder={
-              approvalPending ? "Approve or deny above, or type a message for later"
-                : running ? "The agent is working. You can type your next message."
-                  : "Ask the agent to read code, run an experiment or explain a result"
-            }
+            onPaste={onPaste}
+            placeholder={placeholder}
             aria-label="Message"
-            className="block max-h-60 min-h-[44px] w-full resize-none bg-transparent px-3.5 pb-1 pt-3 text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
+            className={cn(
+              "block max-h-60 w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 text-[15px] leading-relaxed text-fg placeholder:text-fg-subtle focus:outline-none",
+              centered ? "min-h-[76px]" : "min-h-[52px]",
+            )}
           />
-          <div className="flex items-center gap-1 px-2 pb-2">
+          <div className="flex items-center gap-0.5 px-2.5 pb-2.5">
+            <IconButton
+              label="Attach files"
+              tip={<>Attach files to <span className="font-mono">inputs/</span>. You can also drop or paste them.</>}
+              tipAlign="start"
+              onClick={() => void pickFiles()}
+              disabled={attaching}
+            >
+              {attaching ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+            </IconButton>
             {builtin ? (
               <ModelPicker
                 providers={providers}
@@ -196,12 +370,21 @@ export default function Composer({
                 onChange={(providerId, model) => save({ providerId, model })}
               />
             ) : (
-              <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-muted" title="This chat uses a local agent with its own model settings">
-                <Bot className="size-3.5" /> {AGENT_LABELS[chat.agent] ?? chat.agent}
-              </span>
+              <Tooltip content="This chat uses a local agent with its own model settings" className="min-w-0">
+                <span className="inline-flex h-7 min-w-0 items-center gap-1.5 px-2 text-xs text-fg-muted">
+                  <Bot className="size-3.5 shrink-0" /> <span className="truncate">{agentLabel(chat.agent)}</span>
+                </span>
+              </Tooltip>
             )}
             {builtin && (
-              <EffortPicker value={chat.effort} onChange={(effort) => save({ effort })} disabled={saving} />
+              <EffortPicker
+                chatId={chat.id}
+                value={chat.effort}
+                onChange={(effort) => save({ effort })}
+                autoresearch={autoresearch}
+                onAutoresearch={(on) => save({ autoresearch: on, ...(chat.permissionMode === "autoresearch" ? { permissionMode: "auto" } : {}) })}
+                planMode={planMode}
+              />
             )}
             <PermissionPicker
               chatId={chat.id}
@@ -211,24 +394,55 @@ export default function Composer({
               builtin={builtin}
               pendingCount={pending.length}
             />
+            {builtin && <ContextChip projectId={chat.projectId} />}
             {remoteEnv && (
-              <span
-                className="ml-0.5 hidden h-7 items-center gap-1 rounded-md px-2 text-[11px] text-fg-muted @2xl:inline-flex"
-                title={`This project's environment is ${remoteEnv === "kaggle" ? "Kaggle" : remoteEnv}: nothing runs on this PC`}
-              >
-                <Cloud className="size-3.5" /> {remoteEnv === "kaggle" ? "Kaggle" : remoteEnv}
-              </span>
+              <Tooltip content={`This project runs on ${backendLabel(remoteEnv)}. Nothing runs on this PC.`} className="hidden @2xl:inline-flex">
+                <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-subtle">
+                  <Cloud className="size-3.5" /> {backendLabel(remoteEnv)}
+                </span>
+              </Tooltip>
             )}
-            <div className="flex-1" />
-            {hint && <span className="mr-2 hidden items-center gap-1 whitespace-nowrap text-[11px] text-fg-subtle @3xl:inline-flex">{hint}</span>}
+            <div className="min-w-2 flex-1" />
             {running ? (
-              <Button size="sm" variant="secondary" loading={stopping} onClick={stop} aria-label="Stop">
-                <Square className="size-3" /> Stop
-              </Button>
+              // While an approval waits, Allow is the one ink button; Stop goes quiet.
+              <Tooltip content="Stop" shortcut={approvalPending ? undefined : "Esc"} align="end">
+                <button
+                  type="button"
+                  onClick={stop}
+                  disabled={stopping}
+                  aria-label="Stop"
+                  className={cn(
+                    `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,opacity,transform] duration-150 active:scale-95 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised disabled:pointer-events-none disabled:opacity-60`,
+                    approvalPending ? "bg-surface-3 text-fg-muted hover:bg-surface-2 hover:text-fg" : "bg-fg text-bg hover:bg-fg/85",
+                  )}
+                >
+                  {stopping ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3 fill-current" />}
+                </button>
+              </Tooltip>
             ) : (
-              <Button size="sm" variant="primary" loading={sending} disabled={!draft.trim()} onClick={send} aria-label="Send">
-                <ArrowUp className="size-3.5" /> Send
-              </Button>
+              <Tooltip
+                content={(
+                  <span className="flex items-center gap-1.5">
+                    Send <Kbd>Enter</Kbd>
+                    <span className="pl-1 text-fg-subtle">New line</span>
+                    <span className="flex gap-0.5"><Kbd>Shift</Kbd><Kbd>Enter</Kbd></span>
+                  </span>
+                )}
+                align="end"
+              >
+                <button
+                  type="button"
+                  onClick={send}
+                  disabled={!canSend || sending}
+                  aria-label="Send"
+                  className={cn(
+                    `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised`,
+                    canSend ? "bg-fg text-bg hover:bg-fg/85 active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
+                  )}
+                >
+                  {sending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+                </button>
+              </Tooltip>
             )}
           </div>
         </div>

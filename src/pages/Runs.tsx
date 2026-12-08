@@ -1,99 +1,90 @@
-// Runs: a filterable list of the project's runs, and a detail pane with a status timeline,
+// Runs: a filterable list of the project's runs, and a detail pane with a status stepper,
 // metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import clsx from "clsx";
+import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
-  Ban, Check, Cloud, Copy, Cpu, ExternalLink, FlaskConical, FolderOpen, MessagesSquare, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X, Zap,
+  ArrowDown, Ban, Check, Copy, ExternalLink, FolderOpen, MessagesSquare, MoreHorizontal, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X,
 } from "lucide-react";
 import {
-  api, errText, events, type Backend, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus,
+  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus as RunState,
 } from "../lib/api";
 import { useApp } from "../lib/store";
-import { acceleratorLabel, findChat, openChatAnywhere, runLabel, useChatStatus, useLive } from "../lib/status";
-
-/** A run "uses a GPU" only on Kaggle with GPU on, or locally when this PC has one. */
-function useRunGpu(r: { backend: string; gpu: boolean }): boolean {
-  const localGpus = useLive((s) => s.compute?.gpus?.length ?? 0);
-  return r.gpu && (r.backend === "kaggle" || localGpus > 0);
-}
+import { BACKEND_LABEL, backendLabel } from "../lib/labels";
 import {
-  Button, Card, Empty, ErrorNote, Kbd, PageHeader, Skeleton, Tabs, Toggle, formatClock, formatDuration, formatTime, useNow,
+  RUN_STATUS_TEXT, acceleratorLabel, findChat, isTerminalRun, openChatAnywhere, runLabel, useChatStatus, useLive,
+} from "../lib/status";
+import {
+  Button, Dot, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, Kbd, Notice, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Status, Toggle, Tooltip, cn,
+  formatClock, formatDuration, formatTime, useNow, type SegmentedItem, type StatusTone, FOCUS_RING,
 } from "../components/ui";
+import { MenuItem, MenuSeparator, Popover } from "../components/PermissionPicker";
 import StatusBadge from "../components/StatusBadge";
-import MetricChart from "../components/MetricChart";
-import ResourceChart, { isGpuSample } from "../components/ResourceChart";
+import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
+import ResourceChart, { RESOURCE_CHART_H, isGpuSample } from "../components/ResourceChart";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
 
-const LIVE: RunStatus[] = ["submitting", "waiting_user", "queued", "running"];
-const isLive = (s: RunStatus) => LIVE.includes(s);
-
-type Tone = "info" | "good" | "bad" | "neutral" | "warn";
-const STATUS: Record<RunStatus, { tone: Tone; label: string }> = {
-  submitting: { tone: "info", label: "Submitting" },
-  waiting_user: { tone: "warn", label: "Waiting for you" },
-  queued: { tone: "info", label: "Queued" },
-  running: { tone: "info", label: "Running" },
-  succeeded: { tone: "good", label: "Succeeded" },
-  failed: { tone: "bad", label: "Failed" },
-  lost: { tone: "bad", label: "Lost" },
-  cancelled: { tone: "neutral", label: "Cancelled" },
-};
-
-const PILL: Record<Tone, string> = {
-  info: "text-accent bg-accent/10 border-accent/25",
-  good: "text-good bg-good/10 border-good/30",
-  bad: "text-danger bg-danger/10 border-danger/30",
-  warn: "text-warn bg-warn/10 border-warn/35",
-  neutral: "text-fg-muted bg-surface-2 border-border",
-};
-const DOT: Record<Tone, string> = { info: "bg-accent", good: "bg-good", bad: "bg-danger", warn: "bg-warn", neutral: "bg-fg-subtle" };
-
-const BACKEND_LABEL: Record<Backend, string> = { local: "Local", kaggle: "Kaggle", colab: "Colab" };
-
-/** Status as a tinted pill with a dot; live states breathe. Exported for the Home dashboard. */
-export function RunStatusPill({ status, className }: { status: RunStatus; className?: string }) {
-  const st = STATUS[status] ?? { tone: "neutral" as const, label: status };
-  return (
-    <span className={clsx("inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium", PILL[st.tone], className)}>
-      <span aria-hidden className={clsx("size-1.5 rounded-full", DOT[st.tone], isLive(status) && "animate-pulse")} />
-      {st.label}
-    </span>
-  );
+/** A run "uses a GPU" when it asked for one on a cloud backend, or locally when this PC has one. */
+function useRunGpu(r: { backend: string; gpu: boolean }): boolean {
+  const localGpus = useLive((s) => s.compute?.gpus?.length ?? 0);
+  return r.gpu && (r.backend !== "local" || localGpus > 0);
 }
 
-export function BackendIcon({ b, className }: { b: Backend; className?: string }) {
-  return b === "local" ? <Cpu className={className} aria-label="Local" /> : <Cloud className={className} aria-label={BACKEND_LABEL[b] ?? b} />;
+const isLive = (s: RunState) => !isTerminalRun(s);
+
+/** Tone per run state; the words come from RUN_STATUS_TEXT so every screen says the same thing. */
+const TONE: Record<RunState, StatusTone> = {
+  submitting: "live", waiting_user: "warn", queued: "live", running: "live",
+  succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral",
+};
+const statusOf = (s: RunState): { tone: StatusTone; label: string } => ({
+  tone: TONE[s] ?? "neutral",
+  label: RUN_STATUS_TEXT[s] ?? String(s),
+});
+
+/** Fill of a stepper dot that reached a terminal state. */
+const STEP_FILL: Record<StatusTone, string> = { good: "bg-good", warn: "bg-warn", bad: "bg-danger", neutral: "bg-fg-subtle", live: "bg-accent" };
+
+/** A run's state as the shared Status (dot plus word). `detail` follows the word in subtle text. */
+function RunStatus({ status, detail, title, className }: {
+  status: RunState; detail?: ReactNode; title?: string; className?: string;
+}) {
+  const st = statusOf(status);
+  return <Status tone={st.tone} detail={detail} title={title} className={className}>{st.label}</Status>;
 }
 
 /** Elapsed time: a ticking clock while live, the run's duration once it ended. */
-export function runElapsed(r: Run, now: number): string {
+function runElapsed(r: Run, now: number): string {
   if (isLive(r.status)) return formatClock(now - (r.startedAt ?? r.createdAt));
   return r.startedAt ? formatDuration(r.startedAt, r.endedAt ?? r.startedAt) : "";
 }
 
-function fmtNum(v: number) {
-  if (!Number.isFinite(v)) return String(v);
-  const a = Math.abs(v);
-  if (a !== 0 && (a >= 1e5 || a < 1e-3)) return v.toExponential(2);
-  return Number(v.toPrecision(4)).toString();
-}
-
-export function keyMetrics(m: Record<string, number> | null | undefined, n = 3) {
+function keyMetrics(m: Record<string, number> | null | undefined, n = 3) {
   const obj = m ?? {};
   const keys = Object.keys(obj).filter((k) => k !== "step" && typeof obj[k] === "number");
-  keys.sort((a, b) => (/loss/i.test(a) ? 0 : 1) - (/loss/i.test(b) ? 0 : 1) || a.localeCompare(b));
+  keys.sort(metricOrder); // same order as the charts, so the row shows the first chart's metric
   return keys.slice(0, n).map((k) => [k, obj[k]] as const);
 }
 
-export function runTitle(r: Run) {
-  return runLabel(r) || r.command || r.id;
-}
-
 type Filter = "all" | "live" | "finished" | "failed";
-const FILTER_OF = (s: RunStatus): Exclude<Filter, "all"> =>
+const FILTER_OF = (s: RunState): Exclude<Filter, "all"> =>
   isLive(s) ? "live" : s === "failed" || s === "lost" ? "failed" : "finished";
+
+/** Interpunct-separated meta line. */
+function Meta({ items, className }: { items: ReactNode[]; className?: string }) {
+  const shown = items.filter((x) => x != null && x !== false && x !== "");
+  return (
+    <span className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1", className)}>
+      {shown.map((it, i) => (
+        <span key={i} className="inline-flex min-w-0 items-center gap-1.5">
+          {i > 0 && <span aria-hidden className="text-fg-subtle/60">·</span>}
+          {it}
+        </span>
+      ))}
+    </span>
+  );
+}
 
 // ---------- log viewer ----------
 
@@ -200,65 +191,90 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
     else if (atBottom && !follow) setFollow(true);
   };
 
+  const [copied, setCopied] = useState(false);
+  const copyLog = async () => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* clipboard unavailable */ }
+  };
+
   const remoteWaiting = !text && loaded && isLive(run.status) && run.backend === "kaggle";
 
   return (
-    <Card
-      title="Log"
-      className="flex min-h-0 flex-col"
-      actions={
-        <label className="flex items-center gap-2 text-xs text-fg-muted">
-          Follow <Toggle checked={follow} onChange={setFollow} label="Follow log" />
-        </label>
-      }
-    >
-      {truncated && <div className="mb-1.5 text-[11px] text-fg-subtle">Showing the last 2 MB. Open the run folder for the full log.</div>}
-      <ErrorNote error={error} />
+    <section aria-labelledby={`log-${run.id}`}>
+      <SectionHeader
+        id={`log-${run.id}`}
+        title="Log"
+        actions={
+          <>
+            {truncated && (
+              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the last 2 MB. Open the run folder for the full log.">Last 2 MB</span>
+            )}
+            <IconButton label={copied ? "Copied" : "Copy log"} onClick={() => void copyLog()} disabled={!text}>
+              {copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}
+            </IconButton>
+            <label className="flex cursor-pointer select-none items-center gap-2 pl-2 text-xs text-fg-muted">
+              Follow <Toggle checked={follow} onChange={setFollow} label="Follow log" />
+            </label>
+          </>
+        }
+      />
+      {error && <div className="mb-3"><ErrorNote error={error} /></div>}
       {remoteWaiting ? (
-        <div className="flex h-[260px] flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border bg-surface-2/50 px-6 text-center">
-          <Cloud className="size-6 text-fg-subtle" aria-hidden />
-          <div className="text-sm font-medium text-fg">Waiting for Kaggle</div>
-          <p className="max-w-md text-xs text-fg-muted">
-            The log streams in here once the notebook starts on Kaggle, which can take a minute or two. If Kaggle does not stream it,
-            the full log arrives when the run finishes.
-            {run.chatId
-              ? " LabForge will report back in the chat that launched it, with the final metrics."
-              : " LabForge picks up the log and metrics automatically; you can close this page."}
-          </p>
+        <div className="flex h-[420px] animate-lf-fade flex-col items-center justify-center gap-3 rounded-xl bg-surface-2 px-6">
+          <div className="space-y-1">
+            <p className="text-center text-xs text-fg-muted">The log appears once the notebook starts on Kaggle.</p>
+            <p className="text-center text-xs text-fg-subtle">
+              If Kaggle doesn't stream it, the log arrives when the run finishes. You can leave this page.
+            </p>
+          </div>
           {run.externalUrl && (
-            <Button size="sm" onClick={onOpenExternal}><ExternalLink className="size-3.5" /> Watch it in Kaggle</Button>
+            <Button onClick={onOpenExternal}><ExternalLink className="size-3.5" /> Open in Kaggle</Button>
           )}
         </div>
       ) : (
-        <pre
-          ref={box}
-          onScroll={onScroll}
-          tabIndex={0}
-          aria-label="Run log"
-          className="h-[420px] overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-3 font-mono text-[11.5px] leading-relaxed text-fg"
-        >
-          {text || (
-            <span className="text-fg-subtle">
-              {!loaded ? "Loading log…" : isLive(run.status) ? "Waiting for output…" : "This run produced no log output."}
-            </span>
+        <div className="relative">
+          <pre
+            ref={box}
+            onScroll={onScroll}
+            tabIndex={0}
+            aria-label="Run log"
+            className="h-[420px] overflow-auto whitespace-pre-wrap break-all rounded-xl bg-surface-2 px-4 py-3 font-mono text-xs leading-[1.6] text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            {text || (
+              <span className="text-fg-subtle">
+                {!loaded ? "Loading log…" : isLive(run.status) ? "Waiting for output…" : "This run produced no log output."}
+              </span>
+            )}
+          </pre>
+          {!follow && text && (
+            <button
+              type="button"
+              onClick={() => setFollow(true)}
+              className={`absolute bottom-3 right-4 inline-flex h-7 origin-bottom-right animate-lf-pop items-center gap-1.5 rounded-lg bg-raised px-2.5 text-xs font-medium text-fg shadow-pop transition-[background-color,transform] duration-150 hover:bg-surface-2 active:scale-[0.98] ${FOCUS_RING}`}
+            >
+              <ArrowDown className="size-3.5" /> Jump to latest
+            </button>
           )}
-        </pre>
+        </div>
       )}
-    </Card>
+    </section>
   );
 }
 
-// ---------- status timeline ----------
+// ---------- status stepper ----------
 
 type StepState = "done" | "current" | "pending" | "skipped";
 
 function Timeline({ run, now }: { run: Run; now: number }) {
   const idx = run.status === "submitting" || run.status === "waiting_user" ? 0 : run.status === "queued" ? 1 : run.status === "running" ? 2 : 3;
   const terminal = idx === 3;
-  const st = STATUS[run.status] ?? { tone: "neutral" as const, label: run.status };
-  const steps: { label: string; time?: number | null; state: StepState; tone?: Tone; extra?: string }[] = [
-    { label: run.status === "waiting_user" ? "Waiting for you" : "Submitted", time: run.createdAt, state: idx === 0 ? "current" : "done" },
-    { label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending" },
+  const st = statusOf(run.status);
+  const kt = kaggleTiming(run, now);
+  const steps: { label: string; time?: number | null; state: StepState; tone?: StatusTone; extra?: string }[] = [
+    { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : "Submitted", time: run.createdAt, state: idx === 0 ? "current" : "done" },
+    {
+      label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending",
+      extra: kt?.queueMs != null ? (kt.waiting ? `${shortDuration(kt.queueMs)} so far` : `Waited ${shortDuration(kt.queueMs)}`) : undefined,
+    },
     {
       label: "Running", time: run.startedAt,
       state: idx === 2 ? "current" : terminal ? (run.startedAt ? "done" : "skipped") : "pending",
@@ -267,39 +283,54 @@ function Timeline({ run, now }: { run: Run; now: number }) {
     { label: terminal ? st.label : "Finished", time: run.endedAt, state: terminal ? "done" : "pending", tone: terminal ? st.tone : undefined },
   ];
   return (
-    <ol className="grid grid-cols-4" aria-label="Run progress">
-      {steps.map((s, i) => {
-        const tone: Tone = s.tone ?? (s.state === "current" ? "info" : "neutral");
-        return (
-          <li key={i} className="relative min-w-0 pr-2" aria-current={s.state === "current" ? "step" : undefined}>
-            <div className="flex items-center">
-              <span
-                aria-hidden
-                className={clsx(
-                  "relative z-10 flex size-3.5 shrink-0 items-center justify-center rounded-full border-2",
-                  s.state === "done" && (s.tone ? `${DOT[tone]} border-transparent` : "border-transparent bg-fg-subtle"),
-                  s.state === "current" && "border-accent bg-surface",
-                  s.state === "pending" && "border-border bg-surface",
-                  s.state === "skipped" && "border-dashed border-border bg-surface",
-                )}
-              >
-                {s.state === "current" && <span className="size-1.5 animate-pulse rounded-full bg-accent" />}
-              </span>
-              {i < steps.length - 1 && (
-                <span aria-hidden className={clsx("mx-1 h-px flex-1", steps[i + 1].state === "done" || steps[i + 1].state === "current" ? "bg-fg-subtle/50" : "bg-border")} />
-              )}
-            </div>
-            <div className={clsx("mt-1.5 truncate text-xs", s.state === "pending" || s.state === "skipped" ? "text-fg-subtle" : "text-fg", s.tone && s.state === "done" && tone === "bad" && "text-danger", s.tone && tone === "good" && "text-good")}>
-              {s.label}
-            </div>
-            <div className="tabular truncate text-[11px] text-fg-subtle">
-              {s.state === "skipped" ? "skipped" : s.time ? formatTime(s.time) : s.state === "current" ? "now" : s.state === "done" ? "–" : ""}
-            </div>
-            {s.extra && <div className={clsx("tabular truncate text-[11px]", s.state === "current" ? "text-accent" : "text-fg-muted")}>{s.extra}</div>}
-          </li>
-        );
-      })}
-    </ol>
+    <div>
+      <ol className="grid grid-cols-4" aria-label="Run progress">
+        {steps.map((s, i) => {
+          const next = steps[i + 1];
+          const reached = next && (next.state === "done" || next.state === "current");
+          return (
+            <li key={i} className="min-w-0" aria-current={s.state === "current" ? "step" : undefined}>
+              <div className="flex h-2 items-center">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-2 shrink-0 rounded-full transition-colors duration-200",
+                    s.state === "done" && (s.tone ? STEP_FILL[s.tone] : "bg-fg-muted"),
+                    s.state === "current" && "bg-accent",
+                    s.state === "pending" && "border border-border-strong bg-bg",
+                    s.state === "skipped" && "bg-surface-3",
+                  )}
+                />
+                {next && <span aria-hidden className={cn("mx-2 h-px flex-1 transition-colors duration-200", reached ? "bg-fg-subtle/50" : "bg-border")} />}
+              </div>
+              <div className="mt-2 min-w-0 pr-3">
+                <div
+                  className={cn(
+                    "truncate text-xs leading-5",
+                    s.state === "pending" || s.state === "skipped" ? "text-fg-subtle" : "text-fg",
+                    s.state === "current" && "font-medium",
+                    s.state === "done" && s.tone === "bad" && "text-danger",
+                    s.state === "done" && s.tone === "warn" && "text-warn",
+                  )}
+                  title={s.label}
+                >
+                  {s.label}
+                </div>
+                <div className="tabular truncate text-[11px] leading-4 text-fg-subtle" title={s.time ? new Date(s.time).toLocaleString() : undefined}>
+                  {s.state === "skipped" ? "Skipped" : s.time ? formatTime(s.time) : s.state === "current" ? "Now" : "\u00a0"}
+                </div>
+                {s.extra && <div className={cn("tabular truncate text-[11px] leading-4", s.state === "current" ? "text-accent" : "text-fg-muted")}>{s.extra}</div>}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      {kt && kt.failures > 0 && (
+        <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
+          {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. LabForge keeps retrying with backoff.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -315,18 +346,21 @@ function ChatLink({ chatId }: { chatId: string }) {
   }, [chatId]);
   const open = () => { openChatAnywhere(chatId).catch(() => useApp.getState().openChat(chatId)); };
   if (chat === null) {
-    return <span className="inline-flex items-center gap-1.5 text-xs text-fg-subtle"><MessagesSquare className="size-3.5" /> Launched from a chat that no longer exists</span>;
+    return <span className="inline-flex items-center gap-1.5 text-xs text-fg-subtle"><MessagesSquare className="size-3.5 shrink-0" /> Launched from a chat that no longer exists</span>;
   }
+  const chatTitle = chat ? chat.title || "Untitled chat" : "a chat";
   return (
-    <span className="inline-flex min-w-0 items-center gap-2">
+    <span className="inline-flex min-w-0 items-center gap-3">
       <button
         type="button"
         onClick={open}
-        className="inline-flex min-w-0 items-center gap-1.5 rounded text-xs text-accent hover:underline"
-        title="Open the chat that launched this run"
+        className={`group inline-flex min-w-0 items-center gap-1.5 rounded-md text-xs text-fg-muted transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
+        title={`Open “${chatTitle}”`}
       >
         <MessagesSquare className="size-3.5 shrink-0" />
-        <span className="truncate">Launched from {chat ? `“${chat.title || "Untitled chat"}”` : "a chat"}</span>
+        <span className="truncate">
+          Launched from <span className="text-accent underline-offset-2 group-hover:underline">{chatTitle}</span>
+        </span>
       </button>
       <StatusBadge status={status} showMessage />
     </span>
@@ -336,18 +370,19 @@ function ChatLink({ chatId }: { chatId: string }) {
 function CopyId({ id }: { id: string }) {
   const [copied, setCopied] = useState(false);
   return (
+    <Tooltip content={copied ? "Copied" : "Copy run id"} side="bottom" className="min-w-0">
     <button
       type="button"
       onClick={async () => {
         try { await navigator.clipboard.writeText(id); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* clipboard unavailable */ }
       }}
-      title="Copy run id"
       aria-label={`Copy run id ${id}`}
-      className="inline-flex items-center gap-1 rounded font-mono text-[11px] text-fg-subtle hover:text-fg"
+      className={`group inline-flex min-w-0 items-center gap-1 rounded-md font-mono text-[11px] text-fg-subtle transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
     >
-      {id}
-      {copied ? <Check className="size-3 text-good" /> : <Copy className="size-3" />}
+      <span className="truncate">{id}</span>
+      {copied ? <Check className="size-3 shrink-0 text-good" /> : <Copy className="size-3 shrink-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
     </button>
+    </Tooltip>
   );
 }
 
@@ -424,52 +459,70 @@ export function ResourcesPanel({ run, now, bare }: { run: Run; now: number; bare
   const gpu = askedGpu && !noGpuAssigned;
   const body = (
     <>
-      <ErrorNote error={error} />
       {!loaded ? (
-        <Skeleton className="h-[140px] w-full" />
+        // Shaped like ResourceChart: a row of stats, then the chart grid at the real chart height.
+        <div className="space-y-6" aria-hidden>
+          <div className="grid gap-x-6 gap-y-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))" }}>
+            {[0, 1, 2].map((i) => (
+              <div key={i}>
+                <div className="flex h-4 items-center"><Skeleton className="h-2.5 w-16" /></div>
+                <div className="mt-1 flex h-5 items-center"><Skeleton className="h-3 w-20" /></div>
+              </div>
+            ))}
+          </div>
+          <div className="grid gap-x-8 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
+            {[0, 1].map((i) => (
+              <div key={i}>
+                <div className="mb-2 flex h-5 items-center"><Skeleton className="h-3 w-24" /></div>
+                <div style={{ height: RESOURCE_CHART_H }}><Skeleton className="size-full rounded-lg" /></div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : error && !samples.length ? (
+        <ErrorNote error={error} />
       ) : (
-        <ResourceChart run={run} samples={samples} summary={summary} accelerator={runAccelerator(run)} now={now} />
+        <>
+          {/* A failed refresh over samples already shown: keep the chart, flag the error. */}
+          {error && <div className="mb-3"><ErrorNote error={error} /></div>}
+          <ResourceChart run={run} samples={samples} summary={summary} accelerator={runAccelerator(run)} now={now} />
+        </>
       )}
     </>
   );
   if (bare) return <div className="space-y-3">{body}</div>;
+  const where = gpu
+    ? runAccelerator(run) ?? "Kaggle GPU"
+    : noGpuAssigned
+      ? "Kaggle CPU, no GPU was assigned"
+      : run.backend === "kaggle" ? "Kaggle CPU" : BACKEND_LABEL.local;
   return (
-    <Card
-      title={
-        <span className="flex items-center gap-1.5">
-          {gpu ? <Zap className="size-3.5 text-fg-subtle" aria-hidden /> : <Cpu className="size-3.5 text-fg-subtle" aria-hidden />}
-          Resources
-          <span className="font-normal text-fg-subtle">
-            {gpu
-              ? `· ${runAccelerator(run) ?? "Kaggle GPU"}`
-              : noGpuAssigned
-                ? "· Kaggle CPU (no GPU was assigned)"
-                : run.backend === "kaggle" ? "· Kaggle CPU" : "· This PC"}
-          </span>
-        </span>
-      }
-    >
+    <section aria-labelledby={`res-${run.id}`}>
+      <SectionHeader id={`res-${run.id}`} title={<>Resources<span className="font-normal" title={where}>· {where}</span></>} />
       {body}
-    </Card>
+    </section>
   );
 }
 
 function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void }) {
   const usesGpu = useRunGpu(run);
-  const railOpen = useApp((s) => s.railOpen);
+  const railOpen = useApp((s) => s.panel === "tasks");
   const [points, setPoints] = useState<MetricPoint[]>([]);
   const [metricsLoaded, setMetricsLoaded] = useState(false);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDel, setConfirmDel] = useState(false);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const live = isLive(run.status);
   const now = useNow(live);
 
   const metricsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadMetrics = useCallback(() => {
     api.getRunMetrics(run.id)
-      .then(setPoints)
-      .catch(() => { /* metrics are optional */ })
+      .then((p) => { setPoints(p); setMetricsError(null); })
+      .catch((e) => setMetricsError(`Could not read the metrics: ${errText(e)}`))
       .finally(() => setMetricsLoaded(true));
   }, [run.id]);
 
@@ -506,126 +559,177 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
   const hub = hubRaw && typeof hubRaw.url === "string" && /^https:\/\/huggingface\.co\//.test(hubRaw.url)
     ? { url: hubRaw.url, repo: String(hubRaw.repo ?? "") }
     : null;
+  const where = run.backend === "kaggle" ? "Kaggle" : run.backend === "colab" ? "Colab" : "browser";
+  const menu = (fn: () => void) => () => { setMenuOpen(false); fn(); };
+
+  const deleting = busy === "delete";
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="space-y-4 p-5 pb-16">
-        <header className="space-y-3">
-          <div className="flex items-start gap-3">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <h2 className={clsx("text-[15px] font-semibold leading-snug text-fg", !title && "font-mono text-sm")}>{title || run.command}</h2>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
-                <RunStatusPill status={run.status} />
-                <span className="inline-flex items-center gap-1"><BackendIcon b={run.backend} className="size-3.5" /> {BACKEND_LABEL[run.backend] ?? run.backend}</span>
-                <span className="inline-flex items-center gap-1">
-                  {usesGpu ? <Zap className="size-3.5" aria-hidden /> : <Cpu className="size-3.5" aria-hidden />}
-                  {usesGpu ? runAccelerator(run) ?? "GPU" : "CPU only"}
-                </span>
-                {run.exitCode != null && <span className={clsx("tabular", run.exitCode === 0 ? "text-good" : "text-danger")}>exit {run.exitCode}</span>}
-                <CopyId id={run.id} />
-              </div>
+      <div className="mx-auto max-w-[1040px] animate-lf-fade space-y-8 px-8 pb-16 pt-1">
+        <header className="space-y-4">
+          <div className="flex items-start gap-4">
+            <div className="min-w-0 flex-1">
+              <h2
+                className={cn("truncate font-semibold leading-7 text-fg", title ? "text-[15px]" : "font-mono text-[13px]")}
+                title={title || run.command}
+              >
+                {title || run.command}
+              </h2>
+              <Meta
+                className="mt-0.5 text-xs text-fg-muted"
+                items={[
+                  <RunStatus key="s" status={run.status} />,
+                  backendLabel(run.backend),
+                  usesGpu ? runAccelerator(run) ?? "GPU" : run.backend === "colab" ? null : "CPU only",
+                  // Only worth stating when it adds something: non-zero, or at odds with the status.
+                  run.exitCode != null && (run.exitCode !== 0 || run.status === "failed" || run.status === "lost") && (
+                    <span key="e" className={cn("tabular", run.exitCode === 0 ? "text-fg-muted" : "text-danger")}>Exit code {run.exitCode}</span>
+                  ),
+                  <CopyId key="id" id={run.id} />,
+                ]}
+              />
             </div>
-            <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+            <div className="flex shrink-0 items-center gap-2">
               {live && (
-                <Button size="sm" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
-                  <Square className="size-3.5" /> Cancel
-                </Button>
-              )}
-              {live && (
-                <Button size="sm" variant="ghost" loading={busy === "abandon"} disabled={!!busy} title="Stop tracking this run without contacting the backend"
-                  onClick={() => act("abandon", async () => onChanged(await api.abandonRun(run.id)))}>
-                  <Ban className="size-3.5" /> Abandon
+                <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
+                  {busy !== "cancel" && <Square className="size-3.5 fill-current" />} Stop run
                 </Button>
               )}
               {run.externalUrl && (
                 <Button size="sm" onClick={openExternal}>
-                  <ExternalLink className="size-3.5" /> Open in {run.backend === "kaggle" ? "Kaggle" : run.backend === "colab" ? "Colab" : "browser"}
+                  <ExternalLink className="size-3.5" /> Open in {where}
                 </Button>
               )}
-              <Button size="sm" loading={busy === "folder"} disabled={!!busy} onClick={openFolder}>
-                <FolderOpen className="size-3.5" /> Folder
-              </Button>
               {hub ? (
-                <Button size="sm" onClick={() => void act("hub", () => openUrl(hub.url))} title={`Pushed to ${hub.repo}`}>
-                  <span aria-hidden>🤗</span> On the Hub
-                </Button>
+                <Tooltip content={hub.repo ? `Pushed to ${hub.repo}` : "Pushed to the Hugging Face Hub"} side="bottom" align="end">
+                  <Button size="sm" onClick={() => void act("hub", () => openUrl(hub.url))}>
+                    <ExternalLink className="size-3.5" /> View on the Hub
+                  </Button>
+                </Tooltip>
               ) : !live && (
-                <Button
-                  size="sm"
-                  loading={busy === "push"}
-                  disabled={!!busy}
-                  title="Upload the code snapshot, run card, metrics, log and outputs to the project's Hugging Face repo"
-                  onClick={() => act("push", async () => { await api.hfPushRun(run.id); onChanged(await api.getRun(run.id)); })}
-                >
-                  <UploadCloud className="size-3.5" /> Push to Hub
-                </Button>
+                <Tooltip content="Upload the code snapshot, run card, metrics, log and outputs to the project's Hugging Face repo" side="bottom" align="end">
+                  <Button
+                    size="sm"
+                    loading={busy === "push"}
+                    disabled={!!busy}
+                    onClick={() => act("push", async () => { await api.hfPushRun(run.id); onChanged(await api.getRun(run.id)); })}
+                  >
+                    {busy !== "push" && <UploadCloud className="size-3.5" />} Push to Hub
+                  </Button>
+                </Tooltip>
               )}
+              <Tooltip content="More actions" align="end" suppress={menuOpen} className="min-w-0">
+                <Popover
+                  open={menuOpen}
+                  onOpenChange={setMenuOpen}
+                  trigger={<MoreHorizontal className="size-4" />}
+                  triggerLabel="More actions"
+                  triggerSize="icon"
+                  triggerRef={moreRef}
+                  side="bottom"
+                  align="end"
+                  panelClass="w-64"
+                >
+                  <MenuItem icon={<FolderOpen />} label="Open run folder" disabled={!!busy} onSelect={menu(() => void openFolder())} />
+                  {live && (
+                    <MenuItem
+                      icon={<Ban />}
+                      label="Abandon"
+                      hint="Stop tracking this run without contacting the backend"
+                      disabled={!!busy}
+                      onSelect={menu(() => void act("abandon", async () => onChanged(await api.abandonRun(run.id))))}
+                    />
+                  )}
+                  <MenuSeparator />
+                  <MenuItem
+                    icon={<Trash2 />}
+                    tone="danger"
+                    label="Delete run…"
+                    hint={live ? "Stops tracking it and removes its files" : undefined}
+                    disabled={!!busy}
+                    onSelect={menu(() => setConfirmDel(true))}
+                  />
+                </Popover>
+              </Tooltip>
             </div>
           </div>
-          {title && <code className="block break-all rounded-md bg-surface-2 px-2.5 py-1.5 font-mono text-xs text-fg">{run.command}</code>}
 
-          <div className="rounded-lg border border-border bg-surface px-4 py-3">
+          {confirmDel && (
+            <InlineConfirm
+              question="Delete this run?"
+              consequence={live
+                ? "LabForge stops tracking it and removes its folder, log and metrics. This cannot be undone."
+                : "Its folder, log and metrics are removed. This cannot be undone."}
+              verb="Delete run"
+              busy={deleting}
+              onConfirm={() => act("delete", async () => { await api.deleteRun(run.id); onDeleted(run.id); })}
+              onCancel={() => setConfirmDel(false)}
+              returnFocus={() => moreRef.current}
+            />
+          )}
+
+          {title && (
+            <code className="block truncate rounded-lg bg-surface-2 px-3 py-2 font-mono text-xs leading-5 text-fg-muted" title={run.command}>
+              {run.command}
+            </code>
+          )}
+
+          <div className="pt-2">
             <Timeline run={run} now={now} />
-            {(run.chatId || (run.backend === "kaggle" && run.gpu)) && (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border pt-2.5">
-                {run.chatId ? <ChatLink chatId={run.chatId} /> : <span className="text-xs text-fg-subtle">Launched by hand</span>}
-                {run.backend === "kaggle" && run.gpu && !railOpen && <KaggleQuotaHint />}
-              </div>
-            )}
           </div>
+
+          {(run.chatId || (run.backend === "kaggle" && run.gpu && !railOpen)) && (
+            <div className={cn("flex flex-wrap items-center gap-x-6 gap-y-2", run.chatId ? "justify-between" : "justify-end")}>
+              {run.chatId && <ChatLink chatId={run.chatId} />}
+              {run.backend === "kaggle" && run.gpu && !railOpen && <KaggleQuotaHint />}
+            </div>
+          )}
+
+          {(error || run.status === "waiting_user" || run.status === "lost") && (
+            <div className="space-y-2">
+              <ErrorNote error={error} />
+              {run.status === "waiting_user" && run.backend === "colab" && (
+                <Notice tone="warn" icon={<TriangleAlert />} role="status">
+                  <div className="text-[13px] font-medium leading-5 text-fg">Colab is waiting for you</div>
+                  <p className="text-fg-muted">
+                    Open the notebook{run.externalUrl ? " with Open in Colab" : ""}, pick a GPU runtime (Runtime → Change runtime type), then choose{" "}
+                    <span className="font-medium text-fg">Runtime → Run all</span>. LabForge picks up logs and metrics from Drive about every 15 seconds.
+                  </p>
+                </Notice>
+              )}
+              {run.status === "waiting_user" && run.backend !== "colab" && (
+                <Notice tone="warn" icon={<TriangleAlert />} role="status">This run is waiting for an action on the backend.</Notice>
+              )}
+              {run.status === "lost" && (
+                <Notice tone="danger" icon={<TriangleAlert />}>
+                  LabForge lost track of this run: the app closed or the backend stopped answering. Its folder keeps whatever was written; check
+                  {run.backend === "kaggle" ? " the notebook on Kaggle" : " the log"} for the outcome.
+                </Notice>
+              )}
+            </div>
+          )}
         </header>
 
-        <ErrorNote error={error} />
-
-        {run.status === "waiting_user" && run.backend === "colab" && (
-          <div className="flex items-start gap-2.5 rounded-md border border-warn/40 bg-warn/10 px-3 py-2.5 text-xs text-fg">
-            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
-            <div className="flex-1">
-              <div className="font-medium">Colab is waiting for you</div>
-              <div className="mt-0.5 text-fg-muted">
-                Open the notebook, choose a GPU runtime (Runtime → Change runtime type), then press <b>Runtime → Run all</b>.
-                LabForge picks up logs and metrics from Drive about every 15 seconds.
-              </div>
-            </div>
-            {run.externalUrl && <Button size="sm" variant="primary" onClick={openExternal}>Open Colab</Button>}
-          </div>
-        )}
-        {run.status === "waiting_user" && run.backend !== "colab" && (
-          <div className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-fg">This run is waiting for an action on the backend side.</div>
-        )}
-        {(run.status === "lost") && (
-          <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-fg">
-            LabForge lost track of this run (the app closed or the backend stopped answering). Its folder keeps whatever was written; check
-            {run.backend === "kaggle" ? " the notebook on Kaggle" : " the log"} for the outcome.
-          </div>
-        )}
-
-        <Card title="Metrics">
+        <section aria-labelledby={`met-${run.id}`}>
           {!metricsLoaded ? (
-            <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))" }} aria-hidden>
-              <Skeleton className="h-[176px] w-full" />
-              <Skeleton className="h-[176px] w-full" />
-            </div>
-          ) : (
-            <MetricChart points={points} />
-          )}
-        </Card>
-        {run.backend !== "colab" && !railOpen && <ResourcesPanel run={run} now={now} />}
-        <LogViewer run={run} onOpenExternal={openExternal} />
-
-        <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
-          {confirmDel ? (
             <>
-              <span className="text-xs text-danger">Delete this run and its files? This cannot be undone.</span>
-              <Button size="sm" variant="danger" loading={busy === "delete"} onClick={() => act("delete", async () => { await api.deleteRun(run.id); onDeleted(run.id); })}>Delete run</Button>
-              <Button size="sm" variant="ghost" onClick={() => setConfirmDel(false)} autoFocus>Keep</Button>
+              <SectionHeader id={`met-${run.id}`} title="Metrics" />
+              <div className="grid gap-x-8 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))" }} aria-hidden>
+                {[0, 1].map((i) => (
+                  <div key={i} className="space-y-2">
+                    <div className="flex justify-between"><Skeleton className="h-3 w-20" /><Skeleton className="h-3 w-12" /></div>
+                    <div style={{ height: METRIC_CHART_H }}><Skeleton className="size-full rounded-lg" /></div>
+                  </div>
+                ))}
+              </div>
             </>
           ) : (
-            <Button size="sm" variant="ghost" className="text-danger hover:text-danger" onClick={() => setConfirmDel(true)} disabled={!!busy} title={live ? "Deleting a live run stops tracking it and removes its files" : undefined}>
-              <Trash2 className="size-3.5" /> Delete run
-            </Button>
+            <MetricChart points={points} title="Metrics" titleId={`met-${run.id}`} error={metricsError} />
           )}
-        </div>
+        </section>
+        {run.backend !== "colab" && !railOpen && <ResourcesPanel run={run} now={now} />}
+        <LogViewer run={run} onOpenExternal={openExternal} />
       </div>
     </div>
   );
@@ -633,11 +737,19 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 
 // ---------- list ----------
 
+/** The row's status word, coloured the way Status colours it (header, rail). */
+const ROW_WORD: Record<StatusTone, string> = { live: "text-accent", good: "text-fg-muted", bad: "text-danger", warn: "text-warn", neutral: "text-fg-muted" };
+
 function RunRow({ r, selected, now, onOpen }: { r: Run; selected: boolean; now: number; onOpen: () => void }) {
   const usesGpu = useRunGpu(r);
-  const km = keyMetrics(r.metrics);
+  const km = keyMetrics(r.metrics, 1);
   const note = runLabel(r);
   const live = isLive(r.status);
+  const st = statusOf(r.status);
+  const kt = r.status === "queued" ? kaggleTiming(r, now) : null;
+  const word = kt?.waiting && kt.queueMs != null ? `${st.label} ${shortDuration(kt.queueMs)}` : st.label;
+  const took = !live && r.startedAt ? formatDuration(r.startedAt, r.endedAt ?? r.startedAt) : "";
+  const when = r.endedAt ?? r.createdAt;
   return (
     <button
       type="button"
@@ -646,47 +758,87 @@ function RunRow({ r, selected, now, onOpen }: { r: Run; selected: boolean; now: 
       data-run={r.id}
       tabIndex={selected ? 0 : -1}
       onClick={onOpen}
-      className={clsx(
-        "relative block w-full border-b border-border px-3 py-2.5 text-left transition-colors focus:outline-none focus-visible:bg-surface-2",
-        selected ? "bg-surface-2" : "hover:bg-surface-2/60",
+      className={cn(
+        `lf-row block w-full rounded-lg px-3 py-1 text-left transition-colors duration-150 ${FOCUS_RING}`,
+        selected ? "bg-surface-2" : "hover:bg-surface-2",
       )}
     >
-      {selected && <span aria-hidden className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" />}
-      <div className="flex items-center gap-2">
-        <RunStatusPill status={r.status} />
-        <BackendIcon b={r.backend} className="size-3.5 shrink-0 text-fg-subtle" />
-        {usesGpu && <Zap className="size-3 shrink-0 text-fg-subtle" aria-label="GPU" />}
-        {r.chatId && <MessagesSquare className="size-3 shrink-0 text-fg-subtle" aria-label="Launched from a chat" />}
-        <span className="flex-1" />
-        <span className={clsx("tabular shrink-0 text-[11px]", live ? "font-medium text-accent" : "text-fg-subtle")} title={live ? "Elapsed" : "Duration"}>
-          {runElapsed(r, now) || formatTime(r.createdAt)}
+      <div className="flex items-center gap-2 leading-5">
+        <Dot tone={st.tone} pulse={live} />
+        <span className={cn("min-w-0 flex-1 truncate text-fg", note ? "text-[13px]" : "font-mono text-xs")} title={note || r.command}>
+          {note || r.command}
         </span>
+        {live ? (
+          <span className="tabular min-w-7 shrink-0 text-right text-[11px] text-accent" title={`Elapsed · started ${new Date(r.startedAt ?? r.createdAt).toLocaleString()}`}>
+            {runElapsed(r, now)}
+          </span>
+        ) : (
+          <RelTime ms={when} now={now} />
+        )}
       </div>
-      <div className={clsx("mt-1 truncate text-[13px] text-fg", !note && "font-mono text-xs")} title={note || r.command}>{note || r.command}</div>
-      <div className="mt-0.5 flex items-center gap-2 text-[11px] text-fg-subtle">
-        {note && <span className="min-w-0 flex-1 truncate font-mono" title={r.command}>{r.command}</span>}
-        {!note && <span className="flex-1" />}
-        <span className="shrink-0">{formatTime(r.createdAt)}</span>
+      <div className="flex min-w-0 items-center gap-1.5 pl-3.5 text-xs leading-4 text-fg-subtle">
+        <span className={cn("shrink-0", ROW_WORD[st.tone])} title={took ? `Took ${took}` : undefined}>{word}</span>
+        <span aria-hidden className="text-fg-subtle/60">·</span>
+        <span className="shrink-0">{backendLabel(r.backend)}</span>
+        {usesGpu && (
+          <>
+            <span aria-hidden className="text-fg-subtle/60">·</span>
+            <span className="shrink-0">{runAccelerator(r) ?? "GPU"}</span>
+          </>
+        )}
+        {km.length > 0 && (
+          <>
+            <span aria-hidden className="text-fg-subtle/60">·</span>
+            <span className="tabular min-w-0 truncate" title={`${km[0][0]} ${km[0][1]}`}>
+              {km[0][0]} <span className="text-fg-muted">{fmtMetric(km[0][1])}</span>
+            </span>
+          </>
+        )}
+        {r.chatId && <MessagesSquare className="ml-auto size-3 shrink-0" aria-label="Launched from a chat" />}
       </div>
-      {km.length > 0 && (
-        <div className="tabular mt-1 flex flex-wrap gap-x-3 font-mono text-[11px] text-fg-muted">
-          {km.map(([k, v]) => <span key={k} className="truncate">{k} <span className="text-fg">{fmtNum(v)}</span></span>)}
-        </div>
-      )}
     </button>
   );
 }
 
 function ListSkeleton() {
   return (
-    <div aria-hidden>
-      {[0, 1, 2, 3, 4].map((i) => (
-        <div key={i} className="space-y-1.5 border-b border-border px-3 py-3">
-          <div className="flex gap-2"><Skeleton className="h-4 w-20 rounded-full" /><span className="flex-1" /><Skeleton className="h-3 w-10" /></div>
-          <Skeleton className="h-3.5 w-4/5" />
-          <Skeleton className="h-3 w-1/2" />
+    <div aria-hidden className="space-y-px">
+      {[0, 1, 2, 3, 4, 5].map((i) => (
+        <div key={i} className="px-3 py-1">
+          <div className="flex h-5 items-center gap-2">
+            <Skeleton className="size-1.5 rounded-full" />
+            <Skeleton className={cn("h-3", i % 2 ? "w-3/5" : "w-4/5")} />
+            <span className="flex-1" />
+            <Skeleton className="h-2.5 w-6" />
+          </div>
+          <div className="flex h-4 items-center pl-3.5">
+            <Skeleton className="h-2.5 w-2/5" />
+          </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+function DetailSkeleton() {
+  return (
+    <div className="mx-auto w-full max-w-[1040px] space-y-8 px-8 pt-1" aria-hidden>
+      <div className="space-y-2 pt-1">
+        <Skeleton className="h-5 w-2/5" />
+        <Skeleton className="h-3 w-1/3" />
+      </div>
+      <div className="grid grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="space-y-2 pr-3">
+            <Skeleton className="size-2 rounded-full" />
+            <Skeleton className="h-3 w-16" />
+          </div>
+        ))}
+      </div>
+      <div className="space-y-3">
+        <Skeleton className="h-3.5 w-20" />
+        <Skeleton className="h-[148px] w-full rounded-lg" />
+      </div>
     </div>
   );
 }
@@ -743,7 +895,8 @@ export default function Runs() {
   }, [runs, runId]);
 
   const anyLive = !!runs?.some((r) => isLive(r.status));
-  const now = useNow(anyLive);
+  // Live clocks tick every second; relative times only need a slow refresh.
+  const now = useNow(true, anyLive ? 1000 : 30_000);
 
   const counts = useMemo(() => {
     const c = { all: 0, live: 0, finished: 0, failed: 0 };
@@ -760,7 +913,7 @@ export default function Runs() {
         r.id.toLowerCase().includes(q) ||
         (runLabel(r) ?? "").toLowerCase().includes(q) ||
         r.command.toLowerCase().includes(q) ||
-        (STATUS[r.status]?.label ?? r.status).toLowerCase().includes(q) ||
+        statusOf(r.status).label.toLowerCase().includes(q) ||
         r.backend.includes(q) ||
         Object.keys(r.metrics ?? {}).some((k) => k.toLowerCase().includes(q))
       );
@@ -802,26 +955,44 @@ export default function Runs() {
     else if (e.key === "End") { e.preventDefault(); move("last"); }
   };
 
-  const filterItems: { id: Filter; label: string }[] = [
-    { id: "all", label: `All ${counts.all || ""}`.trim() },
-    { id: "live", label: `Live ${counts.live || ""}`.trim() },
-    { id: "finished", label: "Finished" },
-    { id: "failed", label: `Failed ${counts.failed || ""}`.trim() },
+  const tab = (label: string, n: number) => (
+    <>
+      {label}
+      {n > 0 && <span className="tabular -ml-0.5 font-normal text-fg-subtle">{n}</span>}
+    </>
+  );
+  const filterItems: SegmentedItem<Filter>[] = [
+    { id: "all", label: tab("All", counts.all) },
+    { id: "live", label: tab("Live", counts.live) },
+    { id: "finished", label: tab("Finished", counts.finished) },
+    { id: "failed", label: tab("Failed", counts.failed) },
   ];
+
+  const noRuns = !!runs && runs.length === 0 && !error;
+  const loadFailed = !!error && !!runs && runs.length === 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PageHeader
         title="Runs"
-        subtitle={project ? project.path : undefined}
-        actions={<Button variant="primary" size="sm" onClick={() => setLaunching(true)} disabled={!project}><Plus className="size-3.5" /> New run</Button>}
+        actions={<Button variant="primary" onClick={() => setLaunching(true)} disabled={!project}><Plus className="size-3.5" /> New run</Button>}
       />
-      <div className="flex min-h-0 flex-1">
-        <div className="flex w-[340px] shrink-0 flex-col border-r border-border">
-          <div className="space-y-2 border-b border-border p-2.5">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-fg-subtle" aria-hidden />
-              <input
+      {noRuns ? (
+        <div className="flex min-h-0 flex-1 justify-center px-8 pt-16">
+          <EmptyState title="No runs yet">Start one with New run, or ask the agent in a chat.</EmptyState>
+        </div>
+      ) : loadFailed ? (
+        <div className="flex min-h-0 flex-1 justify-center px-8 pt-16">
+          <div className="flex w-full max-w-md animate-lf-rise flex-col items-center gap-3">
+            <div className="w-full"><ErrorNote error={error} /></div>
+            <Button onClick={() => void load()}>Try again</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          <div className="flex w-[336px] shrink-0 flex-col border-r border-border">
+            <div className="space-y-2 pb-3 pl-5 pr-3">
+              <Input
                 ref={searchRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -831,63 +1002,59 @@ export default function Runs() {
                 }}
                 placeholder="Search runs"
                 aria-label="Search runs by note, command, id or metric"
-                className="h-8 w-full rounded-md border border-border bg-surface pl-8 pr-8 text-xs text-fg placeholder:text-fg-subtle focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/25"
+                leading={<Search />}
+                trailing={query ? (
+                  <IconButton size="sm" label="Clear search" tipSide="bottom" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
+                    <X />
+                  </IconButton>
+                ) : (
+                  <Kbd className="pointer-events-none mr-1">/</Kbd>
+                )}
               />
-              {query ? (
-                <button type="button" onClick={() => setQuery("")} aria-label="Clear search" className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-fg-subtle hover:text-fg">
-                  <X className="size-3" />
-                </button>
-              ) : (
-                <Kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">/</Kbd>
+              <Segmented<Filter> size="sm" label="Filter runs" value={filter} onChange={setFilter} items={filterItems} />
+            </div>
+            {error && <div className="pb-3 pl-5 pr-3"><ErrorNote error={error} /></div>}
+            <div ref={listRef} className="min-h-0 flex-1 space-y-px overflow-y-auto pb-8 pl-5 pr-3" role="listbox" aria-label="Runs" onKeyDown={onListKey}>
+              {!runs && <ListSkeleton />}
+              {runs && runs.length > 0 && visible.length === 0 && (
+                <EmptyState
+                  compact
+                  title={query ? `No runs match “${query.trim()}”` : `No ${filter} runs`}
+                  action={<Button onClick={() => { setQuery(""); setFilter("all"); }}>Show all runs</Button>}
+                />
               )}
+              {visible.map((r) => (
+                <RunRow key={r.id} r={r} selected={r.id === runId} now={now} onOpen={() => openRun(r.id)} />
+              ))}
             </div>
-            <Tabs<Filter> value={filter} onChange={setFilter} items={filterItems} />
           </div>
-          {error && <div className="p-3"><ErrorNote error={error} /></div>}
-          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-8" role="listbox" aria-label="Runs" onKeyDown={onListKey}>
-            {!runs && <ListSkeleton />}
-            {runs && runs.length === 0 && (
-              <Empty icon={<FlaskConical className="size-7" />} title="No runs yet">
-                Launch one with <b>New run</b>, or ask the agent in a chat to run a quick smoke test.
-              </Empty>
-            )}
-            {runs && runs.length > 0 && visible.length === 0 && (
-              <Empty icon={<Search className="size-6" />} title={query ? `No runs match “${query.trim()}”` : `No ${filter} runs`}>
-                <button type="button" className="text-accent hover:underline" onClick={() => { setQuery(""); setFilter("all"); }}>Show all runs</button>
-              </Empty>
-            )}
-            {visible.map((r) => (
-              <RunRow key={r.id} r={r} selected={r.id === runId} now={now} onOpen={() => openRun(r.id)} />
-            ))}
+          <div className="flex min-w-0 flex-1 flex-col">
+            {selected ? (
+              <RunDetail
+                key={selected.id}
+                run={selected}
+                onChanged={upsert}
+                onDeleted={(id) => {
+                  // Land on the deleted row's neighbour (below, else above), not the top of the list.
+                  const i = visible.findIndex((r) => r.id === id);
+                  const next = i >= 0 ? visible[i + 1] ?? visible[i - 1] : undefined;
+                  setRuns((prev) => (prev ?? []).filter((r) => r.id !== id));
+                  if (next) {
+                    openRun(next.id);
+                    requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>(`[data-run="${CSS.escape(next.id)}"]`)?.focus());
+                  } else {
+                    useApp.setState({ runId: null });
+                  }
+                }}
+              />
+            ) : !runs ? (
+              <DetailSkeleton />
+            ) : runs.length > 0 ? (
+              <EmptyState title="No run selected" className="pt-24">Pick a run on the left, or use the arrow keys.</EmptyState>
+            ) : null}
           </div>
         </div>
-        <div className="flex min-w-0 flex-1 flex-col">
-          {selected ? (
-            <RunDetail
-              key={selected.id}
-              run={selected}
-              onChanged={upsert}
-              onDeleted={(id) => {
-                setRuns((prev) => (prev ?? []).filter((r) => r.id !== id));
-                useApp.setState({ runId: null });
-              }}
-            />
-          ) : !runs ? (
-            <div className="space-y-4 p-5" aria-hidden>
-              <Skeleton className="h-5 w-1/2" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-40 w-full" />
-            </div>
-          ) : runs.length > 0 ? (
-            <Empty title="Select a run">Pick a run on the left, or use the arrow keys.</Empty>
-          ) : (
-            <Empty icon={<FlaskConical className="size-8" />} title="Experiments show up here">
-              Each run snapshots the project folder, streams its log, and charts any <code className="font-mono">::lf::</code> metric lines.
-              Runs launched from a chat report back to that chat when they finish.
-            </Empty>
-          )}
-        </div>
-      </div>
+      )}
 
       {launching && project && (
         <LaunchRunDialog

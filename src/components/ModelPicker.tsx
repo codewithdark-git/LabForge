@@ -2,11 +2,11 @@
 // The trigger shows the short model name (full id in the tooltip); the menu lists every
 // enabled provider's models with a filter, and accepts any typed model id.
 import { useEffect, useMemo, useRef, useState } from "react";
-import clsx from "clsx";
-import { ChevronDown, Cpu, Settings2 } from "lucide-react";
+import { ChevronDown, Cpu, Search, Settings2 } from "lucide-react";
 import type { Provider } from "../lib/api";
 import { useApp } from "../lib/store";
-import { MenuItem, Popover } from "./PermissionPicker";
+import { MenuItem, MenuLabel, MenuSeparator, Popover } from "./PermissionPicker";
+import { Input, Tooltip, cn, FOCUS_RING } from "./ui";
 
 /** "meta/llama-3.3-70b-instruct" -> "llama-3.3-70b-instruct". */
 export function shortModel(id?: string | null): string {
@@ -47,14 +47,15 @@ export default function ModelPicker({
 
   if (!loading && enabled.length === 0) {
     return (
-      <button
-        type="button"
-        onClick={() => useApp.getState().openSettings("providers")}
-        className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-warn hover:bg-surface-2"
-        title="The agent needs a model provider (NVIDIA NIM, OpenRouter, Ollama…)"
-      >
-        <Settings2 className="size-3.5" /> Add a model provider
-      </button>
+      <Tooltip content="The agent needs a model provider to answer" className="min-w-0">
+        <button
+          type="button"
+          onClick={() => useApp.getState().openSettings("providers")}
+          className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs text-warn transition-[background-color,transform] duration-150 hover:bg-surface-2 active:scale-[0.98] ${FOCUS_RING}`}
+        >
+          <Settings2 className="size-3.5 shrink-0" /> Add provider
+        </button>
+      </Tooltip>
     );
   }
 
@@ -80,42 +81,50 @@ export default function ModelPicker({
     : "Choose the model this chat uses";
 
   return (
+    <Tooltip suppress={open} className="min-w-0" content={disabled ? `${title}. You can change the model when the agent is idle.` : title}>
     <Popover
       open={open}
       onOpenChange={setOpen}
       disabled={disabled || loading}
       triggerLabel={title}
-      triggerTitle={disabled ? `${title}. You can change the model when the agent is idle.` : title}
-      triggerClass={clsx("max-w-[16rem]", !currentModel && "text-warn hover:text-warn")}
+      triggerClass={cn("max-w-64", !currentModel && "text-warn hover:text-warn")}
       trigger={<><Cpu className="size-3.5 shrink-0" /><span className="truncate">{label}</span><ChevronDown className="size-3 shrink-0 opacity-60" /></>}
       panelClass="w-96 max-w-[calc(100vw-2rem)]"
     >
-      <div className="p-1">
-        <input
+      <div className="px-1 pb-1 pt-0.5">
+        <Input
           ref={input}
+          size="sm"
+          leading={<Search />}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && typed && current) {
               e.preventDefault();
+              // Enter picks a listed model: the exact match, else the first hit. A typed id is used
+              // as-is only when nothing listed matches, so a partial filter is never saved as the model.
+              const exactHit = groups.find((g) => g.models.some((m) => m.toLowerCase() === q));
               const first = groups.find((g) => g.models.length);
-              if (first && (exact || first.models.length === 1)) choose(first.p.id, first.models.find((m) => m.toLowerCase() === q) ?? first.models[0]);
+              if (exactHit) choose(exactHit.p.id, exactHit.models.find((m) => m.toLowerCase() === q)!);
+              else if (first) choose(first.p.id, first.models[0]);
               else choose(current.id, typed);
             }
           }}
-          placeholder="Filter models or type a model id"
+          placeholder="Search models or type a model id"
           spellCheck={false}
           aria-label="Filter models"
-          className="h-8 w-full rounded-md border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-fg-subtle focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
         />
       </div>
       <div className="max-h-72 overflow-y-auto">
         {groups.map(({ p, models, more }) => (models.length || !q) ? (
-          <div key={p.id} className="py-0.5">
-            <div className="px-2 pb-0.5 pt-1.5 text-[11px] font-medium text-fg-subtle">{p.name}</div>
+          <div key={p.id}>
+            <MenuLabel className="flex items-baseline gap-2">
+              <span className="truncate" title={p.name}>{p.name}</span>
+              {models.length > 0 && <span className="tabular font-normal">{models.length + more}</span>}
+            </MenuLabel>
             {models.length === 0 && (
-              <div className="px-2 py-1 text-[11px] text-fg-muted">
-                No model list yet. Type a model id above, or press Test for this provider in Settings.
+              <div className="px-2 py-1 text-xs leading-snug text-fg-subtle">
+                No model list yet. Type a model id above, or test this provider in Settings.
               </div>
             )}
             {models.map((m) => (
@@ -123,30 +132,33 @@ export default function ModelPicker({
                 key={m}
                 selected={p.id === current?.id && m === currentModel}
                 onSelect={() => choose(p.id, m)}
-                label={<span className="block truncate font-mono font-normal" title={m}>{m}</span>}
+                label={<span className="block truncate" title={m}>{m !== shortModel(m) && <span className="text-fg-subtle">{m.slice(0, m.length - shortModel(m).length)}</span>}{shortModel(m)}</span>}
               />
             ))}
-            {more > 0 && <div className="px-2 py-1 text-[11px] text-fg-subtle">{more} more: type to narrow the list</div>}
+            {more > 0 && <div className="px-2 py-1 text-xs text-fg-subtle">{more} more. Type to narrow the list.</div>}
           </div>
         ) : null)}
         {q && !anyHit && <div className="px-2 py-2 text-xs text-fg-muted">No listed model matches “{typed}”.</div>}
       </div>
       {typed && !exact && current && (
-        <div className="border-t border-border p-1">
+        <div>
+          <MenuSeparator />
           <MenuItem
             onSelect={() => choose(current.id, typed)}
-            label={<span className="block truncate">Use <span className="font-mono">{typed}</span></span>}
-            hint={`on ${current.name}`}
+            label={<span className="block truncate">Use <span className="font-mono text-xs">{typed}</span></span>}
+            hint={anyHit ? `On ${current.name}` : `On ${current.name}. Press Enter.`}
           />
         </div>
       )}
-      <div className="border-t border-border p-1">
+      <MenuSeparator />
+      <div>
         <MenuItem
           onSelect={() => { setOpen(false); useApp.getState().openSettings("providers"); }}
-          icon={<Settings2 className="size-3.5" />}
+          icon={<Settings2 />}
           label="Manage model providers"
         />
       </div>
     </Popover>
+    </Tooltip>
   );
 }

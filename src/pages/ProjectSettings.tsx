@@ -1,26 +1,22 @@
 // Settings that apply only to the current project: basics, where runs go, agent defaults,
 // extra instructions for the agent, and removing the project from LabForge.
 // App-wide settings (theme, model providers, Kaggle account) live in Settings.
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import clsx from "clsx";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Check, Cloud, FolderOpen, Laptop, Trash2 } from "lucide-react";
+import { FolderOpen, TriangleAlert } from "lucide-react";
 import {
   api, EFFORT_INFO, errText, KAGGLE_ACCELERATORS, PERMISSION_INFO,
   type Backend, type Effort, type HfStatus, type KaggleStatus, type PermissionMode, type Project, type ProjectSettings as Settings, type Provider,
 } from "../lib/api";
-import { useApp } from "../lib/store";
-import { Button, ErrorNote, Field, Input, PageHeader, Select, Textarea, Toggle } from "../components/ui";
-import { GOOGLE_ENABLED } from "../lib/features";
+import { useApp, type SettingsTab } from "../lib/store";
+import {
+  Button, ErrorNote, Input, Notice, PageHeader, Segmented, Select, SettingGroup, SettingRow, Status, Textarea, Toggle, Tooltip, cn,
+} from "../components/ui";
+import { InlineConfirm, TextButton } from "../components/setup/common";
+import { BACKENDS, BACKENDS_LABEL, Modal } from "../components/dialog";
 
-const ALL_BACKENDS: { id: Backend; label: string; blurb: string; icon: typeof Laptop }[] = [
-  { id: "local", label: "This PC", blurb: "Your Python, and your GPU if you have one. The agent may run commands here.", icon: Laptop },
-  { id: "kaggle", label: "Kaggle", blurb: "Private notebooks in your Kaggle account. Nothing runs on this PC.", icon: Cloud },
-  { id: "colab", label: "Colab", blurb: "Through your Google Drive", icon: Cloud },
-];
-const BACKENDS = ALL_BACKENDS.filter((b) => GOOGLE_ENABLED || b.id !== "colab");
-const PERMISSIONS: PermissionMode[] = ["ask", "auto", "yolo"];
+const PERMISSIONS: PermissionMode[] = ["plan", "ask", "auto", "yolo"];
 const DEFAULT_ACCELERATOR = KAGGLE_ACCELERATORS[0].id;
 const SEP = "\u0001";
 const MAX_MODELS = 200;
@@ -39,6 +35,7 @@ interface Form {
   effort: Effort;
   hfRepo: string;
   hfAutoPush: boolean;
+  autoresearch: boolean;
 }
 
 function toForm(p: Project): Form {
@@ -57,6 +54,7 @@ function toForm(p: Project): Form {
     effort: s.defaultEffort ?? "medium",
     hfRepo: s.hfRepo ?? "",
     hfAutoPush: !!s.hfAutoPush,
+    autoresearch: !!s.defaultAutoresearch || (s.defaultPermission as string | null | undefined) === "autoresearch",
   };
 }
 
@@ -67,6 +65,7 @@ function toSettings(f: Form, prev: Settings | undefined): Settings {
     defaultProviderId: providerId || null,
     defaultModel: providerId && model ? model : null,
     defaultPermission: f.permission,
+    defaultAutoresearch: f.autoresearch,
     kaggleGpu: f.kaggleGpu,
     // Keep the accelerator even when GPU is off, so turning GPU back on restores the choice.
     kaggleAccelerator: f.accelerator || null,
@@ -75,47 +74,6 @@ function toSettings(f: Form, prev: Settings | undefined): Settings {
     hfRepo: f.hfRepo.trim() || null,
     hfAutoPush: f.hfAutoPush,
   };
-}
-
-function Section({ title, description, children, tone }: { title: string; description?: ReactNode; children: ReactNode; tone?: "danger" }) {
-  return (
-    <section className="grid gap-x-8 gap-y-3 py-6 md:grid-cols-[200px_1fr]">
-      <div>
-        <h2 className={clsx("text-[13px] font-semibold", tone === "danger" ? "text-danger" : "text-fg")}>{title}</h2>
-        {description && <p className="mt-1 text-xs leading-relaxed text-fg-muted">{description}</p>}
-      </div>
-      <div className="min-w-0 space-y-4">{children}</div>
-    </section>
-  );
-}
-
-function RadioCard({
-  checked, onClick, icon: Icon, label, blurb,
-}: { checked: boolean; onClick: () => void; icon?: typeof Laptop; label: string; blurb: string }) {
-  return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={checked}
-      onClick={onClick}
-      className={clsx(
-        "flex min-w-0 items-start gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors",
-        checked ? "border-accent bg-accent/10" : "border-border hover:bg-surface-2",
-      )}
-    >
-      {Icon ? (
-        <Icon className={clsx("mt-0.5 size-4 shrink-0", checked ? "text-accent" : "text-fg-subtle")} aria-hidden />
-      ) : (
-        <span aria-hidden className={clsx("mt-1 flex size-3.5 shrink-0 items-center justify-center rounded-full border", checked ? "border-accent bg-accent" : "border-fg-subtle")}>
-          {checked && <span className="size-1.5 rounded-full bg-accent-fg" />}
-        </span>
-      )}
-      <span className="min-w-0">
-        <span className="block text-sm font-medium text-fg">{label}</span>
-        <span className="block text-[11px] leading-snug text-fg-muted">{blurb}</span>
-      </span>
-    </button>
-  );
 }
 
 export default function ProjectSettings() {
@@ -133,6 +91,8 @@ function ProjectSettingsForm({ project }: { project: Project }) {
   const [providers, setProviders] = useState<Provider[] | null>(null);
   const [appDefaultProvider, setAppDefaultProvider] = useState<string | null>(null);
   const [kaggle, setKaggle] = useState<KaggleStatus | null>(null);
+  // A Settings page the user asked to open while the form has invalid edits: confirm discarding them first.
+  const [pendingTab, setPendingTab] = useState<SettingsTab | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -155,9 +115,11 @@ function ProjectSettingsForm({ project }: { project: Project }) {
   const pathError = !form.path.trim() ? "Choose the project folder." : null;
   const valid = !nameError && !pathError;
 
-  const save = async (e?: FormEvent) => {
+  /** Saves the form; true when it was saved (or there was nothing to save). */
+  const save = async (e?: FormEvent): Promise<boolean> => {
     e?.preventDefault();
-    if (!valid || !dirty) return;
+    if (!dirty) return true;
+    if (!valid) return false;
     setSaving(true);
     setError(null);
     try {
@@ -177,11 +139,26 @@ function ProjectSettingsForm({ project }: { project: Project }) {
       setSaved(next);
       setForm(next);
       setJustSaved(true);
+      return true;
     } catch (err) {
       setError(errText(err));
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  // Opening another settings page unmounts this form: save valid edits first, or confirm discarding them.
+  const leave = async (tab: SettingsTab) => {
+    if (dirty) {
+      if (valid) {
+        if (!(await save())) return;
+      } else {
+        setPendingTab(tab);
+        return;
+      }
+    }
+    useApp.getState().openSettings(tab);
   };
 
   // Ctrl+S saves.
@@ -195,46 +172,81 @@ function ProjectSettingsForm({ project }: { project: Project }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <PageHeader title={`${project.name} settings`} subtitle="Only for this project" />
+      <PageHeader title="Project settings" width={680} />
       <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-3xl divide-y divide-border px-6 pb-16">
+        <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto max-w-[680px] animate-lf-fade space-y-8 px-8 pb-16 pt-2">
             <BasicsSection form={form} set={set} nameError={nameError} pathError={pathError} savedPath={saved.path} />
-            <ComputeSection form={form} set={set} kaggle={kaggle} />
-            <AgentSection form={form} set={set} providers={providers} appDefaultProvider={appDefaultProvider} />
-            <HubSection form={form} set={set} projectName={form.name} />
-            <Section title="Instructions" description="Added to the agent's instructions in this project. Describe the goal, conventions, datasets or what not to touch.">
-              <Textarea
-                rows={7}
-                value={form.instructions}
-                onChange={(e) => set({ instructions: e.target.value })}
-                placeholder={"e.g. The goal is to beat 0.82 validation accuracy.\nUse the data in ./data and never modify it.\nPrefer small smoke tests (1 epoch) before long runs."}
-                aria-label="Project instructions for the agent"
+            <ComputeSection form={form} set={set} kaggle={kaggle} leave={leave} />
+            <AgentSection form={form} set={set} providers={providers} appDefaultProvider={appDefaultProvider} leave={leave} />
+            <HubSection form={form} set={set} projectName={form.name} leave={leave} />
+            <SettingGroup title="Instructions">
+              <SettingRow
+                label="Project instructions"
+                htmlFor="lf-instructions"
+                description="Added to the agent's instructions here. The goal, conventions, datasets, or what not to touch."
+                below={
+                  <>
+                    <Textarea
+                      id="lf-instructions"
+                      rows={7}
+                      value={form.instructions}
+                      onChange={(e) => set({ instructions: e.target.value })}
+                      placeholder={"e.g. The goal is to beat 0.82 validation accuracy.\nUse the data in ./data and never modify it.\nPrefer small smoke tests (1 epoch) before long runs."}
+                      aria-label="Project instructions for the agent"
+                      className="resize-y"
+                    />
+                    {form.instructions.trim() && (
+                      <p className="tabular text-xs text-fg-subtle">{form.instructions.trim().length.toLocaleString()} characters</p>
+                    )}
+                  </>
+                }
               />
-              <p className="text-[11px] text-fg-subtle">{form.instructions.trim() ? `${form.instructions.trim().length.toLocaleString()} characters` : "Optional."}</p>
-            </Section>
-            <DangerSection project={project} />
+            </SettingGroup>
+            <RemoveSection project={project} />
           </div>
         </div>
 
-        <div className="flex items-center gap-3 border-t border-border bg-surface px-6 py-3">
-          <div className="min-w-0 flex-1 text-xs">
-            {error ? (
-              <ErrorNote error={error} />
-            ) : !valid ? (
-              <span className="text-danger">{nameError ?? pathError}</span>
-            ) : dirty ? (
-              <span className="text-fg-muted">You have unsaved changes.</span>
-            ) : justSaved ? (
-              <span className="inline-flex items-center gap-1 text-good"><Check className="size-3.5" /> Saved. New chats and runs in this project use these settings.</span>
-            ) : (
-              <span className="text-fg-subtle">All changes saved.</span>
-            )}
+        <div className="shadow-[0_-1px_0_var(--lf-border)]">
+          <div className="mx-auto flex min-h-14 max-w-[680px] items-center gap-2 px-8 py-2">
+            <div className="min-w-0 flex-1 text-xs">
+              {error ? (
+                <ErrorNote error={error} />
+              ) : !valid ? (
+                <Status tone="bad">{nameError ?? pathError}</Status>
+              ) : dirty ? (
+                <Status tone="warn">Unsaved changes</Status>
+              ) : justSaved ? (
+                <Status tone="good" detail="New chats and runs use these settings" className="animate-lf-fade">Saved</Status>
+              ) : null}
+            </div>
+            {dirty && <Button type="button" variant="ghost" onClick={() => { setForm(saved); setError(null); }} disabled={saving}>Discard</Button>}
+            <Tooltip content="Save" shortcut={["Ctrl", "S"]} align="end">
+              <Button type="submit" variant="primary" loading={saving} disabled={!dirty || !valid}>
+                Save
+              </Button>
+            </Tooltip>
           </div>
-          {dirty && <Button type="button" variant="ghost" onClick={() => { setForm(saved); setError(null); }} disabled={saving}>Discard</Button>}
-          <Button type="submit" variant="primary" loading={saving} disabled={!dirty || !valid}>Save</Button>
         </div>
       </form>
+      {pendingTab && (
+        <Modal
+          title="Discard unsaved changes?"
+          onClose={() => setPendingTab(null)}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setPendingTab(null)} autoFocus>Cancel</Button>
+              <Button variant="danger" onClick={() => { const tab = pendingTab; setPendingTab(null); useApp.getState().openSettings(tab); }}>
+                Discard changes
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] leading-relaxed text-fg-muted">
+            {nameError ?? pathError} Until then these edits cannot be saved, and leaving discards them.
+          </p>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -242,6 +254,8 @@ function ProjectSettingsForm({ project }: { project: Project }) {
 // ---------- sections ----------
 
 type SetForm = (patch: Partial<Form>) => void;
+/** Opens a Settings page, saving (or confirming the loss of) unsaved project edits first. */
+type Leave = (tab: SettingsTab) => Promise<void>;
 
 function BasicsSection({
   form, set, nameError, pathError, savedPath,
@@ -261,174 +275,194 @@ function BasicsSection({
     try { await openPath(savedPath); } catch (e) { setMsg(`Could not open the folder: ${errText(e)}`); }
   };
   return (
-    <Section title="Basics" description="The project's name, the folder the agent works in, and what a run executes by default.">
-      <Field label="Name">
-        <Input value={form.name} onChange={(e) => set({ name: e.target.value })} aria-invalid={!!nameError} className={nameError ? "border-danger/60" : undefined} />
-      </Field>
-      <Field label="Folder" hint="Each run copies this folder first, so your files stay as they are.">
-        <div className="flex gap-2">
-          <Input
-            value={form.path}
-            onChange={(e) => set({ path: e.target.value })}
-            className={clsx("font-mono text-xs", pathError && "border-danger/60")}
-            spellCheck={false}
-            aria-invalid={!!pathError}
-          />
-          <Button type="button" onClick={() => void browse()}>Change</Button>
-          <Button type="button" variant="ghost" onClick={() => void openFolder()} disabled={!savedPath} title="Open the folder in File Explorer">
-            <FolderOpen className="size-4" /> Open folder
-          </Button>
-        </div>
-      </Field>
-      {msg && <ErrorNote error={msg} />}
-      <Field label="Run command" hint={<>Used when a run doesn't name its own command. Scripts can report metrics by printing <code className="font-mono">{'::lf:: {"step": 1, "loss": 0.9}'}</code>.</>}>
-        <Input value={form.runCommand} onChange={(e) => set({ runCommand: e.target.value })} placeholder="python train.py" className="font-mono text-xs" spellCheck={false} />
-      </Field>
-    </Section>
+    <SettingGroup title="General">
+      <SettingRow label="Name" htmlFor="lf-proj-name">
+        <Input
+          id="lf-proj-name"
+          value={form.name}
+          onChange={(e) => set({ name: e.target.value })}
+          aria-invalid={!!nameError}
+          className={cn("w-64", nameError && "border-danger/60")}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Folder"
+        htmlFor="lf-proj-path"
+        description="Each run copies this folder first, so your files stay as they are."
+        below={
+          <>
+            <div className="flex gap-2">
+              <Input
+                id="lf-proj-path"
+                value={form.path}
+                onChange={(e) => set({ path: e.target.value })}
+                className={cn("font-mono text-xs", pathError && "border-danger/60")}
+                spellCheck={false}
+                aria-invalid={!!pathError}
+              />
+              <Button type="button" onClick={() => void browse()}>Change…</Button>
+              <Tooltip content="Open in File Explorer">
+                <Button type="button" variant="ghost" onClick={() => void openFolder()} disabled={!savedPath}>
+                  <FolderOpen className="size-3.5" /> Open
+                </Button>
+              </Tooltip>
+            </div>
+            {msg && <ErrorNote error={msg} />}
+          </>
+        }
+      />
+      <SettingRow
+        label="Run command"
+        htmlFor="lf-proj-cmd"
+        description={<>Used when a run names no command. Scripts report metrics by printing <code className="font-mono">{'::lf:: {"step": 1, "loss": 0.9}'}</code>.</>}
+        below={
+          <Input id="lf-proj-cmd" value={form.runCommand} onChange={(e) => set({ runCommand: e.target.value })} placeholder="python train.py" className="font-mono text-xs" spellCheck={false} />
+        }
+      />
+    </SettingGroup>
   );
 }
 
-function ComputeSection({ form, set, kaggle }: { form: Form; set: SetForm; kaggle: KaggleStatus | null }) {
+function ComputeSection({ form, set, kaggle, leave }: { form: Form; set: SetForm; kaggle: KaggleStatus | null; leave: Leave }) {
   const isKaggle = form.backend === "kaggle";
+  const current = BACKENDS.find((b) => b.id === form.backend) ?? BACKENDS[0];
   return (
-    <Section
-      title="Environment"
-      description="Where this project runs. With Kaggle, nothing runs on this PC: the agent gets no local shell and every run, check and install happens in a Kaggle notebook."
-    >
-      <div role="radiogroup" aria-label="Where runs go by default" className={clsx("grid gap-2", BACKENDS.length === 3 ? "grid-cols-3" : "grid-cols-2")}>
-        {BACKENDS.map((b) => (
-          <RadioCard key={b.id} checked={form.backend === b.id} onClick={() => set({ backend: b.id })} icon={b.icon} label={b.label} blurb={b.blurb} />
-        ))}
-      </div>
+    <SettingGroup title="Environment">
+      <SettingRow label={BACKENDS_LABEL} labelId="lf-backend" description={current.hint} align="start">
+        <Segmented<Backend>
+          value={form.backend}
+          onChange={(b) => set({ backend: b })}
+          labelledBy="lf-backend"
+          items={BACKENDS.map((b) => ({ id: b.id, label: b.label }))}
+        />
+      </SettingRow>
       {isKaggle && (
-        <div className="space-y-3 rounded-lg bg-surface-2/70 p-3">
+        <div className="animate-lf-fade">
           {kaggle && !kaggle.configured && (
-            <div className="flex items-center gap-2 text-xs text-warn">
-              <span className="flex-1">Your Kaggle account is not connected yet.</span>
-              <button type="button" className="text-accent hover:underline" onClick={() => useApp.getState().openSettings("compute")}>Connect Kaggle</button>
-            </div>
+            <SettingRow label="Kaggle account" description="Kaggle runs need a connected account.">
+              <Status tone="warn">Not connected</Status>
+              <Button type="button" size="sm" onClick={() => void leave("compute")}>Connect Kaggle</Button>
+            </SettingRow>
           )}
-          <label className="flex items-center justify-between gap-3">
-            <span className="min-w-0">
-              <span className="block text-sm text-fg">Use a GPU</span>
-              <span className="block text-[11px] text-fg-muted">GPU runs use your weekly Kaggle GPU time (about 30 h a week). CPU runs use none.</span>
-            </span>
+          <SettingRow label="Use a GPU" description="GPU runs use your weekly Kaggle GPU time (about 30 h a week). CPU runs use none.">
             <Toggle checked={form.kaggleGpu} onChange={(v) => set({ kaggleGpu: v })} label="Use a Kaggle GPU" />
-          </label>
+          </SettingRow>
           {form.kaggleGpu && (
-            <Field label="GPU type" hint="2 × T4 is Kaggle's standard GPU. L4 availability depends on your account.">
-              <Select value={form.accelerator} onChange={(e) => set({ accelerator: e.target.value })} className="max-w-xs">
+            <SettingRow label="GPU type" htmlFor="lf-accel" description="2 × T4 is Kaggle's standard GPU. L4 depends on your account." className="animate-lf-fade">
+              <Select id="lf-accel" value={form.accelerator} onChange={(e) => set({ accelerator: e.target.value })} className="w-48">
                 {KAGGLE_ACCELERATORS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
               </Select>
-            </Field>
+            </SettingRow>
           )}
         </div>
       )}
-    </Section>
+    </SettingGroup>
   );
 }
 
 function AgentSection({
-  form, set, providers, appDefaultProvider,
-}: { form: Form; set: SetForm; providers: Provider[] | null; appDefaultProvider: string | null }) {
+  form, set, providers, appDefaultProvider, leave,
+}: { form: Form; set: SetForm; providers: Provider[] | null; appDefaultProvider: string | null; leave: Leave }) {
   const enabled = useMemo(() => (providers ?? []).filter((p) => p.enabled), [providers]);
   const appDefault = enabled.find((p) => p.id === appDefaultProvider) ?? enabled[0] ?? null;
   const known = !form.model || !providers || enabled.some((p) => form.model.startsWith(`${p.id}${SEP}`));
   return (
-    <Section title="Agent defaults" description="What new chats in this project start with. Each chat can still change them next to the message box.">
-      <Field
+    <SettingGroup title="Agent defaults" description="What new chats here start with. Each chat can change them next to the message box.">
+      <SettingRow
         label="Model"
-        hint={enabled.length === 0 && providers
-          ? <>No model provider yet. <button type="button" className="text-accent hover:underline" onClick={() => useApp.getState().openSettings("providers")}>Add one in Settings</button>.</>
-          : "Models come from the providers in Settings → Models."}
-      >
-        <Select value={form.model} onChange={(e) => set({ model: e.target.value })} disabled={!providers} className="max-w-md">
-          <option value="">
-            Same as the app{appDefault ? ` (${appDefault.name}${appDefault.defaultModel ? ` · ${appDefault.defaultModel}` : ""})` : ""}
-          </option>
-          {!known && <option value={form.model}>{form.model.split(SEP)[1] || "Saved model"} (provider removed or disabled)</option>}
-          {enabled.map((p) => {
-            const models = [...new Set([...(p.defaultModel ? [p.defaultModel] : []), ...p.models])].slice(0, MAX_MODELS);
-            return (
-              <optgroup key={p.id} label={p.name}>
-                <option value={`${p.id}${SEP}`}>{p.name}: its default model{p.defaultModel ? ` (${p.defaultModel})` : ""}</option>
-                {models.map((m) => <option key={m} value={`${p.id}${SEP}${m}`}>{m}</option>)}
-              </optgroup>
-            );
-          })}
-        </Select>
-      </Field>
-      <div className="space-y-1.5">
-        <div className="text-xs font-medium text-fg-muted" id="lf-perm">Permission</div>
-        <div role="radiogroup" aria-labelledby="lf-perm" className="grid gap-2 sm:grid-cols-3">
-          {PERMISSIONS.map((m) => (
-            <RadioCard key={m} checked={form.permission === m} onClick={() => set({ permission: m })} label={PERMISSION_INFO[m].label} blurb={PERMISSION_INFO[m].hint} />
-          ))}
-        </div>
-        <div className="space-y-1.5 pt-2">
-          <div className="text-xs font-medium text-fg-muted" id="lf-effort">Effort</div>
-          <div role="radiogroup" aria-labelledby="lf-effort" className="flex flex-wrap gap-1.5">
-            {(Object.keys(EFFORT_INFO) as Effort[]).map((e) => (
-              <button
-                key={e}
-                type="button"
-                role="radio"
-                aria-checked={form.effort === e}
-                title={EFFORT_INFO[e].hint}
-                onClick={() => set({ effort: e })}
-                className={clsx(
-                  "rounded-md border px-2.5 py-1 text-xs transition-colors",
-                  form.effort === e ? "border-accent/60 bg-accent/10 font-medium text-fg" : "border-border text-fg-muted hover:bg-surface-2",
-                )}
-              >
-                {EFFORT_INFO[e].label}
-              </button>
-            ))}
-          </div>
-          <p className="text-[11px] text-fg-muted">{EFFORT_INFO[form.effort].hint}</p>
-        </div>
-        {form.permission === "yolo" && (
-          <p className="text-[11px] text-warn">YOLO never asks: the agent can run any shell command and spend Kaggle GPU time on its own.</p>
-        )}
-      </div>
-    </Section>
+        htmlFor="lf-proj-model"
+        description={enabled.length === 0 && providers
+          ? <>No model provider yet. <TextButton onClick={() => void leave("providers")}>Add provider</TextButton></>
+          : "From the providers in Settings → Model providers."}
+        below={
+          <Select id="lf-proj-model" value={form.model} onChange={(e) => set({ model: e.target.value })} disabled={!providers}>
+            <option value="">
+              Same as the app{appDefault ? ` (${appDefault.name}${appDefault.defaultModel ? ` · ${appDefault.defaultModel}` : ""})` : ""}
+            </option>
+            {!known && <option value={form.model}>{form.model.split(SEP)[1] || "Saved model"} (provider removed or disabled)</option>}
+            {enabled.map((p) => {
+              const models = [...new Set([...(p.defaultModel ? [p.defaultModel] : []), ...p.models])].slice(0, MAX_MODELS);
+              return (
+                <optgroup key={p.id} label={p.name}>
+                  <option value={`${p.id}${SEP}`}>{p.name}: its default model{p.defaultModel ? ` (${p.defaultModel})` : ""}</option>
+                  {models.map((m) => <option key={m} value={`${p.id}${SEP}${m}`}>{m}</option>)}
+                </optgroup>
+              );
+            })}
+          </Select>
+        }
+      />
+      <SettingRow
+        label="Permission"
+        labelId="lf-perm"
+        description={PERMISSION_INFO[form.permission].hint}
+        below={
+          <>
+            <Segmented<PermissionMode>
+              value={form.permission}
+              onChange={(m) => set({ permission: m })}
+              labelledBy="lf-perm"
+              items={PERMISSIONS.map((m) => ({ id: m, label: PERMISSION_INFO[m].label }))}
+            />
+            {form.permission === "yolo" && (
+              <Notice tone="warn" icon={<TriangleAlert />}>YOLO never asks: the agent can run any shell command and spend Kaggle GPU time on its own.</Notice>
+            )}
+          </>
+        }
+      />
+      <SettingRow label="AutoResearch" description="Start new chats with AutoResearch on.">
+        <Toggle checked={form.autoresearch} onChange={(v) => set({ autoresearch: v })} label="Start new chats with AutoResearch on" />
+      </SettingRow>
+      <SettingRow
+        label="Effort"
+        labelId="lf-effort"
+        description={EFFORT_INFO[form.effort].hint}
+        below={
+          <Segmented<Effort>
+            value={form.effort}
+            onChange={(e) => set({ effort: e })}
+            labelledBy="lf-effort"
+            items={(Object.keys(EFFORT_INFO) as Effort[]).map((e) => ({ id: e, label: EFFORT_INFO[e].label, title: EFFORT_INFO[e].hint }))}
+          />
+        }
+      />
+    </SettingGroup>
   );
 }
 
-function HubSection({ form, set, projectName }: { form: Form; set: SetForm; projectName: string }) {
+function HubSection({ form, set, projectName, leave }: { form: Form; set: SetForm; projectName: string; leave: Leave }) {
   const [hf, setHf] = useState<HfStatus | null>(null);
   useEffect(() => { api.hfStatus().then(setHf, () => setHf(null)); }, []);
   const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "project";
   const fallback = hf?.user ? `${hf.user}/labforge-${slug}` : "you/labforge-" + slug;
   return (
-    <Section
-      title="Hugging Face Hub"
-      description="Keep runs reproducible: code snapshot, run card, metrics, log and checkpoints go to runs/<run id>/ in this repo."
-    >
+    <SettingGroup title="Hugging Face Hub">
       {hf && !hf.configured && (
-        <div className="flex items-center gap-2 text-xs text-warn">
-          <span className="flex-1">Your Hugging Face account is not connected yet.</span>
-          <button type="button" className="text-accent hover:underline" onClick={() => useApp.getState().openSettings("huggingface")}>Connect Hugging Face</button>
-        </div>
+        <SettingRow label="Hugging Face account" description="Pushing runs needs a connected account.">
+          <Status tone="warn">Not connected</Status>
+          <Button type="button" size="sm" onClick={() => void leave("huggingface")}>Connect Hugging Face</Button>
+        </SettingRow>
       )}
-      <Field label="Repository" hint={<>owner/name. Leave empty to use <code className="font-mono">{fallback}</code> (created on the first push).</>}>
-        <Input value={form.hfRepo} onChange={(e) => set({ hfRepo: e.target.value })} placeholder={fallback} spellCheck={false} className="max-w-md font-mono text-xs" />
-      </Field>
-      <label className="flex items-center justify-between gap-3">
-        <span className="min-w-0">
-          <span className="block text-sm text-fg">Push successful runs automatically</span>
-          <span className="block text-[11px] text-fg-muted">When a run succeeds, LabForge uploads it. Outputs over 20 GB are skipped (push them from the run page).</span>
-        </span>
+      <SettingRow
+        label="Repository"
+        htmlFor="lf-hf-repo"
+        description={<>Code snapshot, run card, metrics, log and checkpoints go to <code className="font-mono">runs/&lt;run id&gt;/</code>. Empty uses <code className="font-mono">{fallback}</code>.</>}
+        below={
+          <Input id="lf-hf-repo" value={form.hfRepo} onChange={(e) => set({ hfRepo: e.target.value })} placeholder={fallback} spellCheck={false} className="font-mono text-xs" />
+        }
+      />
+      <SettingRow label="Push successful runs automatically" description="Outputs over 20 GB are skipped; push those from the run page.">
         <Toggle checked={form.hfAutoPush} onChange={(v) => set({ hfAutoPush: v })} label="Push successful runs automatically" />
-      </label>
-    </Section>
+      </SettingRow>
+    </SettingGroup>
   );
 }
 
-function DangerSection({ project }: { project: Project }) {
+function RemoveSection({ project }: { project: Project }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const removeRef = useRef<HTMLButtonElement>(null);
   const remove = async () => {
     setBusy(true);
     setError(null);
@@ -437,29 +471,31 @@ function DangerSection({ project }: { project: Project }) {
       try { localStorage.removeItem("lf.project"); } catch { /* ignore */ }
       useApp.setState({ chatId: null, runId: null, projectId: null });
       await useApp.getState().refreshProjects();
-      useApp.getState().setView("dashboard");
+      useApp.getState().closeProject();
     } catch (e) {
       setError(errText(e));
       setBusy(false);
     }
   };
   return (
-    <Section tone="danger" title="Danger zone" description="Removing the project deletes its chats and run history from LabForge. The project folder and your files stay on disk.">
+    <SettingGroup>
       {confirm ? (
-        <div className="space-y-2 rounded-lg border border-danger/30 bg-danger/5 p-3">
-          <p className="text-sm text-fg">Remove “{project.name}” from LabForge?</p>
-          <p className="text-xs text-fg-muted">Its chats and run history are deleted and cannot be restored. Nothing in <span className="font-mono">{project.path}</span> is touched.</p>
-          <div className="flex gap-2 pt-1">
-            <Button type="button" variant="danger" loading={busy} onClick={() => void remove()}>Remove project</Button>
-            <Button type="button" variant="ghost" onClick={() => setConfirm(false)} disabled={busy} autoFocus>Keep it</Button>
-          </div>
-          <ErrorNote error={error} />
-        </div>
+        <InlineConfirm
+          className="min-h-8 py-2.5"
+          question={`Remove “${project.name}”?`}
+          consequence="Its chats and run history are deleted for good. The folder and your files stay on disk."
+          verb="Remove project"
+          busy={busy}
+          onConfirm={() => void remove()}
+          onCancel={() => setConfirm(false)}
+          returnFocus={() => removeRef.current}
+        />
       ) : (
-        <div>
-          <Button type="button" variant="danger" onClick={() => setConfirm(true)}><Trash2 className="size-3.5" /> Remove project…</Button>
-        </div>
+        <SettingRow label="Remove project" description="Deletes its chats and run history from LabForge. The folder and your files stay on disk.">
+          <Button ref={removeRef} type="button" variant="secondary" tone="danger" size="sm" onClick={() => setConfirm(true)}>Remove…</Button>
+        </SettingRow>
       )}
-    </Section>
+      <ErrorNote error={error} />
+    </SettingGroup>
   );
 }

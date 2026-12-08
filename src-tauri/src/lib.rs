@@ -3,18 +3,23 @@ pub mod agents;
 pub mod auth_google;
 pub mod chats;
 pub mod commands;
+pub mod context_map;
 pub mod compute;
 pub mod db;
+pub mod files;
 pub mod hf;
 mod kaggle_auth;
 pub mod lit;
 pub mod llm;
 pub mod llm_guard;
 pub mod outbox;
+pub mod papers;
+mod pdf;
 pub mod proc;
 pub mod secrets;
 pub mod state;
 pub mod system;
+pub mod term;
 
 use std::sync::{Arc, Mutex};
 
@@ -111,6 +116,10 @@ pub fn run() {
             agents::external::open_agent_terminal,
             // literature
             lit::search_papers,
+            context_map::project_context,
+            papers::list_project_papers,
+            papers::save_project_paper,
+            papers::delete_project_paper,
             // hugging face
             hf::hf_status,
             hf::hf_save,
@@ -131,7 +140,22 @@ pub fn run() {
             agents::skills::list_agent_defs,
             agents::skills::save_agent_def,
             agents::skills::delete_agent_def,
+            // right panel and attachments
+            files::list_dir,
+            files::read_project_file,
+            files::find_files,
+            files::import_files,
+            files::save_attachment,
+            term::term_open,
+            term::term_write,
+            term::term_resize,
+            term::term_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running LabForge");
+        .build(tauri::generate_context!())
+        .expect("error while building LabForge")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                term::close_all();
+            }
+        });
 }

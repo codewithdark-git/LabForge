@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import clsx from "clsx";
-import { Bot, Loader2, Plus, RefreshCw, Terminal, X } from "lucide-react";
-import { api, errText, type AgentInfo, type ExternalAgentId, type Provider } from "../../lib/api";
+import { ChevronRight, Loader2, Plus, RefreshCw, Terminal, TriangleAlert, X } from "lucide-react";
+import { api, errText, type AgentConfigInput, type AgentInfo, type ExternalAgentId, type Provider } from "../../lib/api";
 import { useApp } from "../../lib/store";
-import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Select, Toggle } from "../ui";
-import { CommandLine, ExtLink, agentsCache } from "./common";
+import {
+  Button, Collapse, EmptyState, ErrorNote, Field, IconButton, Input, Notice, SecretInput, SectionHeader, Select, SettingGroup, Status, Toggle, Tooltip, cn,
+  useDisclosure, FOCUS_RING, REVEAL,
+} from "../ui";
+import { CommandLine, ExtLink, RowsSkeleton, agentsCache } from "./common";
 
 /** Must match the Rust placeholder for saved secret env values (agents::external::MASK). */
 const MASK = "••••••";
@@ -13,17 +15,11 @@ const MASK = "••••••";
 const ROUTABLE: ExternalAgentId[] = ["opencode", "codex", "pi"];
 
 const PERMISSION_MODES = [
-  { id: "ask", label: "Ask (accept edits only)" },
-  { id: "auto", label: "Auto (sandboxed / allowlisted)" },
-  { id: "full", label: "Full access (no sandbox) ⚠" },
-  { id: "plan", label: "Plan / read-only" },
+  { id: "ask", label: "Manual", hint: "File edits go ahead; other actions ask first." },
+  { id: "auto", label: "Auto", hint: "Runs in the agent's sandbox or allowlist without asking." },
+  { id: "full", label: "Full access", hint: "No sandbox and no approvals. Only for projects you trust." },
+  { id: "plan", label: "Plan", hint: "Read-only: the agent looks and proposes, and changes nothing." },
 ] as const;
-
-export function confirmFullAccess() {
-  return window.confirm(
-    "Full access runs the agent with no sandbox and no approvals: it can run any command, install packages and reach the network on this machine. Use it only for projects you trust. Continue?",
-  );
-}
 
 function normPerm(m: string): string {
   if (m === "auto" || m === "full") return m;
@@ -34,6 +30,18 @@ function normPerm(m: string): string {
 interface EnvRow { uid: number; name: string; value: string; saved: boolean }
 interface Draft {
   enabled: boolean; model: string; permissionMode: string; providerId: string; extraArgs: string; env: EnvRow[];
+}
+
+/** The agent's config as saved in the backend (secret env values stay masked, so they are kept). */
+function savedConfigOf(a: AgentInfo): AgentConfigInput {
+  return {
+    enabled: a.enabled,
+    model: a.model ?? null,
+    extraArgs: a.extraArgs ?? null,
+    env: Object.fromEntries(Object.keys(a.env).map((k) => [k, MASK])),
+    providerId: a.providerId ?? null,
+    permissionMode: normPerm(a.permissionMode),
+  };
 }
 
 let uidSeq = 1;
@@ -84,25 +92,28 @@ export default function AgentsSetup({ onChange }: { onChange?: (agents: AgentInf
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-start justify-between gap-3">
-        <p className="text-xs text-fg-muted">
-          LabForge can drive agent CLIs you already use. It runs them headless in the project folder with a LabForge playbook appended,
-          and never edits your own agent configuration.
-        </p>
-        <Button size="sm" onClick={() => void load(true)} loading={loading} aria-label="Refresh agent detection">
-          {!loading && <RefreshCw className="size-3.5" />} Refresh
-        </Button>
+    <SettingGroup
+      title="Agents"
+      description="LabForge never edits your own agent configuration."
+      actions={
+        <IconButton label="Refresh agent detection" tip="Refresh" aria-busy={loading} onClick={() => { if (!loading) void load(true); }}>
+          <RefreshCw className={cn("size-4", loading && "animate-spin")} />
+        </IconButton>
+      }
+    >
+      <div className="space-y-3">
+        <ErrorNote error={error} />
+        {!agents ? (
+          loading && <RowsSkeleton rows={4} variant="list" />
+        ) : agents.length === 0 ? (
+          <EmptyState align="start" title="No agent adapters">This build of LabForge has no local agent adapters.</EmptyState>
+        ) : (
+          <ul className="-mx-2">
+            {agents.map((a) => <AgentCard key={a.id} agent={a} providers={providers} onSaved={replace} />)}
+          </ul>
+        )}
       </div>
-      <ErrorNote error={error} />
-      {!agents ? (
-        loading && <div className="flex items-center gap-2 py-8 text-xs text-fg-muted"><Loader2 className="size-4 animate-spin" /> Looking for claude, codex, pi and opencode on PATH…</div>
-      ) : agents.length === 0 ? (
-        <Card><Empty icon={<Bot className="size-6" />} title="No agent adapters available" /></Card>
-      ) : (
-        agents.map((a) => <AgentCard key={a.id} agent={a} providers={providers} onSaved={replace} />)
-      )}
-    </div>
+    </SettingGroup>
   );
 }
 
@@ -113,6 +124,11 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [termBusy, setTermBusy] = useState(false);
+  const [toggling, setToggling] = useState(false);
+  // "Full access" is picked but not yet confirmed: the Select keeps the previous mode until then.
+  const [askFull, setAskFull] = useState(false);
+  const permRef = useRef<HTMLSelectElement>(null);
+  const disclosure = useDisclosure();
   const projectId = useApp((s) => s.projectId);
   const projectName = useApp((s) => s.projects.find((p) => p.id === s.projectId)?.name);
 
@@ -160,6 +176,23 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
     }
   };
 
+  // The row toggle saves at once, like provider and skill toggles. Other draft edits stay in the draft.
+  const toggleEnabled = async (v: boolean) => {
+    setError(null);
+    setToggling(true);
+    setD((prev) => ({ ...prev, enabled: v }));
+    try {
+      const next = await api.saveAgentConfig(a.id, { ...savedConfigOf(a), enabled: v });
+      onSaved(next);
+    } catch (e) {
+      setD((prev) => ({ ...prev, enabled: !v }));
+      setError(`Could not ${v ? "enable" : "disable"} ${a.name}: ${errText(e)}`);
+      disclosure.setOpen(true);
+    } finally {
+      setToggling(false);
+    }
+  };
+
   const openTerminal = async () => {
     if (!projectId) return;
     setError(null);
@@ -177,85 +210,134 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
     ? `${a.name} is not installed`
     : !projectId ? "Select or create a project first" : null;
 
+  const panelId = `lf-agent-${a.id}`;
   return (
-    <Card className={clsx(!a.installed && "bg-surface/60")}>
-      <div className="flex items-start gap-3">
-        <div className={clsx("flex size-8 shrink-0 items-center justify-center rounded-md", a.installed ? "bg-accent/10 text-accent" : "bg-surface-2 text-fg-subtle")}>
-          <Bot className="size-4" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-sm font-semibold text-fg">{a.name}</span>
-            {a.installed ? (
-              <Badge tone="good">Installed{a.version ? ` · ${a.version}` : ""}</Badge>
-            ) : (
-              <Badge tone="neutral">Not installed</Badge>
-            )}
-            {a.installed && a.enabled && <Badge tone="info">Enabled</Badge>}
-          </div>
-          {a.installed && a.path && <div className="mt-0.5 truncate font-mono text-[11px] text-fg-subtle" title={a.path}>{a.path}</div>}
-          {!a.installed && (
-            <div className="mt-2 space-y-1.5">
-              <p className="text-xs text-fg-muted">Install it, then click Refresh. <ExtLink href={a.docsUrl}>Docs</ExtLink></p>
-              <CommandLine cmd={a.installHint} />
-            </div>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="text-xs text-fg-muted">{d.enabled ? "On" : "Off"}</span>
-          <Toggle checked={d.enabled} onChange={(v) => set({ enabled: v })} label={`Enable ${a.name}`} />
-        </div>
-      </div>
-
-      <div className="mt-4 grid grid-cols-2 gap-3">
-        <Field label="Model override" hint="Blank uses the agent’s own default.">
-          <Input value={d.model} onChange={(e) => set({ model: e.target.value })} placeholder={modelPlaceholder(a.id)} className="font-mono text-xs" spellCheck={false} />
-        </Field>
-        <Field label="Permission mode">
-          <Select value={d.permissionMode} onChange={(e) => { if (e.target.value !== "full" || confirmFullAccess()) set({ permissionMode: e.target.value }); }}>
-            {PERMISSION_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-          </Select>
-        </Field>
-        <Field
-          label="Route through LabForge provider"
-          hint={routable ? (providers.length ? "Sends the agent’s model calls to this provider, using its saved key." : "Add a provider under LLM providers to enable routing.") : undefined}
+    <li>
+      <div className="group lf-row flex min-h-11 items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-surface-2">
+        <button
+          type="button"
+          onClick={disclosure.toggle}
+          aria-expanded={disclosure.open}
+          aria-controls={panelId}
+          className={`flex min-w-0 flex-1 items-center gap-2 rounded-md text-left ${FOCUS_RING}`}
         >
-          {routable ? (
-            <Select value={d.providerId} onChange={(e) => set({ providerId: e.target.value })} disabled={!providers.length && !d.providerId}>
-              <option value="">None (agent’s own sign-in)</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}{p.enabled ? "" : " (disabled)"}</option>
-              ))}
-              {d.providerId && !providers.some((p) => p.id === d.providerId) && <option value={d.providerId}>Deleted provider</option>}
-            </Select>
-          ) : (
-            <div className="flex h-9 items-center rounded-md border border-dashed border-border px-3 text-xs text-fg-muted">Uses the agent’s own sign-in</div>
-          )}
-        </Field>
-        <Field label="Extra arguments" hint="Appended to every headless launch. Quote values with spaces.">
-          <Input value={d.extraArgs} onChange={(e) => set({ extraArgs: e.target.value })} placeholder="--flag value" className="font-mono text-xs" spellCheck={false} />
-        </Field>
+          <ChevronRight className={cn("size-3.5 shrink-0 text-fg-subtle transition-transform duration-200", disclosure.open && "rotate-90")} aria-hidden />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[13px] font-medium leading-5 text-fg" title={a.name}>{a.name}</span>
+            <span className="block truncate font-mono text-[11px] leading-4 text-fg-subtle" title={a.installed ? a.path ?? undefined : a.installHint}>
+              {a.installed ? a.path ?? "" : a.installHint}
+            </span>
+          </span>
+        </button>
+        {/* Row action, revealed on hover or keyboard focus. Disabled reasons show in the tip. */}
+        <Tooltip
+          align="end"
+          content={termDisabledReason ?? `Open ${a.name} in Windows Terminal in ${projectName ?? "the project"}`}
+          className={cn("transition-opacity duration-150", REVEAL)}
+        >
+          <IconButton
+            label={`Open ${a.name} in terminal`}
+            tip={false}
+            aria-busy={termBusy}
+            onClick={() => { if (!termBusy) void openTerminal(); }}
+            disabled={!!termDisabledReason}
+          >
+            {termBusy ? <Loader2 className="size-4 animate-spin" /> : <Terminal className="size-4" />}
+          </IconButton>
+        </Tooltip>
+        <Status tone={a.installed ? "good" : "neutral"} detail={a.installed ? a.version ?? undefined : undefined} title={a.installed ? a.version ?? undefined : undefined} className="max-w-40">
+          {a.installed ? "Installed" : "Not installed"}
+        </Status>
+        <Toggle checked={d.enabled} onChange={(v) => { if (!toggling) void toggleEnabled(v); }} label={a.name} />
       </div>
 
-      <EnvEditor
-        rows={d.env}
-        onAdd={() => { const uid = uidSeq++; update((prev) => ({ ...prev, env: [...prev.env, { uid, name: "", value: "", saved: false }] })); }}
-        onRemove={(uid) => update((prev) => ({ ...prev, env: prev.env.filter((r) => r.uid !== uid) }))}
-        onEdit={setEnv}
-      />
+      <Collapse id={panelId} open={disclosure.open} mounted={disclosure.mounted}>
+          <div className="space-y-4 px-2 pb-5 pl-7 pt-2">
+            {!a.installed && (
+              <div className="space-y-1.5">
+                <p className="text-xs text-fg-muted">Install it, then refresh. <ExtLink href={a.docsUrl}>Docs</ExtLink></p>
+                <CommandLine cmd={a.installHint} />
+              </div>
+            )}
 
-      {error && <div className="mt-3"><ErrorNote error={error} /></div>}
-      <div className="mt-3 flex items-center gap-2">
-        <Button variant="primary" size="sm" onClick={() => void save()} loading={saving} disabled={!dirty}>Save</Button>
-        {dirty && <Button size="sm" variant="ghost" onClick={() => { setD(draftOf(a)); setDirty(false); setError(null); }}>Discard</Button>}
-        {savedAt && !dirty && <span className="text-xs text-good">Saved</span>}
-        <span className="ml-auto" title={termDisabledReason ?? `Open ${a.name} in Windows Terminal in ${projectName ?? "the project"}`}>
-          <Button size="sm" onClick={() => void openTerminal()} disabled={!!termDisabledReason} loading={termBusy}>
-            {!termBusy && <Terminal className="size-3.5" />} Open in terminal
-          </Button>
-        </span>
-      </div>
-    </Card>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-4">
+              <Field label="Model override" hint="Blank uses the agent’s own default.">
+                <Input value={d.model} onChange={(e) => set({ model: e.target.value })} placeholder={modelPlaceholder(a.id)} className="font-mono text-xs" spellCheck={false} />
+              </Field>
+              <Field label="Permission mode" hint={PERMISSION_MODES.find((m) => m.id === d.permissionMode)?.hint}>
+                <Select
+                  ref={permRef}
+                  value={d.permissionMode}
+                  onChange={(e) => {
+                    if (e.target.value === "full" && d.permissionMode !== "full") setAskFull(true);
+                    else { setAskFull(false); set({ permissionMode: e.target.value }); }
+                  }}
+                >
+                  {PERMISSION_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                </Select>
+              </Field>
+              {askFull && (
+                <Notice
+                  tone="warn"
+                  role="alert"
+                  icon={<TriangleAlert />}
+                  className="col-span-2"
+                  action={
+                    <div
+                      className="flex items-center gap-1"
+                      onKeyDown={(e) => {
+                        if (e.key !== "Escape") return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAskFull(false);
+                        requestAnimationFrame(() => permRef.current?.focus());
+                      }}
+                    >
+                      <Button size="sm" variant="ghost" autoFocus onClick={() => { setAskFull(false); requestAnimationFrame(() => permRef.current?.focus()); }}>Cancel</Button>
+                      <Button size="sm" variant="danger" onClick={() => { setAskFull(false); set({ permissionMode: "full" }); }}>Allow full access</Button>
+                    </div>
+                  }
+                >
+                  Full access runs the agent with no sandbox and no approvals: it can run any command, install packages and reach the network on this machine. Use it only for projects you trust.
+                </Notice>
+              )}
+              <Field
+                label="Route through a LabForge provider"
+                hint={routable ? (providers.length ? "Sends the agent’s model calls to this provider with its saved key." : "Add one under Model providers to route through it.") : undefined}
+              >
+                {routable ? (
+                  <Select value={d.providerId} onChange={(e) => set({ providerId: e.target.value })} disabled={!providers.length && !d.providerId}>
+                    <option value="">None (agent’s own sign-in)</option>
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}{p.enabled ? "" : " (disabled)"}</option>
+                    ))}
+                    {d.providerId && !providers.some((p) => p.id === d.providerId) && <option value={d.providerId}>Deleted provider</option>}
+                  </Select>
+                ) : (
+                  <div className="flex h-8 items-center text-xs text-fg-subtle">Uses the agent’s own sign-in</div>
+                )}
+              </Field>
+              <Field label="Extra arguments" hint="Added to every headless launch. Quote values with spaces.">
+                <Input value={d.extraArgs} onChange={(e) => set({ extraArgs: e.target.value })} placeholder="--flag value" className="font-mono text-xs" spellCheck={false} />
+              </Field>
+            </div>
+
+            <EnvEditor
+              rows={d.env}
+              onAdd={() => { const uid = uidSeq++; update((prev) => ({ ...prev, env: [...prev.env, { uid, name: "", value: "", saved: false }] })); }}
+              onRemove={(uid) => update((prev) => ({ ...prev, env: prev.env.filter((r) => r.uid !== uid) }))}
+              onEdit={setEnv}
+            />
+
+            <ErrorNote error={error} />
+            <div className="flex items-center justify-end gap-2">
+              {savedAt && !dirty && <Status tone="good" className="mr-auto animate-lf-fade">Saved</Status>}
+              {dirty && <Button size="sm" variant="ghost" onClick={() => { setD(draftOf(a)); setDirty(false); setError(null); setAskFull(false); }}>Discard</Button>}
+              <Button variant={dirty ? "primary" : "secondary"} size="sm" onClick={() => void save()} loading={saving} disabled={!dirty}>Save</Button>
+            </div>
+          </div>
+      </Collapse>
+    </li>
   );
 }
 
@@ -263,46 +345,40 @@ function EnvEditor({
   rows, onAdd, onRemove, onEdit,
 }: { rows: EnvRow[]; onAdd: () => void; onRemove: (uid: number) => void; onEdit: (uid: number, patch: Partial<EnvRow>) => void }) {
   return (
-    <div className="mt-4 space-y-2">
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="text-xs font-medium text-fg-muted">Environment variables</div>
-          <div className="text-[11px] text-fg-subtle">Values are stored in Windows Credential Manager and set only for this agent’s process.</div>
-        </div>
-        <Button size="sm" variant="ghost" onClick={onAdd}><Plus className="size-3.5" /> Add variable</Button>
-      </div>
+    <div className="space-y-2">
+      <SectionHeader
+        as="h4"
+        title="Environment variables"
+        description="Kept in Windows Credential Manager and set only for this agent’s process."
+        actions={<Button size="sm" variant="ghost" onClick={onAdd}><Plus className="size-3.5" /> Add variable</Button>}
+        className="mb-0"
+      />
       {rows.length > 0 && (
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           {rows.map((r) => (
-            <div key={r.uid} className="flex items-center gap-2">
+            <div key={r.uid} className="flex animate-lf-fade items-center gap-2">
               <Input
                 value={r.name}
                 onChange={(e) => onEdit(r.uid, { name: e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_") })}
                 placeholder="KEY"
-                className="w-56 font-mono text-xs"
+                className="w-48 font-mono text-xs"
                 spellCheck={false}
                 disabled={r.saved}
                 aria-label="Variable name"
                 autoFocus={!r.saved && !r.name}
               />
-              <Input
-                type="password"
+              <SecretInput
                 value={r.value}
                 onChange={(e) => onEdit(r.uid, { value: e.target.value })}
-                placeholder={r.saved ? `${MASK}  (saved — type to replace)` : "value"}
-                className="flex-1 font-mono text-xs"
+                placeholder={r.saved ? "Saved. Type to replace" : "Value"}
+                className="flex-1"
                 autoComplete="off"
                 spellCheck={false}
                 aria-label={`Value for ${r.name || "variable"}`}
               />
-              <button
-                type="button"
-                onClick={() => onRemove(r.uid)}
-                aria-label={`Remove ${r.name || "variable"}`}
-                className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-surface-2 hover:text-danger focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-              >
-                <X className="size-3.5" />
-              </button>
+              <IconButton label={`Remove ${r.name || "variable"}`} tip="Remove" tone="danger" onClick={() => onRemove(r.uid)}>
+                <X className="size-4" />
+              </IconButton>
             </div>
           ))}
         </div>
