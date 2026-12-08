@@ -1,9 +1,14 @@
-// Small helpers shared by the setup panels (onboarding wizard + Settings).
+// Small helpers shared by the setup panels (onboarding wizard + Settings) and the settings pages:
+// external links, copyable commands, check rows, the settings group header, inline confirms and
+// loading skeletons. Layout primitives (SettingRow, Segmented, Collapse...) come from ../ui.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import clsx from "clsx";
 import { Check, CircleCheck, CircleX, Copy, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, PROVIDER_PRESETS, type AgentInfo, type Provider, type SystemReport } from "../../lib/api";
+import { IconButton, Skeleton, Status, cn, type StatusTone, FOCUS_RING } from "../ui";
+
+/** Moved to ui.tsx; re-exported so older imports keep working. */
+export { InlineConfirm } from "../ui";
 
 // ---------- external links ----------
 
@@ -22,13 +27,33 @@ export function ExtLink({ href, children, className }: { href: string; children:
       type="button"
       onClick={() => void openExternal(href)}
       title={href}
-      className={clsx(
-        "inline-flex items-center gap-1 rounded text-accent underline-offset-2 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+      className={cn(
+        `inline-flex items-center gap-0.5 rounded-md text-accent underline-offset-2 transition-colors duration-150 hover:underline ${FOCUS_RING}`,
         className,
       )}
     >
       {children}
-      <ExternalLink className="size-3 shrink-0" />
+      <ExternalLink className="size-3 shrink-0 opacity-70" aria-hidden />
+    </button>
+  );
+}
+
+/** Text-styled inline action ("Reset to 30", "Connect Kaggle"). */
+export function TextButton({
+  children, onClick, disabled, className, tone = "accent",
+}: { children: ReactNode; onClick: () => void; disabled?: boolean; className?: string; tone?: "accent" | "muted" }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={cn(
+        `rounded-md text-xs underline-offset-2 transition-colors duration-150 hover:underline ${FOCUS_RING} disabled:pointer-events-none disabled:opacity-45`,
+        tone === "accent" ? "text-accent" : "text-fg-muted hover:text-fg",
+        className,
+      )}
+    >
+      {children}
     </button>
   );
 }
@@ -40,10 +65,8 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   return (
-    <button
-      type="button"
-      aria-label={copied ? "Copied" : label}
-      title={copied ? "Copied" : label}
+    <IconButton
+      label={copied ? "Copied" : label}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text);
@@ -54,79 +77,107 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
           /* clipboard unavailable: nothing useful to show */
         }
       }}
-      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-surface-3 hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
     >
-      {copied ? <Check className="size-3.5 text-good" /> : <Copy className="size-3.5" />}
-    </button>
+      {copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}
+    </IconButton>
   );
 }
 
 /** A monospace command with a copy button. */
 export function CommandLine({ cmd }: { cmd: string }) {
   return (
-    <div className="flex items-center gap-1 rounded-md border border-border bg-surface-2 py-0.5 pl-2.5 pr-0.5">
+    <div className="flex h-8 items-center gap-1 rounded-lg bg-surface-2 pl-3 pr-0.5">
       <code className="min-w-0 flex-1 truncate font-mono text-xs text-fg" title={cmd}>{cmd}</code>
       <CopyButton text={cmd} label="Copy command" />
     </div>
   );
 }
 
-// ---------- status rows ----------
-
-export type CheckState = "ok" | "warn" | "bad" | "loading";
-
-export function StatusIcon({ state, className }: { state: CheckState; className?: string }) {
-  const cls = clsx("size-4 shrink-0", className);
-  if (state === "ok") return <CircleCheck className={clsx(cls, "text-good")} aria-label="OK" />;
-  if (state === "warn") return <TriangleAlert className={clsx(cls, "text-warn")} aria-label="Warning" />;
-  if (state === "bad") return <CircleX className={clsx(cls, "text-danger")} aria-label="Missing" />;
-  return <Loader2 className={clsx(cls, "animate-spin text-fg-subtle")} aria-label="Checking" />;
+/** Tail of a pip / CLI log. */
+export function LogBlock({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <pre className={cn("max-h-40 animate-lf-fade overflow-auto rounded-lg bg-surface-2 px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted whitespace-pre-wrap", className)}>
+      {children}
+    </pre>
+  );
 }
 
+// ---------- status ----------
+
+export type CheckState = "ok" | "warn" | "bad" | "loading";
+export type Tone = StatusTone;
+
+/** Icon form of a check state (used by the onboarding checklist). */
+export function StatusIcon({ state, className }: { state: CheckState; className?: string }) {
+  const cls = cn("size-4 shrink-0", className);
+  if (state === "ok") return <CircleCheck className={cn(cls, "text-good")} aria-label="OK" />;
+  if (state === "warn") return <TriangleAlert className={cn(cls, "text-warn")} aria-label="Warning" />;
+  if (state === "bad") return <CircleX className={cn(cls, "text-danger")} aria-label="Missing" />;
+  return <Loader2 className={cn(cls, "animate-spin text-fg-subtle")} aria-label="Checking" />;
+}
+
+export const toneOf = (s: CheckState): Tone => (s === "ok" ? "good" : s === "warn" ? "warn" : s === "bad" ? "bad" : "neutral");
+
+/** One checked item (system check): name and value on the left, dot + word on the right, hints below. */
 export function CheckRow({
-  state, title, value, children, aside,
-}: { state: CheckState; title: string; value?: ReactNode; children?: ReactNode; aside?: ReactNode }) {
+  state, title, value, children, aside, word, tone,
+}: {
+  state: CheckState; title: string; value?: ReactNode; children?: ReactNode; aside?: ReactNode;
+  /** Status word; defaults to Ready / Check / Missing. */
+  word?: string;
+  /** Overrides the dot colour, e.g. neutral for an optional tool that is not installed. */
+  tone?: Tone;
+}) {
+  const label = word ?? (state === "ok" ? "Ready" : state === "warn" ? "Check" : state === "bad" ? "Missing" : "Checking");
   return (
-    <div className="flex items-start gap-3 px-4 py-3">
-      <StatusIcon state={state} className="mt-0.5" />
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-sm font-medium text-fg">{title}</span>
-          {value && <span className="min-w-0 truncate text-xs text-fg-muted">{value}</span>}
+    <div className="py-2.5">
+      <div className="flex min-h-8 items-center gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-fg">{title}</div>
+          {state === "loading" ? (
+            <Skeleton className="mt-1.5 h-2.5 w-40" />
+          ) : (
+            value && <div className="truncate text-xs text-fg-subtle" title={typeof value === "string" ? value : undefined}>{value}</div>
+          )}
         </div>
-        {children && <div className="space-y-1.5 text-xs text-fg-muted">{children}</div>}
+        {aside}
+        {state !== "loading" && <Status tone={tone ?? toneOf(state)} className="shrink-0">{label}</Status>}
       </div>
-      {aside && <div className="shrink-0">{aside}</div>}
+      {children && <div className="mt-2 space-y-2 text-xs leading-relaxed text-fg-muted">{children}</div>}
     </div>
   );
 }
 
-export function Section({ title, description, children, actions }: { title: string; description?: ReactNode; children: ReactNode; actions?: ReactNode }) {
-  return (
-    <section className="space-y-3">
-      <div className="flex items-end justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-fg">{title}</h2>
-          {description && <p className="mt-0.5 text-xs text-fg-muted">{description}</p>}
-        </div>
-        {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
-      </div>
-      {children}
-    </section>
-  );
-}
+// ---------- settings layout ----------
 
-export function Note({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "warn" | "info" }) {
+/**
+ * Skeleton for first loads. `rows` (default) is shaped like SettingRow with a toggle; `list` like a
+ * provider / agent list row (h-11, name over detail, a status word and a toggle).
+ */
+export function RowsSkeleton({ rows = 3, variant = "rows", className }: { rows?: number; variant?: "rows" | "list"; className?: string }) {
+  const list = variant === "list";
   return (
-    <div
-      className={clsx(
-        "rounded-md border px-3 py-2 text-xs",
-        tone === "neutral" && "border-border bg-surface-2 text-fg-muted",
-        tone === "warn" && "border-warn/30 bg-warn/10 text-fg",
-        tone === "info" && "border-accent/30 bg-accent/5 text-fg-muted",
+    <div className={cn("animate-lf-fade", list && "-mx-2", className)} aria-busy="true" aria-label="Loading">
+      {Array.from({ length: rows }, (_, i) =>
+        list ? (
+          <div key={i} className="flex h-11 items-center gap-4 px-2">
+            <div className="min-w-0 flex-1">
+              <Skeleton className="h-3 w-32" />
+              <Skeleton className={cn("mt-1.5 h-2.5", i % 2 ? "w-56" : "w-44")} />
+            </div>
+            <Skeleton className="h-2.5 w-24" />
+            <Skeleton className="h-[18px] w-8 rounded-full" />
+          </div>
+        ) : (
+          <div key={i} className="flex min-h-8 items-center gap-6 py-2.5">
+            <div className="min-w-0 flex-1">
+              <Skeleton className="h-3 w-32" />
+              <Skeleton className={cn("mt-1.5 h-2.5", i % 2 ? "w-64" : "w-48")} />
+            </div>
+            <Skeleton className="h-[18px] w-8 rounded-full" />
+          </div>
+        ),
       )}
-    >
-      {children}
     </div>
   );
 }
@@ -174,9 +225,4 @@ export function providerUsable(p: Provider) {
 
 export function agentUsable(a: AgentInfo) {
   return a.installed && a.enabled;
-}
-
-export function formatMb(mb?: number | null) {
-  if (!mb) return null;
-  return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
 }
