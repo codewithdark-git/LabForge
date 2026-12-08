@@ -748,7 +748,16 @@ fn is_read_only_command(cmd: &str) -> bool {
             ];
             let rest = &args[1.min(args.len())..];
             match w(0) {
-                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" => only(rest, LOOK, true) && rest.iter().all(|a| is_flag(a) || !a.contains(':') || a.starts_with("head")),
+                // Every other word is a revision or a project path: no drive, root, home or `..` segment.
+                // `HEAD:<path>` reads from the repository tree, and its path must be inside too.
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" => only(rest, LOOK, true)
+                    && rest.iter().all(|a| {
+                        is_flag(a)
+                            || inside(a)
+                            || a.strip_prefix("head").and_then(|t| t.split_once(':')).is_some_and(|(rev, path)| {
+                                !rev.contains(':') && (path.is_empty() || inside(path))
+                            })
+                    }),
                 "branch" => rest.iter().all(|a| matches!(a.as_str(), "-v" | "-vv" | "-a" | "--list" | "--show-current")),
                 "remote" => rest.iter().all(|a| a == "-v"),
                 _ => false,
@@ -3078,6 +3087,11 @@ mod tests {
                   "git log head~3..head", "findstr /s /i lr src\\train.py", "nvidia-smi --query-gpu=name,memory.used --format=csv",
                   "nvidia-smi -q -d memory", "type src\\train.py", "pip list --outdated", "conda list"] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_none(), "{c}");
+        }
+        // git path arguments stay inside the project, in the tree form too.
+        for c in ["git diff ../other/secret.txt", "git log -- ..\\x", "git show HEAD:../x", "git diff C:/Windows/win.ini",
+                  "git ls-files /etc", "git show ~/x", "git show head:c:/x", "git diff head:a:b"] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
         }
     }
 
