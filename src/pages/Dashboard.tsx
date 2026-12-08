@@ -1,29 +1,28 @@
-// Global dashboard: every project at a glance, the compute actually in use (Kaggle GPU quota and
-// GPU activity, this PC only when it runs things) and recent activity across all chats.
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import clsx from "clsx";
+// Home: a greeting and a composer that starts a chat in any project, then the projects, the compute
+// actually in use (Kaggle GPU quota and runs, this PC only when it runs things) and recent activity.
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
-  AlertTriangle, Bell, CheckCircle2, Cloud, FlaskConical, FolderPlus, KeyRound, LineChart, MessagesSquare, Monitor, RotateCcw,
-  SquareTerminal, XCircle, Zap,
+  TriangleAlert, ArrowUp, Bell, CheckCircle2, ChevronDown, Folder, Loader2, Plus, RotateCcw, SquareTerminal, XCircle,
 } from "lucide-react";
-import { api, errText, events, type Notice, type Provider, type Run, type RunUsage } from "../lib/api";
+import { api, errText, events, type Notice as AppNotice, type Provider, type Run, type RunUsage } from "../lib/api";
 import { useApp } from "../lib/store";
+import { useChats } from "../lib/chats";
 import {
-  isTerminalRun, noticeSummary, openChatAnywhere, refreshChatDir, refreshNotices, refreshOverview, runCompute, runName, useKaggleUse,
+  isTerminalRun, noticeSummary, openChatAnywhere, openRunAnywhere, refreshChatDir, refreshNotices, refreshOverview, runCompute, runName, useKaggleUse,
   useLive,
 } from "../lib/status";
 import {
-  Button, EmptyState, ErrorNote, Panel, ProgressBar, SectionHeader, Skeleton, Stat, formatHours, formatMb, timeAgo, useNow,
+  Button, EmptyState, ErrorNote, MissingProviderNotice, Notice, ProgressBar, RelTime, SectionHeader, Skeleton, Tooltip,
+  cn, formatHours, formatMb, shortAgo, useNow, FOCUS_RING,
 } from "../components/ui";
-import ProjectCard, { type ProjectCardData } from "../components/ProjectCard";
+import { MenuItem, MenuLabel, MenuSeparator, Popover } from "../components/PermissionPicker";
+import ProjectCard, { shortPath, type ProjectCardData } from "../components/ProjectCard";
 import GpuActivity, { KaggleQuotaBar, LiveGpuRuns, useQuotaRefresh } from "../components/GpuActivity";
 import { providerUsable } from "../components/setup/common";
 
-const LOOP: { icon: typeof MessagesSquare; title: string; text: string }[] = [
-  { icon: MessagesSquare, title: "Ask a question", text: "Describe what you want to find out. The agent reads papers and your code." },
-  { icon: FlaskConical, title: "It runs experiments", text: "On this PC or on a free Kaggle GPU, from a snapshot of your folder." },
-  { icon: LineChart, title: "It reports back", text: "When a run ends, the chat gets a short report with the numbers." },
-];
+const HOME_PROJECT_KEY = "lf.home.project";
+/** Projects listed on home before "Show all". */
+const HOME_PROJECT_LIMIT = 6;
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -60,14 +59,198 @@ function useAllRuns() {
   return { runs, error };
 }
 
-// ---------- pieces ----------
+// ---------- home composer ----------
 
-function NoticeIcon({ n }: { n: Notice }) {
+function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNewProject: () => void }) {
+  const projects = useMemo(() => cards.map((c) => c.project), [cards]);
+  const [projectId, setProjectId] = useState<string | null>(() => {
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(HOME_PROJECT_KEY); } catch { /* ignore */ }
+    const fallback = useApp.getState().projectId;
+    return projects.find((p) => p.id === saved)?.id ?? projects.find((p) => p.id === fallback)?.id ?? projects[0]?.id ?? null;
+  });
+  const [text, setText] = useState("");
+  const [menu, setMenu] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A chat created for a message that then failed to send; reused on retry so no empty chats pile up.
+  const pending = useRef<{ chatId: string; projectId: string } | null>(null);
+  const area = useRef<HTMLTextAreaElement>(null);
+
+  // Keep the choice valid when projects are added or removed.
+  useEffect(() => {
+    if (projectId && projects.some((p) => p.id === projectId)) return;
+    setProjectId(projects[0]?.id ?? null);
+  }, [projects, projectId]);
+
+  // Grow with the text up to a limit, then scroll.
+  useEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
+  }, [text]);
+
+  const project = projects.find((p) => p.id === projectId) ?? null;
+  const noProjects = projects.length === 0;
+  const canSend = !!project && !!text.trim() && !sending;
+
+  const pick = (id: string) => {
+    setProjectId(id);
+    setMenu(false);
+    try { localStorage.setItem(HOME_PROJECT_KEY, id); } catch { /* per-viewer convenience only */ }
+    area.current?.focus();
+  };
+
+  const submit = async (e?: FormEvent) => {
+    e?.preventDefault();
+    const msg = text.trim();
+    if (!project || !msg || sending) return;
+    const pid = project.id;
+    setSending(true);
+    setError(null);
+    try {
+      let chatId = pending.current?.projectId === pid ? pending.current.chatId : null;
+      if (!chatId) {
+        // No provider/model/permission: the backend applies the project's defaults.
+        const chat = await api.saveChat({ projectId: pid, agent: "builtin" });
+        chatId = chat.id;
+        pending.current = { chatId, projectId: pid };
+      }
+      useChats.getState().setRunning(chatId, true);
+      try {
+        await api.sendMessage(chatId, msg);
+      } catch (err) {
+        useChats.getState().setRunning(chatId, false);
+        throw err;
+      }
+      pending.current = null;
+      setText("");
+      setSending(false);
+      try { localStorage.setItem(HOME_PROJECT_KEY, pid); } catch { /* ignore */ }
+      // selectProject resets the open chat, so it goes first.
+      useApp.getState().selectProject(pid);
+      useApp.getState().openChat(chatId);
+      void refreshChatDir();
+      // The first message names the chat; pick the title up shortly after.
+      window.setTimeout(() => { if (useChats.getState().projectId === pid) void useChats.getState().load(pid); }, 600);
+    } catch (err) {
+      setError(`Could not start the chat: ${errText(err)}`);
+      setSending(false);
+    }
+  };
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submit();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <form
+        onSubmit={submit}
+        onMouseDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); area.current?.focus(); } }}
+        className="rounded-[20px] bg-raised px-4 pb-3 pt-3.5 shadow-composer transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--lf-border-strong),var(--shadow-composer)]"
+      >
+        <label htmlFor="lf-home-input" className="sr-only">Message</label>
+        <textarea
+          id="lf-home-input"
+          ref={area}
+          rows={2}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={onKey}
+          autoFocus={!noProjects}
+          disabled={sending || noProjects}
+          spellCheck
+          placeholder={
+            noProjects ? "Add a project to start a chat"
+              : project ? `Ask about ${project.name}, or describe an experiment` : "Ask a question or describe an experiment"
+          }
+          className="block max-h-[240px] min-h-12 w-full resize-none bg-transparent text-[15px] leading-6 text-fg placeholder:text-fg-subtle focus:outline-none disabled:opacity-60"
+        />
+        <div className="mt-2 flex items-center gap-2">
+          {/* With no projects the single "Add project" lives in the Projects section below. */}
+          {noProjects ? null : (
+            <Popover
+              open={menu}
+              onOpenChange={setMenu}
+              side="bottom"
+              align="start"
+              disabled={sending}
+              triggerLabel={project ? `Project: ${project.name}` : "Choose a project"}
+              triggerTitle={project?.path}
+              triggerClass="-ml-1.5 max-w-[280px] text-[13px]"
+              panelClass="w-80"
+              trigger={
+                <>
+                  <Folder className="size-3.5 shrink-0" aria-hidden />
+                  <span className="truncate">{project?.name ?? "Choose a project"}</span>
+                  <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
+                </>
+              }
+            >
+              <MenuLabel>Start the chat in</MenuLabel>
+              <div className="max-h-72 overflow-y-auto">
+                {projects.map((p) => (
+                  <MenuItem
+                    key={p.id}
+                    selected={p.id === projectId}
+                    onSelect={() => pick(p.id)}
+                    label={<span className="block truncate">{p.name}</span>}
+                    hint={<span className="block truncate font-mono" title={p.path}>{shortPath(p.path)}</span>}
+                  />
+                ))}
+              </div>
+              <MenuSeparator />
+              <MenuItem icon={<Plus />} label="Add project" onSelect={() => { setMenu(false); onNewProject(); }} />
+            </Popover>
+          )}
+          <div className="flex-1" />
+          {/* Same control as the chat composer's send button; submit() ignores repeat presses. */}
+          <Tooltip
+            content={sending ? "Sending" : !project ? (noProjects ? "Add a project first" : "Choose a project first") : text.trim() ? "Send" : "Type a message to send"}
+            shortcut={canSend ? "Enter" : undefined}
+            align="end"
+          >
+            <button
+              type="submit"
+              disabled={!canSend || sending}
+              aria-busy={sending || undefined}
+              aria-label="Send"
+              className={cn(
+                `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised`,
+                canSend ? "bg-fg text-bg hover:bg-fg/85 active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
+              )}
+            >
+              {sending ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <ArrowUp className="size-4" aria-hidden />}
+            </button>
+          </Tooltip>
+        </div>
+      </form>
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+function ProviderNote() {
+  const openSettings = useApp((s) => s.openSettings);
+  const [providers, setProviders] = useState<Provider[] | null>(null);
+  useEffect(() => { api.listProviders().then(setProviders).catch(() => setProviders(null)); }, []);
+  if (!providers || providers.some(providerUsable)) return null;
+  return <MissingProviderNotice className="mt-3" onAdd={() => openSettings("providers")} />;
+}
+
+// ---------- activity ----------
+
+function NoticeIcon({ n }: { n: AppNotice }) {
   const tone = noticeSummary(n).tone;
-  if (n.kind === "attention") return <AlertTriangle className="size-3.5 text-warn" />;
+  if (n.kind === "attention") return <TriangleAlert className="size-3.5 text-warn" />;
   if (n.kind === "recovered") return <RotateCcw className="size-3.5 text-good" />;
-  if (n.kind === "shell_done") return <SquareTerminal className="size-3.5 text-fg-muted" />;
-  if (n.kind === "terminal") return tone === "bad" ? <XCircle className="size-3.5 text-danger" /> : <CheckCircle2 className={clsx("size-3.5", tone === "good" ? "text-good" : "text-fg-subtle")} />;
+  if (n.kind === "shell_done") return <SquareTerminal className="size-3.5 text-fg-subtle" />;
+  if (n.kind === "terminal") return tone === "bad" ? <XCircle className="size-3.5 text-danger" /> : <CheckCircle2 className={cn("size-3.5", tone === "good" ? "text-good" : "text-fg-subtle")} />;
   return <Bell className="size-3.5 text-fg-subtle" />;
 }
 
@@ -78,203 +261,232 @@ function ActivityFeed({ projectName }: { projectName: (chatId: string) => string
   const now = useNow(true, 60_000);
   const items = (notices ?? []).slice(0, 8);
   return (
-    <>
-    <SectionHeader title="Recent activity" description="Run results and alerts, newest first." />
-    <Panel className="p-3">
-      {error && <ErrorNote error={error} />}
-      {!notices && !error && <div className="space-y-2.5"><Skeleton className="h-3.5" /><Skeleton className="h-3.5 w-3/4" /><Skeleton className="h-3.5 w-2/3" /></div>}
+    <section aria-labelledby="lf-home-activity">
+      <SectionHeader id="lf-home-activity" title="Recent activity" />
+      <ErrorNote error={error} />
+      {!notices && !error && (
+        <div className="space-y-3 py-2">
+          <Skeleton className="h-3.5 w-2/3" /><Skeleton className="h-3.5 w-1/2" /><Skeleton className="h-3.5 w-3/5" />
+        </div>
+      )}
       {notices && items.length === 0 && (
-        <p className="p-1 text-xs text-fg-muted">Nothing yet. When a run finishes, the chat that launched it gets a report and it is listed here.</p>
+        <EmptyState align="start" title="No activity yet">
+          Run results are reported to the chat that started them, and listed here.
+        </EmptyState>
       )}
       {items.length > 0 && (
-        <ul className="-mx-2 space-y-0.5">
+        <ul className="-mx-3">
           {items.map((n) => {
             const v = noticeSummary(n);
             const where = [projectName(n.chatId), chats[n.chatId]?.title?.trim()].filter(Boolean).join(" · ");
+            const sub = [v.detail, where].filter(Boolean).join(" — ");
             return (
               <li key={n.id}>
                 <button
                   type="button"
                   onClick={() => void openChatAnywhere(n.chatId)}
-                  className="flex w-full items-start gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-surface-2"
-                  title="Open the chat this was reported to"
+                  className="lf-row flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
                 >
-                  <span className="mt-0.5"><NoticeIcon n={n} /></span>
+                  <span className="flex size-4 shrink-0 items-center justify-center"><NoticeIcon n={n} /></span>
                   <span className="min-w-0 flex-1">
-                    <span className="flex items-baseline gap-2">
-                      <span className="truncate text-xs font-medium text-fg">{v.title}</span>
-                      <span className="tabular ml-auto shrink-0 text-[10px] text-fg-subtle">{timeAgo(n.createdAt, now)}</span>
-                    </span>
-                    {(v.detail || where) && <span className="block truncate text-[11px] text-fg-muted">{[v.detail, where].filter(Boolean).join(" — ")}</span>}
+                    <span className="block truncate text-[13px] leading-5 text-fg" title={v.title}>{v.title}</span>
+                    {sub && <span className="block truncate text-xs leading-4 text-fg-subtle" title={sub}>{sub}</span>}
                   </span>
+                  <RelTime ms={n.createdAt} now={now} className="w-10" />
                 </button>
               </li>
             );
           })}
         </ul>
       )}
-    </Panel>
-    </>
+    </section>
   );
 }
+
+// ---------- compute ----------
 
 function BarList({ rows }: { rows: { id: string; label: string; s: number }[] }) {
   const max = Math.max(1, ...rows.map((r) => r.s));
   return (
     <ul className="space-y-2">
       {rows.map((r) => (
-        <li key={r.id} className="grid grid-cols-[minmax(0,9rem)_1fr_auto] items-center gap-3 text-xs">
+        <li key={r.id} className="grid grid-cols-[minmax(0,10rem)_1fr_4rem] items-center gap-3 text-xs">
           <span className="truncate text-fg-muted" title={r.label}>{r.label}</span>
-          <ProgressBar value={r.s} max={max} tone="accent" label={`${r.label} GPU time`} />
-          <span className="tabular w-14 text-right text-fg">{formatHours(r.s)}</span>
+          <ProgressBar value={r.s} max={max} tone="neutral" label={`${r.label} GPU time`} className="h-1" />
+          <span className="tabular text-right text-fg">{formatHours(r.s)}</span>
         </li>
       ))}
     </ul>
   );
 }
 
-function CardTitle({ icon, title, sub, right }: { icon: ReactNode; title: string; sub?: ReactNode; right?: ReactNode }) {
-  return (
-    <div className="mb-4 flex items-start gap-2.5">
-      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-surface-2 text-fg-muted">{icon}</span>
-      <div className="min-w-0 flex-1">
-        <h3 className="text-sm font-semibold text-fg">{title}</h3>
-        {sub && <p className="text-xs text-fg-muted">{sub}</p>}
-      </div>
-      {right}
-    </div>
-  );
-}
-
-function KaggleCard({
+/** Kaggle (when a project uses it) and This PC (when it has run something), as sibling sections. */
+function ComputeSection({
   names, projectNames, liveGpu, now,
 }: { names: Record<string, string>; projectNames: Record<string, string>; liveGpu: Run[]; now: number }) {
-  const k = useLive((s) => s.overview?.kaggle);
-  const byProject = useLive((s) => s.overview?.byProject);
+  const overview = useLive((s) => s.overview);
+  const overviewError = useLive((s) => s.overviewError);
   const openSettings = useApp((s) => s.openSettings);
   const q = useQuotaRefresh(refreshOverview);
   const use = useKaggleUse();
-  if (!k || !use.used) return null;
-  const gpuRows = (byProject ?? []).filter((p) => p.kaggleGpuSecondsWeek > 0)
+  const k = overview?.kaggle;
+  const l = overview?.local;
+  const showKaggle = !!k && use.used;
+  const gpuRows = (overview?.byProject ?? []).filter((p) => p.kaggleGpuSecondsWeek > 0)
     .sort((a, b) => b.kaggleGpuSecondsWeek - a.kaggleGpuSecondsWeek)
     .map((p) => ({ id: p.projectId, label: p.name, s: p.kaggleGpuSecondsWeek }));
+
+  // Base the title on what will actually render: with only local runs, "This PC" carries its own.
+  const hasLocal = !!l && (l.recent.length > 0 || l.activeRuns > 0);
+  const showTitle = showKaggle || !overview || !hasLocal;
+
   return (
-    <Panel className="p-4">
-      <CardTitle
-        icon={<Zap className="size-4" />}
-        title="Kaggle"
-        sub={k.activeRuns ? `${plural(k.activeRuns, "run")} on Kaggle right now` : use.gpu ? "Free cloud GPUs, about 30 hours a week" : "Cloud CPU sessions"}
-      />
-      {!k.configured && (
-        <div className="mb-4 flex items-center gap-3 rounded-lg bg-warn/10 px-3 py-2 text-xs text-fg">
-          <span className="flex-1">Kaggle is not connected, so new Kaggle runs cannot start. Past usage is still shown.</span>
-          <Button size="sm" onClick={() => openSettings("compute")}>Connect</Button>
-        </div>
+    <>
+      {showTitle && (
+        <section aria-labelledby="lf-home-compute">
+          <SectionHeader id="lf-home-compute" title={showKaggle ? (use.gpu ? "Kaggle GPU" : "Kaggle") : "Compute"} />
+
+          {overviewError && !overview && <ErrorNote error={overviewError} />}
+          {!overview && !overviewError && (
+            <div className="space-y-2.5 py-1">
+              <Skeleton className="h-3.5 w-56" /><Skeleton className="h-1 w-full" /><Skeleton className="h-3 w-1/3" />
+            </div>
+          )}
+          {overview && !showKaggle && !hasLocal && (
+            <EmptyState align="start" title="No compute used yet">
+              Runs show up here with their time on this PC or their GPU hours on Kaggle.
+            </EmptyState>
+          )}
+
+          {showKaggle && k && (
+            <div className="space-y-6">
+              {!k.configured && (
+                <Notice
+                  tone="warn"
+                  icon={<TriangleAlert />}
+                  action={<Button size="sm" onClick={() => openSettings("compute")}>Connect Kaggle</Button>}
+                >
+                  <span className="font-medium">Kaggle is not connected.</span>{" "}
+                  <span className="text-fg-muted">New Kaggle runs cannot start; past usage is still shown.</span>
+                </Notice>
+              )}
+              {use.gpu && (
+                <div>
+                  {/* The same quota bar as the Tasks rail: source, refresh and reset in one place. */}
+                  <KaggleQuotaBar
+                    quota={k.quota}
+                    fallbackUsedS={k.gpuSecondsWeek}
+                    onRefresh={k.configured ? () => void q.refresh() : undefined}
+                    busy={q.busy}
+                  />
+                  <div className="mt-2"><ErrorNote error={q.error} /></div>
+                </div>
+              )}
+              {liveGpu.length > 0 && (
+                <div>
+                  <SectionHeader as="h3" title="Running now" />
+                  <LiveGpuRuns runs={liveGpu} now={now} />
+                </div>
+              )}
+              {(k.cpuSecondsWeek > 0 || !use.gpu) && (
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <Tooltip content={use.gpu ? "CPU-only Kaggle sessions do not count against the GPU quota." : "Sessions without a GPU. They do not use the weekly GPU quota."} align="start">
+                    <span
+                      tabIndex={0}
+                      className={`-ml-1 inline-flex h-6 cursor-default items-center rounded-md px-1 text-fg-muted ${FOCUS_RING}`}
+                    >
+                      Kaggle CPU this week
+                    </span>
+                  </Tooltip>
+                  <span className="tabular text-fg">{formatHours(k.cpuSecondsWeek)}</span>
+                </div>
+              )}
+              {use.gpu && gpuRows.length > 0 && (
+                <div>
+                  <SectionHeader as="h3" title="By project" />
+                  <BarList rows={gpuRows} />
+                </div>
+              )}
+              {use.gpu && (
+                <div>
+                  <SectionHeader as="h3" title="Recent GPU runs" />
+                  <GpuActivity runs={k.recent} names={names} projects={projectNames} />
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
-      <div className="space-y-5">
-        {liveGpu.length > 0 && (
-          <div>
-            <div className="mb-2 text-[11px] font-medium text-fg-subtle">Running on a Kaggle GPU now</div>
-            <LiveGpuRuns runs={liveGpu} now={now} />
-          </div>
-        )}
-        {use.gpu && (
-          <div>
-            <KaggleQuotaBar quota={k.quota} fallbackUsedS={k.gpuSecondsWeek} onRefresh={k.configured ? () => void q.refresh() : undefined} busy={q.busy} />
-            <ErrorNote error={q.error} />
-          </div>
-        )}
-        {(k.cpuSecondsWeek > 0 || !use.gpu) && (
-          <div className="flex gap-6">
-            <Stat
-              label="Kaggle CPU this week"
-              value={formatHours(k.cpuSecondsWeek)}
-              hint={use.gpu ? "CPU-only Kaggle sessions do not count against the GPU quota." : "Sessions without a GPU. They do not use the weekly GPU quota."}
-            />
-          </div>
-        )}
-        {use.gpu && gpuRows.length > 0 && (
-          <div>
-            <div className="mb-2 text-[11px] font-medium text-fg-subtle">GPU time this week by project</div>
-            <BarList rows={gpuRows} />
-          </div>
-        )}
-        {use.gpu && (
-          <div>
-            <div className="mb-2 text-[11px] font-medium text-fg-subtle">Recent GPU runs</div>
-            <GpuActivity runs={k.recent} names={names} projects={projectNames} />
-          </div>
-        )}
-      </div>
-    </Panel>
+      {hasLocal && <LocalSummary names={names} projectNames={projectNames} />}
+    </>
   );
 }
 
-function LocalCard({ names, projectNames }: { names: Record<string, string>; projectNames: Record<string, string> }) {
+function LocalSummary({ names, projectNames }: { names: Record<string, string>; projectNames: Record<string, string> }) {
   const l = useLive((s) => s.overview?.local);
   if (!l) return null;
   const recent: RunUsage[] = l.recent.slice(0, 5);
+  const summary = l.activeRuns
+    ? `${plural(l.activeRuns, "run")} running here now`
+    : l.secondsWeek > 0 ? `${formatHours(l.secondsWeek)} of runs this week` : null;
+  if (!recent.length && !l.activeRuns) return null;
   return (
-    <Panel className="p-4">
-      <CardTitle
-        icon={<Monitor className="size-4" />}
+    <section aria-labelledby="lf-home-local">
+      <SectionHeader
+        id="lf-home-local"
         title="This PC"
-        sub={l.activeRuns
-          ? `${plural(l.activeRuns, "run")} running here now`
-          : l.secondsWeek > 0 ? `${formatHours(l.secondsWeek)} of runs this week` : undefined}
+        actions={summary ? <span className="tabular text-xs text-fg-subtle">{summary}</span> : undefined}
       />
       {recent.length === 0 ? (
-        <p className="text-xs text-fg-muted">
-          {l.activeRuns
-            ? "The first local run is still going; its CPU and memory use appear here when it ends."
-            : "No finished local runs yet."}
-        </p>
+        <p className="text-xs text-fg-muted">The first local run is still going. Its CPU and memory use show up here when it ends.</p>
       ) : (
-        <>
-        <div className="mb-2 text-[11px] font-medium text-fg-subtle">Recent runs</div>
-        <table className="tabular w-full whitespace-nowrap text-xs">
-          <thead>
-            <tr className="text-left text-[11px] text-fg-subtle">
-              <th className="pb-1.5 pr-3 font-normal">Run</th>
-              <th className="pb-1.5 pr-3 text-right font-normal">Time</th>
-              <th className="pb-1.5 pr-3 text-right font-normal">Avg CPU</th>
-              <th className="pb-1.5 text-right font-normal">Peak memory</th>
-            </tr>
-          </thead>
-          <tbody>
-            {recent.map((r) => (
-              <tr key={r.runId} className="border-t border-border/70">
-                <td className="w-full max-w-0 py-1.5 pr-3">
-                  <span className="block truncate text-fg">{names[r.runId] ?? "Run"}</span>
-                  <span className="block truncate text-[10px] text-fg-subtle">{projectNames[r.projectId] ?? "Project"}{r.endedAt ? ` · ${timeAgo(r.endedAt)}` : ""}</span>
-                </td>
-                <td className="py-1.5 pr-3 text-right text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
-                <td className="py-1.5 pr-3 text-right text-fg">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "–"}</td>
-                <td className="py-1.5 text-right text-fg-muted">{formatMb(r.summary.peakRamMb)}</td>
+        <div className="-mx-2 overflow-x-auto">
+          <table className="lf-table whitespace-nowrap">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th className="num">Time</th>
+                <th className="num">Avg CPU</th>
+                <th className="num">Peak memory</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-        </>
+            </thead>
+            <tbody>
+              {recent.map((r) => {
+                const name = names[r.runId] ?? "Run";
+                const where = [projectNames[r.projectId] ?? "Project", r.endedAt ? shortAgo(r.endedAt) : null].filter(Boolean).join(" · ");
+                const open = () => openRunAnywhere({ id: r.runId, projectId: r.projectId });
+                return (
+                  // The whole row opens the run on click; the button in the name cell is the keyboard and
+                  // screen-reader target, so the row is announced as a link-like control, not a plain row.
+                  <tr key={r.runId} onClick={open} className="cursor-pointer has-[:focus-visible]:bg-surface-2">
+                    <td className="w-full max-w-0 py-1.5">
+                      <Tooltip content="Open this run" align="start" className="flex w-full min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); open(); }}
+                          className={`block w-full min-w-0 rounded-md text-left ${FOCUS_RING}`}
+                        >
+                          <span className="block truncate text-[13px] leading-5" title={name}>{name}</span>
+                          <span
+                            className="meta block truncate leading-4"
+                            title={r.endedAt ? `Ended ${new Date(r.endedAt).toLocaleString()}` : undefined}
+                          >
+                            {where}
+                          </span>
+                        </button>
+                      </Tooltip>
+                    </td>
+                    <td className="num text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
+                    <td className="num">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "–"}</td>
+                    <td className="num text-fg-muted">{formatMb(r.summary.peakRamMb)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
-    </Panel>
-  );
-}
-
-function ProviderBanner() {
-  const openSettings = useApp((s) => s.openSettings);
-  const [providers, setProviders] = useState<Provider[] | null>(null);
-  useEffect(() => { api.listProviders().then(setProviders).catch(() => setProviders(null)); }, []);
-  if (!providers || providers.some(providerUsable)) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-warn/30 bg-warn/8 px-4 py-3">
-      <KeyRound className="size-4 shrink-0 text-warn" />
-      <div className="min-w-0 flex-1">
-        <div className="text-sm font-medium text-fg">Add an AI model to start chatting</div>
-        <div className="text-xs text-fg-muted">The agent needs an LLM provider. NVIDIA NIM has a free tier that works well.</div>
-      </div>
-      <Button variant="primary" size="sm" onClick={() => openSettings("providers")}>Add a provider</Button>
-    </div>
+    </section>
   );
 }
 
@@ -289,7 +501,6 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
   const unseen = useLive((s) => s.unseen);
   const chats = useLive((s) => s.chats);
   const overview = useLive((s) => s.overview);
-  const overviewError = useLive((s) => s.overviewError);
   const { runs, error: runsError } = useAllRuns();
 
   useEffect(() => {
@@ -299,8 +510,8 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
   }, []);
 
   const activeRuns = useMemo(() => Object.values(live).sort((a, b) => b.createdAt - a.createdAt), [live]);
-  const now = useNow(activeRuns.length > 0);
-  const kaggleUse = useKaggleUse();
+  // Ticks every second for elapsed clocks while something runs, otherwise once a minute for "5m ago" times.
+  const now = useNow(true, activeRuns.length > 0 ? 1000 : 60_000);
   const liveGpu = useMemo(() => activeRuns.filter((r) => runCompute(r) === "kaggle-gpu"), [activeRuns]);
   const openCard = useCallback((d: ProjectCardData) => {
     selectProject(d.project.id);
@@ -337,91 +548,55 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
     return pid ? projectNames[pid] ?? null : null;
   }, [chats, projectNames]);
 
-  // ----- no projects yet -----
-  if (!projects.length) {
-    return (
-      <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-6 px-8 py-12">
-          <ProviderBanner />
-          <Panel className="px-6">
-            <EmptyState
-              icon={<FolderPlus className="size-5" />}
-              title="Add your first project"
-              action={<Button variant="primary" onClick={onNewProject}><FolderPlus className="size-4" /> Add a project folder</Button>}
-            >
-              A project is a folder with your code and a command that runs it, such as <code className="font-mono text-fg">python train.py</code>.
-              The agent works inside that folder, and every experiment runs from a snapshot of it.
-            </EmptyState>
-          </Panel>
-          <ol className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {LOOP.map((s, i) => (
-              <li key={s.title} className="rounded-xl bg-surface-2/60 p-4">
-                <div className="mb-2 flex items-center gap-2 text-fg-subtle">
-                  <span className="tabular flex size-5 items-center justify-center rounded-full bg-accent/12 text-[11px] font-semibold text-accent">{i + 1}</span>
-                  <s.icon className="size-4" />
-                </div>
-                <div className="text-sm font-medium text-fg">{s.title}</div>
-                <div className="mt-0.5 text-xs text-fg-muted">{s.text}</div>
-              </li>
-            ))}
-          </ol>
-        </div>
-      </div>
-    );
-  }
-
-  // ----- summary line -----
-  const k = overview?.kaggle;
-  const parts = [
-    plural(projects.length, "project"),
-    activeRuns.length ? `${plural(activeRuns.length, "run")} active` : "no runs active",
-  ];
-  if (k && kaggleUse.gpu) {
-    const used = k.quota?.usedS ?? k.gpuSecondsWeek;
-    const total = k.quota?.totalS;
-    parts.push(`Kaggle GPU ${(used / 3600).toFixed(1)}${total ? ` of ${(total / 3600).toFixed(0)}` : ""} h used this week`);
-  }
-  const hasCompute = kaggleUse.used || !!overview?.local;
+  const [showAll, setShowAll] = useState(false);
+  const shown = showAll ? cards : cards.slice(0, HOME_PROJECT_LIMIT);
+  const hasProjects = projects.length > 0;
 
   return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-6xl space-y-8 px-8 pb-16 pt-8">
-        <header className="flex flex-wrap items-end justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight text-fg">Dashboard</h1>
-            <p className="tabular mt-1 text-sm text-fg-muted">{parts.join(" · ")}</p>
-          </div>
-          <Button onClick={onNewProject}><FolderPlus className="size-4" /> Add project</Button>
-        </header>
+    <div className="lf-page-scroll flex-1 overflow-y-auto">
+      <div className="mx-auto max-w-[760px] px-8 pb-20 pt-[12vh]">
+        <div className="animate-lf-rise">
+          <h1 className="mb-6 text-center font-display text-[28px] font-medium leading-tight text-fg">What should we work on?</h1>
+          <HomeComposer cards={cards} onNewProject={onNewProject} />
+          <ProviderNote />
+        </div>
 
-        <ProviderBanner />
-
-        <section aria-label="Projects">
-          <SectionHeader title="Projects" description="Open a project to chat with the agent and follow its runs." />
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {cards.map((d) => <ProjectCard key={d.project.id} d={d} now={now} onOpen={() => openCard(d)} />)}
-          </div>
-          <ErrorNote error={runsError} />
-        </section>
-
-        <div className="space-y-8">
-          <section aria-label="Compute" className="min-w-0 space-y-4">
-            <SectionHeader title="Compute" description="Only the compute your projects actually use." />
-            {overviewError && !overview && <ErrorNote error={overviewError} />}
-            {!overview && !overviewError && <Panel className="space-y-3 p-4"><Skeleton className="h-4 w-1/3" /><Skeleton className="h-2" /><Skeleton className="h-3 w-2/3" /></Panel>}
-            {overview && !hasCompute && (
-              <Panel className="px-4">
-                <EmptyState compact icon={<Cloud className="size-4" />} title="No compute used yet">
-                  Runs show up here once a project starts one, with CPU time for this PC or GPU hours for Kaggle.
-                </EmptyState>
-              </Panel>
+        <div className="mt-14 space-y-10">
+          <section aria-labelledby="lf-home-projects">
+            <SectionHeader
+              id="lf-home-projects"
+              title="Projects"
+              actions={hasProjects ? <Button size="sm" variant="ghost" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button> : undefined}
+            />
+            {hasProjects ? (
+              <div className="-mx-3">
+                {shown.map((d) => <ProjectCard key={d.project.id} d={d} now={now} onOpen={() => openCard(d)} loading={runs === null} />)}
+                {cards.length > HOME_PROJECT_LIMIT && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAll((v) => !v)}
+                    aria-expanded={showAll}
+                    className="lf-row flex h-9 w-full items-center rounded-lg px-3 text-left text-xs text-fg-muted hover:bg-surface-2 hover:text-fg focus:outline-none focus-visible:bg-surface-2 focus-visible:text-fg focus-visible:ring-2 focus-visible:ring-accent/45"
+                  >
+                    {showAll ? "Show fewer" : `Show all ${cards.length}`}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <EmptyState
+                align="start"
+                title="No projects yet"
+                action={<Button variant="primary" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button>}
+              >
+                A project is a folder with your code. The agent works in it, and each run starts from a copy.
+              </EmptyState>
             )}
-            <KaggleCard names={names} projectNames={projectNames} liveGpu={liveGpu} now={now} />
-            <LocalCard names={names} projectNames={projectNames} />
+            {runsError && <div className="mt-2"><ErrorNote error={runsError} /></div>}
           </section>
-          <section aria-label="Recent activity" className="min-w-0">
-            <ActivityFeed projectName={projectOfChat} />
-          </section>
+
+          {hasProjects && <ComputeSection names={names} projectNames={projectNames} liveGpu={liveGpu} now={now} />}
+
+          {hasProjects && <ActivityFeed projectName={projectOfChat} />}
         </div>
       </div>
     </div>
