@@ -2,7 +2,7 @@
 
 **A research lab on your desktop.** LabForge is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
 
-![LabForge dashboard: projects, Kaggle GPU quota and recent GPU runs](docs/screenshot.png)
+![LabForge: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
 
 **[Download LabForge →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
 
@@ -11,12 +11,26 @@
 - **Your projects stay folders on your disk.** Every run starts from a snapshot of the folder, so your files are never changed behind your back.
 - **Free compute.** Run on this PC, or on Kaggle's free GPUs (about 30 GPU hours a week) with your own Kaggle account.
 - **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers.
-- **You choose how much the agent may do.** Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, YOLO never asks, and AutoResearch runs a whole experiment loop on its own within a run budget.
+- **You choose how much the agent may do.** Plan only reads and proposes a plan, Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, and YOLO never asks. The **AutoResearch** switch lets it run a whole experiment loop on its own within a run budget.
 - **Kaggle projects stay on Kaggle.** When a project's environment is Kaggle, the agent has no local shell at all: every command runs in a Kaggle notebook.
 - **Research that compounds.** Every experiment is archived with its metric; LabForge (not the model) decides keep or discard, and the agent learns from past wins and failures.
 - **Open models.** The built-in agent works with NVIDIA NIM, OpenRouter, Groq, Ollama, LM Studio or any OpenAI-compatible endpoint.
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Home: projects and the Kaggle GPU quota](docs/screenshots/home-dark.png) | ![Runs: run list, timeline and metric chart](docs/screenshots/runs-dark.png) |
+| ![Research: goal, progress chart and experiments](docs/screenshots/research-dark.png) | ![Skills in the light theme](docs/screenshots/skills-light.png) |
+
+![The chat in the light theme](docs/screenshots/chat-light.png)
+
 ## Features
+
+### One project at a time
+- The home screen lists your projects and asks what to work on. Opening a project turns the sidebar into that project: Runs, Research, Literature, Skills, Settings and its chats, with search.
+- **Files, Terminal and Tasks** open in one resizable right panel: a file tree and viewer (code, Markdown, CSV, images, PDFs), a PowerShell terminal in the project folder, and the active runs with the chat's plan and sub-agents.
+- Light and dark themes, keyboard shortcuts throughout, and short, quiet motion.
 
 ### Dashboard
 - Every project at a glance: its latest run, key metric and compute used this week.
@@ -26,11 +40,18 @@
 ### Chat with the agent
 - The agent reads and edits files in the project, runs commands and launches experiments.
 - Approve or deny each request in a bar just above the message box (Enter approves, Esc denies).
-- Pick the model and the permission mode (**Manual / Auto / YOLO**) right next to the input.
+- Pick the model, the effort and the permission mode (**Plan / Manual / Auto / YOLO**) right next to the input.
+- **Plan mode** reads files, papers, the web and read-only commands, then proposes a plan card with **Run this plan** and **Revise**.
+- **Attach files** with **+**, by dropping or pasting them. They are copied into the project's `inputs/` folder.
+- The agent reads PDFs page by page, sees a compact map of the project at the start of every turn (**Context** shows it), and can stop a run on request, on Kaggle too.
+- Agent output stays compact: the answer first, and the steps folded into one line ("Worked for 2m · 9 steps") that expands.
 - Long runs park the chat; the result arrives as a short report, once, without polling.
 - **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra combines the ML Intern, AutoResearch and the research memory.
 - **ML Intern**: an agent persona for ML work that looks up papers, Hub models and datasets before writing training code, smoke-tests first, then launches the real run.
 - Each step shows in plain language with its duration, plus the agent's live plan and any sub-agent's progress.
+
+### Literature
+- Search arXiv from any page. Inside a project, **Save to project** keeps a paper, and agents can save papers too with `save_paper`. Every chat of the project sees the saved list.
 
 ### Research and AutoResearch
 - Set a goal (metric, direction, target); AutoResearch establishes a baseline, then proposes, runs and records one change at a time until it reaches the target or uses its run budget.
@@ -47,7 +68,7 @@
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
-- Kaggle runs pick the accelerator (2 × T4, L4) and stream their log while they run.
+- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue.
 
 ### Settings
 - **Global settings** for appearance, notifications, model providers, your Kaggle account and Hugging Face.
@@ -67,7 +88,18 @@ To use Kaggle, install the CLI (`pip install kaggle`) and paste your API token i
 
 ### End-to-end tests
 
-`npm run e2e` drives a running dev app through its own commands, so Kaggle and Hugging Face calls use the tokens saved in the app. It covers credentials, the Kaggle quota, a local run, small and large Kaggle runs (including the code-dataset path for projects over Kaggle's 1 MB notebook limit) and, with `--hf-repo <you/repo>`, a Hub push. Start the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` first; see the header of [e2e/run.mjs](e2e/run.mjs) for options.
+`npm run e2e` drives a running dev app through its own commands, so Kaggle and Hugging Face calls use the tokens saved in the app. It covers:
+
+- credentials and the Kaggle quota;
+- a local run;
+- small and large Kaggle runs, including the code-dataset path for projects over Kaggle's 1 MB notebook limit, plus queue timing;
+- stopping a Kaggle run;
+- file uploads, the viewer and the project map;
+- saved papers;
+- real agent turns: Plan mode, reading a PDF and `save_paper`;
+- with `--hf-repo <you/repo>`, a Hub push.
+
+Start the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` first; see the header of [e2e/run.mjs](e2e/run.mjs) for options.
 
 ## Support
 
