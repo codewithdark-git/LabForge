@@ -1,9 +1,10 @@
 // "Context" in the composer toolbar: what the agent is told about the project folder at the start of
 // every turn (the project map: tree, README, key configs, PDFs).
 import { useState } from "react";
-import { FileText, FolderTree, Loader2, RefreshCw } from "lucide-react";
+import { FolderTree, RefreshCw } from "lucide-react";
 import { api, errText, type ContextMap } from "../lib/api";
 import { Popover } from "./PermissionPicker";
+import { ErrorNote, IconButton, Skeleton, Tooltip, cn } from "./ui";
 
 export default function ContextChip({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
@@ -28,51 +29,52 @@ export default function ContextChip({ projectId }: { projectId: string }) {
   ].filter(Boolean) as string[] : [];
 
   return (
+    <Tooltip suppress={open} className="min-w-0" content="Project context">
     <Popover
       open={open}
       onOpenChange={onOpen}
       triggerLabel="Project context"
-      triggerTitle="What the agent is told about this project folder at the start of each turn"
       trigger={<><FolderTree className="size-3.5 shrink-0" /><span className="hidden @2xl:inline">Context</span></>}
       panelClass="w-[460px]"
     >
       <div className="p-2">
-        <div className="mb-2 flex items-center gap-2">
-          <div className="text-xs font-medium text-fg">Project context</div>
-          <div className="flex-1" />
-          <button
-            type="button"
-            onClick={() => void load()}
-            disabled={loading}
-            aria-label="Rebuild the project map"
-            title="Rebuild"
-            className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg disabled:opacity-50"
-          >
-            {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-          </button>
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-medium leading-5 text-fg">Project context</div>
+            <div className="text-xs leading-snug text-fg-subtle">Sent to the agent at the start of every turn</div>
+          </div>
+          <IconButton label="Refresh" tipAlign="end" onClick={() => void load()} disabled={loading} aria-busy={loading} className="disabled:opacity-100">
+            <RefreshCw className={cn("size-4", loading && "animate-spin")} />
+          </IconButton>
         </div>
-        <p className="mb-2 text-[11px] leading-snug text-fg-muted">
-          At the start of every turn the agent gets this map of the project folder, so it knows the layout without listing
-          files first. Data and output folders are counted, not expanded; PDFs are listed with their first lines.
-        </p>
-        {error && <div className="rounded-md bg-danger/10 px-2 py-1.5 text-[11px] text-danger">{error}</div>}
-        {!map && loading && <div className="py-6 text-center text-xs text-fg-subtle">Reading the project folder…</div>}
+        {error && <div className="mt-2"><ErrorNote error={error} /></div>}
+        {!map && loading && (
+          <div className="mt-3 space-y-2" role="status" aria-label="Reading the project folder">
+            <Skeleton className="h-3 w-2/5" />
+            <Skeleton className="h-28 w-full rounded-lg" />
+          </div>
+        )}
         {map && (
           <>
-            <div className="mb-2 flex flex-wrap gap-1">
-              {facts.map((f) => (
-                <span key={f} className="inline-flex items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 text-[10.5px] text-fg-muted">
-                  {/\.pdf|PDF/.test(f) ? <FileText className="size-3" /> : null}{f}
+            <div className="tabular mt-2.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-fg-muted">
+              {facts.map((f, i) => (
+                <span key={f} className="inline-flex items-center gap-1.5">
+                  {i > 0 && <span className="text-fg-subtle" aria-hidden>·</span>}
+                  <span className={/\.(json|toml|ya?ml|cfg|txt|md)$/i.test(f) ? "font-mono" : undefined}>{f}</span>
                 </span>
               ))}
-              {map.truncated && <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10.5px] text-fg-subtle">shortened</span>}
+              {map.truncated && <span className="text-fg-subtle">· shortened</span>}
             </div>
-            <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-bg p-2 font-mono text-[10.5px] leading-relaxed text-fg-muted">
+            <pre className={cn("mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-chrome px-3 py-2.5 font-mono text-[11px] leading-relaxed text-fg-muted transition-opacity duration-150", loading && "opacity-60")}>
               {map.text.trim()}
             </pre>
+            <p className="mt-2 text-xs leading-snug text-fg-subtle">
+              Data and output folders are counted, not expanded. PDFs are listed with their first lines.
+            </p>
           </>
         )}
       </div>
     </Popover>
+    </Tooltip>
   );
 }
