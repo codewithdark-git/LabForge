@@ -1,11 +1,16 @@
 @import "tailwindcss";
 
 @theme {
+  --color-chrome: var(--lf-chrome);
+  --color-chrome-hover: var(--lf-chrome-hover);
+  --color-chrome-selected: var(--lf-chrome-selected);
   --color-bg: var(--lf-bg);
   --color-surface: var(--lf-surface);
   --color-surface-2: var(--lf-surface-2);
   --color-surface-3: var(--lf-surface-3);
+  --color-raised: var(--lf-raised);
   --color-border: var(--lf-border);
+  --color-border-strong: var(--lf-border-strong);
   --color-fg: var(--lf-fg);
   --color-fg-muted: var(--lf-fg-muted);
   --color-fg-subtle: var(--lf-fg-subtle);
@@ -15,74 +20,98 @@
   --color-warn: var(--lf-warn);
   --color-danger: var(--lf-danger);
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
-  --shadow-pop: 0 1px 2px rgb(0 0 0 / 0.06), 0 6px 20px -6px rgb(0 0 0 / 0.18);
-  --animate-lf-fade: lf-fade 140ms ease-out;
+  --shadow-pop: 0 0 0 1px var(--lf-border), 0 2px 4px rgb(0 0 0 / 0.08), 0 12px 32px -8px rgb(0 0 0 / 0.32);
+  --shadow-composer: 0 0 0 1px var(--lf-border), 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -12px rgb(0 0 0 / 0.35);
+  --shadow-sheet: 0 0 0 1px var(--lf-border), 0 1px 3px rgb(0 0 0 / 0.10);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --animate-lf-fade: lf-fade 180ms var(--ease-out) both;
+  --animate-lf-rise: lf-rise 260ms var(--ease-out) both;
+  --animate-lf-pop: lf-pop 160ms var(--ease-out) both;
+  --animate-lf-slide-in: lf-slide-in 220ms var(--ease-out) both;
 }
 
-/* Light: cool paper greys, ink-blue accent. */
+/* LabForge palette: warm neutral greys, one calm indigo accent used sparingly
+   (selection, links, live states). Primary actions are ink-on-paper, not coloured. */
 :root {
-  --lf-bg: #f5f6f7;
+  --lf-chrome: #f3f2ef;
+  /* Nav rows that sit directly on the chrome (sidebar, settings nav). */
+  --lf-chrome-hover: #e9e8e4;
+  --lf-chrome-selected: #e2e1dc;
+  --lf-bg: #fcfcfb;
   --lf-surface: #ffffff;
-  --lf-surface-2: #eef0f2;
-  --lf-surface-3: #e1e4e8;
-  --lf-border: #dfe2e6;
-  --lf-fg: #1a1d21;
-  --lf-fg-muted: #555b63;
-  --lf-fg-subtle: #8a9099;
-  --lf-accent: #3657d6;
+  --lf-surface-2: #f1f0ed;
+  --lf-surface-3: #e6e5e1;
+  --lf-raised: #ffffff;
+  --lf-border: #e5e3de;
+  --lf-border-strong: #d3d1cb;
+  --lf-fg: #1c1b19;
+  --lf-fg-muted: #5c5b56;
+  --lf-fg-subtle: #8f8d87;
+  --lf-accent: #4b55c8;
   --lf-accent-fg: #ffffff;
-  --lf-good: #23864a;
-  --lf-warn: #b86200;
-  --lf-danger: #d1303a;
-  --lf-ring: color-mix(in oklab, var(--lf-accent) 45%, transparent);
+  --lf-good: #1f8a4c;
+  --lf-warn: #a86200;
+  --lf-danger: #cc3340;
+  --lf-ring: color-mix(in oklab, var(--lf-accent) 40%, transparent);
   color-scheme: light;
 }
 
-/* Dark: graphite, not pure black; accent lifted for contrast. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --lf-bg: #131416;
-    --lf-surface: #1a1b1e;
-    --lf-surface-2: #222428;
-    --lf-surface-3: #2d3035;
-    --lf-border: #2a2c31;
-    --lf-fg: #e8e9eb;
-    --lf-fg-muted: #a2a6ad;
-    --lf-fg-subtle: #6c717a;
-    --lf-accent: #7b93ff;
-    --lf-accent-fg: #0c1024;
-    --lf-good: #4cc97a;
-    --lf-warn: #f0b429;
-    --lf-danger: #ff6b6b;
+    --lf-chrome: #141413;
+    --lf-chrome-hover: #1e1e1d;
+    --lf-chrome-selected: #252524;
+    --lf-bg: #1b1b1a;
+    --lf-surface: #1f1f1e;
+    --lf-surface-2: #272726;
+    --lf-surface-3: #323230;
+    --lf-raised: #242423;
+    --lf-border: #2d2d2b;
+    --lf-border-strong: #3c3c39;
+    --lf-fg: #ecebe7;
+    --lf-fg-muted: #a9a8a2;
+    --lf-fg-subtle: #75746f;
+    --lf-accent: #9ba4ff;
+    --lf-accent-fg: #11132b;
+    --lf-good: #5cc98a;
+    --lf-warn: #e5b04a;
+    --lf-danger: #f07078;
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --lf-bg: #131416;
-  --lf-surface: #1a1b1e;
-  --lf-surface-2: #222428;
-  --lf-surface-3: #2d3035;
-  --lf-border: #2a2c31;
-  --lf-fg: #e8e9eb;
-  --lf-fg-muted: #a2a6ad;
-  --lf-fg-subtle: #6c717a;
-  --lf-accent: #7b93ff;
-  --lf-accent-fg: #0c1024;
-  --lf-good: #4cc97a;
-  --lf-warn: #f0b429;
-  --lf-danger: #ff6b6b;
+  --lf-chrome: #141413;
+  --lf-chrome-hover: #1e1e1d;
+  --lf-chrome-selected: #252524;
+  --lf-bg: #1b1b1a;
+  --lf-surface: #1f1f1e;
+  --lf-surface-2: #272726;
+  --lf-surface-3: #323230;
+  --lf-raised: #242423;
+  --lf-border: #2d2d2b;
+  --lf-border-strong: #3c3c39;
+  --lf-fg: #ecebe7;
+  --lf-fg-muted: #a9a8a2;
+  --lf-fg-subtle: #75746f;
+  --lf-accent: #9ba4ff;
+  --lf-accent-fg: #11132b;
+  --lf-good: #5cc98a;
+  --lf-warn: #e5b04a;
+  --lf-danger: #f07078;
   color-scheme: dark;
 }
 
 html, body, #root { height: 100%; }
 body {
   margin: 0;
-  background: var(--lf-bg);
+  background: var(--lf-chrome);
   color: var(--lf-fg);
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.45;
+  font-size: 13px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   font-feature-settings: "ss01", "cv11";
@@ -93,7 +122,6 @@ body {
 :where(button, a, [role="switch"], [tabindex], summary, tr[tabindex]):focus-visible {
   outline: 2px solid var(--lf-ring);
   outline-offset: 1px;
-  border-radius: 6px;
 }
 
 /* Scrollbars: thin, low-contrast, darker on hover. */
@@ -107,6 +135,12 @@ body {
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover { background-color: var(--lf-fg-subtle); }
+
+/* Icons: slightly lighter strokes read calmer at UI sizes. */
+svg.lucide { stroke-width: 1.75; }
+
+/* Desktop app: no text selection on chrome, I-beam only where text is meant to be read or edited. */
+button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: none; }
 
 /* Numbers that tick (clocks, metrics, percentages) should not jitter. */
 .tabular { font-variant-numeric: tabular-nums; }
@@ -123,7 +157,26 @@ body {
   0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
   40% { opacity: 1; transform: translateY(-1px); }
 }
-@keyframes lf-fade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+@keyframes lf-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes lf-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes lf-pop { from { opacity: 0; transform: translateY(4px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes lf-slide-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: none; } }
+@keyframes lf-tip-in {
+  from { opacity: 0; transform: translateX(var(--lf-tip-x)) translateY(var(--lf-tip-dy)); }
+  to { opacity: 1; transform: translateX(var(--lf-tip-x)); }
+}
+
+/* Height-animated disclosure: wrap content in .lf-collapse > div and toggle data-open. */
+.lf-collapse { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 220ms var(--ease-out), opacity 180ms ease; opacity: 0; }
+.lf-collapse[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
+.lf-collapse > * { overflow: hidden; min-height: 0; }
+
+/* Interactive rows (sidebar, menus, lists) share one hover/press feel. */
+.lf-row { transition: background-color 120ms ease, color 120ms ease; }
+.lf-row:active { transform: translateY(0.5px); }
+
+/* Display headings. */
+.font-display { font-family: var(--font-display); letter-spacing: -0.012em; }
 
 /* Skeleton shimmer for loading states. */
 .lf-skeleton {
@@ -136,20 +189,42 @@ body {
 /* Streaming transcript: keep the reading position stable while content grows. */
 .lf-transcript { overflow-anchor: none; }
 
-/* Tooltip (pure CSS; see Tooltip in ui.tsx). */
-.lf-tip { position: relative; display: inline-flex; }
-.lf-tip > [role="tooltip"] {
-  pointer-events: none; position: absolute; z-index: 50; left: 50%; bottom: calc(100% + 6px);
-  transform: translateX(-50%) translateY(2px); opacity: 0; white-space: normal; width: max-content; max-width: 260px;
-  transition: opacity 120ms ease, transform 120ms ease; transition-delay: 0ms;
+/* Tooltip (pure CSS; see Tooltip and IconButton in ui.tsx). In the components layer so utilities
+   (hidden, absolute, flex-1 ...) on the host always win. The bubble is display:none until shown, so a
+   hidden tip never adds scroll overflow; it shows on hover and keyboard focus (not mouse focus) after
+   350ms, and never while the host is pressed. */
+@layer components {
+  .lf-tip { position: relative; display: inline-flex; --lf-tip-x: -50%; --lf-tip-dy: 2px; }
+  .lf-tip[data-side="bottom"] { --lf-tip-dy: -2px; }
+  .lf-tip[data-align="start"], .lf-tip[data-align="end"] { --lf-tip-x: 0; }
+  .lf-tip > [role="tooltip"] {
+    display: none; pointer-events: none; position: absolute; z-index: 50; left: 50%; bottom: calc(100% + 6px);
+    transform: translateX(var(--lf-tip-x)); white-space: normal; width: max-content; max-width: 260px;
+    text-align: left; font-weight: 400; letter-spacing: normal;
+  }
+  .lf-tip[data-side="bottom"] > [role="tooltip"] { bottom: auto; top: calc(100% + 6px); }
+  .lf-tip[data-align="end"] > [role="tooltip"] { left: auto; right: 0; }
+  .lf-tip[data-align="start"] > [role="tooltip"] { left: 0; }
+  .lf-tip:hover > [role="tooltip"], .lf-tip:focus-visible > [role="tooltip"], .lf-tip:has(:focus-visible) > [role="tooltip"] {
+    display: block; animation: lf-tip-in 120ms ease 350ms both;
+  }
+  .lf-tip:active > [role="tooltip"] { display: none; }
+
+  /* Data tables: 12px subtle header, 36px rows with a hairline above each, hover tone. */
+  .lf-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .lf-table th {
+    height: 32px; padding: 0 12px; text-align: left; vertical-align: middle;
+    font-size: 12px; font-weight: 500; color: var(--lf-fg-subtle); white-space: nowrap;
+  }
+  .lf-table td { height: 36px; padding: 0 12px; vertical-align: middle; color: var(--lf-fg); border-top: 1px solid var(--lf-border); }
+  .lf-table th:first-child, .lf-table td:first-child { padding-left: 8px; }
+  .lf-table th:last-child, .lf-table td:last-child { padding-right: 8px; }
+  .lf-table tbody tr { transition: background-color 120ms ease; }
+  .lf-table tbody tr:hover { background: var(--lf-surface-2); }
+  .lf-table tbody tr[aria-selected="true"] { background: var(--lf-surface-2); }
+  .lf-table .num { text-align: right; }
+  .lf-table .meta { color: var(--lf-fg-subtle); font-size: 12px; }
 }
-.lf-tip[data-side="bottom"] > [role="tooltip"] { bottom: auto; top: calc(100% + 6px); transform: translateX(-50%) translateY(-2px); }
-.lf-tip[data-align="end"] > [role="tooltip"] { left: auto; right: 0; transform: translateY(2px); }
-.lf-tip[data-side="bottom"][data-align="end"] > [role="tooltip"] { transform: translateY(-2px); }
-.lf-tip:hover > [role="tooltip"], .lf-tip:focus-within > [role="tooltip"] {
-  opacity: 1; transform: translateX(-50%) translateY(0); transition-delay: 350ms;
-}
-.lf-tip[data-align="end"]:hover > [role="tooltip"], .lf-tip[data-align="end"]:focus-within > [role="tooltip"] { transform: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -161,26 +236,37 @@ body {
   .lf-dots > span { opacity: 0.8; }
 }
 
-.prose-lf { line-height: 1.62; overflow-wrap: anywhere; }
-.prose-lf > :first-child { margin-top: 0; }
-.prose-lf > :last-child { margin-bottom: 0; }
-.prose-lf p { margin: 0.45em 0; }
-.prose-lf ul, .prose-lf ol { margin: 0.45em 0; padding-left: 1.4em; }
-.prose-lf ul { list-style: disc; }
-.prose-lf ol { list-style: decimal; }
-.prose-lf li + li { margin-top: 0.15em; }
-.prose-lf h1, .prose-lf h2, .prose-lf h3 { font-weight: 600; margin: 0.9em 0 0.3em; letter-spacing: -0.005em; }
-.prose-lf h1 { font-size: 1.2em; } .prose-lf h2 { font-size: 1.1em; } .prose-lf h3 { font-size: 1em; }
-.prose-lf a { color: var(--lf-accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
-.prose-lf code { font-family: var(--font-mono); font-size: 0.86em; background: var(--lf-surface-2); padding: 0.1em 0.35em; border-radius: 4px; }
-.prose-lf pre { background: var(--lf-surface-2); border: 1px solid var(--lf-border); padding: 0.75em; border-radius: 6px; overflow-x: auto; margin: 0.6em 0; line-height: 1.5; }
-.prose-lf pre code { background: none; padding: 0; }
-.prose-lf table { border-collapse: collapse; margin: 0.6em 0; font-size: 0.92em; display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
-.prose-lf td a, .prose-lf td code { white-space: nowrap; }
-.prose-lf th, .prose-lf td { border: 1px solid var(--lf-border); padding: 0.3em 0.6em; }
-.prose-lf th { background: var(--lf-surface-2); font-weight: 600; text-align: left; }
-.prose-lf blockquote { border-left: 3px solid var(--lf-border); padding-left: 0.8em; color: var(--lf-fg-muted); }
-.prose-lf hr { border: 0; border-top: 1px solid var(--lf-border); margin: 1em 0; }
+/* Markdown reading text (the transcript). In the components layer so utilities on a wrapper
+   (e.g. [&_.prose-lf]:text-[13px]) win without "!". Sizes sit on the type scale: body 14px, h1 16px,
+   h2 15px, h3 14px; code blocks 12px on the recessed tone without a border. */
+@layer components {
+  .prose-lf { font-size: 14px; line-height: 1.68; overflow-wrap: anywhere; }
+  .prose-lf > :first-child { margin-top: 0; }
+  .prose-lf > :last-child { margin-bottom: 0; }
+  .prose-lf p { margin: 0.7em 0; }
+  .prose-lf ul, .prose-lf ol { margin: 0.45em 0; padding-left: 1.4em; }
+  .prose-lf ul { list-style: disc; }
+  .prose-lf ol { list-style: decimal; }
+  .prose-lf li + li { margin-top: 0.15em; }
+  .prose-lf h1, .prose-lf h2, .prose-lf h3 { font-weight: 600; margin: 0.9em 0 0.3em; letter-spacing: -0.005em; }
+  .prose-lf h1 { font-size: 16px; line-height: 1.375; }
+  .prose-lf h2 { font-size: 15px; line-height: 1.375; }
+  .prose-lf h3 { font-size: 14px; }
+  .prose-lf a { color: var(--lf-accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+  .prose-lf code { font-family: var(--font-mono); font-size: 0.86em; color: var(--lf-fg-muted); background: var(--lf-surface-2); padding: 0.12em 0.3em; border-radius: 6px; }
+  .prose-lf pre { background: var(--lf-chrome); padding: 0.85em 1em; border-radius: 8px; overflow-x: auto; margin: 0.8em 0; line-height: 1.55; font-size: 12px; }
+  .prose-lf pre code { background: none; padding: 0; border-radius: 0; font-size: inherit; color: inherit; }
+  .prose-lf [data-code]:first-child > pre { margin-top: 0; }
+  .prose-lf [data-code]:last-child > pre { margin-bottom: 0; }
+  .prose-lf strong { font-weight: 600; color: var(--lf-fg); }
+  .prose-lf ul > li::marker, .prose-lf ol > li::marker { color: var(--lf-fg-subtle); }
+  .prose-lf table { border-collapse: collapse; margin: 0.6em 0; font-size: 0.92em; display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
+  .prose-lf td a, .prose-lf td code { white-space: nowrap; }
+  .prose-lf th, .prose-lf td { border-bottom: 1px solid var(--lf-border); padding: 0.4em 0.75em; }
+  .prose-lf th { font-weight: 600; text-align: left; color: var(--lf-fg-muted); font-size: 0.92em; }
+  .prose-lf blockquote { border-left: 3px solid var(--lf-border); padding-left: 0.8em; color: var(--lf-fg-muted); }
+  .prose-lf hr { border: 0; border-top: 1px solid var(--lf-border); margin: 1em 0; }
+}
 
 /* Code viewer tokens (highlight.js classes), themed with the app colours. */
 .lf-code .hljs-comment, .lf-code .hljs-quote { color: var(--lf-fg-subtle); font-style: italic; }
@@ -189,3 +275,13 @@ body {
 .lf-code .hljs-number, .lf-code .hljs-literal, .lf-code .hljs-symbol, .lf-code .hljs-variable.language_ { color: var(--lf-warn); }
 .lf-code .hljs-title, .lf-code .hljs-section, .lf-code .hljs-name { color: var(--lf-fg); font-weight: 600; }
 .lf-code .hljs-deletion, .lf-code .hljs-meta { color: var(--lf-danger); }
+
+/* Scrollers contain their absolutely positioned children (sr-only labels included); otherwise
+   one off-screen label makes the whole window scroll. Base layer, so .absolute/.fixed still win. */
+@layer base {
+  :where(.overflow-y-auto, .overflow-auto) { position: relative; }
+}
+
+/* Centred page bodies: reserve the scrollbar on both edges so the body column centres on the same
+   axis as the fixed PageHeader above it, with or without a scrollbar. */
+.lf-page-scroll { scrollbar-gutter: stable both-edges; }
