@@ -1,60 +1,49 @@
-// What a chat's agent is doing right now. Idle renders nothing.
-import clsx from "clsx";
-import { AlertTriangle, Hourglass, ShieldQuestion, Wrench } from "lucide-react";
+// What a chat's agent is doing right now, as a 6px dot plus a word. Idle renders nothing.
+// Built on the shared Dot / Status (ui.tsx), so it reads the same as run and setup states.
 import type { ChatState, ChatStatus } from "../lib/api";
+import { Dot, Status, cn, type StatusTone } from "./ui";
 
-const META: Record<Exclude<ChatState, "idle">, { label: string; cls: string }> = {
-  thinking: { label: "Thinking", cls: "text-accent bg-accent/10 border-accent/25" },
-  running_tools: { label: "Working", cls: "text-accent bg-accent/10 border-accent/25" },
-  waiting_approval: { label: "Needs approval", cls: "text-warn bg-warn/10 border-warn/35" },
-  waiting_run: { label: "Waiting for run", cls: "text-fg-muted bg-surface-2 border-border" },
-  error: { label: "Error", cls: "text-danger bg-danger/10 border-danger/30" },
+type Busy = Exclude<ChatState, "idle">;
+
+const META: Record<Busy, { label: string; tone: StatusTone }> = {
+  thinking: { label: "Thinking", tone: "live" },
+  running_tools: { label: "Working", tone: "live" },
+  waiting_approval: { label: "Needs approval", tone: "warn" },
+  waiting_run: { label: "Waiting for run", tone: "neutral" },
+  error: { label: "Error", tone: "bad" },
 };
 
+/** The agent's "thinking" indicator: three dots that breathe in sequence. */
 export function Dots() {
   return <span className="lf-dots" aria-hidden><span /><span /><span /></span>;
 }
 
-function StateIcon({ state }: { state: Exclude<ChatState, "idle"> }) {
-  switch (state) {
-    case "thinking": return <Dots />;
-    case "running_tools": return <Wrench className="size-3 animate-pulse" aria-hidden />;
-    case "waiting_approval": return <ShieldQuestion className="size-3" aria-hidden />;
-    case "waiting_run": return <Hourglass className="size-3" aria-hidden />;
-    case "error": return <AlertTriangle className="size-3" aria-hidden />;
-  }
-}
-
 /**
- * `variant="pill"` (default): icon + label in a tinted pill, for headers and the composer.
- * `variant="icon"`: icon only (label as tooltip), for dense list rows.
- * When `showMessage` is set, the backend's message (e.g. "Reviewing new results") replaces the label.
+ * `variant="pill"` (default): dot + word, for headers and the composer. Never pulses (headers stay still).
+ * `variant="icon"`: the dot only (the word is the tooltip and accessible name), for dense list rows;
+ * a live state pulses there.
+ * When `showMessage` is set, the backend's message (e.g. "Reviewing new results") follows the word as
+ * a quieter detail that truncates.
  */
 export default function StatusBadge({
   status, variant = "pill", showMessage, className,
 }: { status?: ChatStatus | ChatState | null; variant?: "pill" | "icon"; showMessage?: boolean; className?: string }) {
   const state: ChatState = !status ? "idle" : typeof status === "string" ? status : status.state;
   if (state === "idle" || !(state in META)) return null;
-  const m = META[state as Exclude<ChatState, "idle">];
+  const m = META[state as Busy];
   const msg = typeof status === "object" && status?.message?.trim() ? status.message.trim() : "";
-  const label = showMessage && msg && state !== "error" ? msg : m.label;
-  const tip = msg && msg !== label ? `${m.label}: ${msg}` : label;
+  const tip = msg ? `${m.label}: ${msg}` : m.label;
 
   if (variant === "icon") {
     return (
-      <span role="status" aria-label={tip} title={tip} className={clsx("inline-flex size-4 shrink-0 items-center justify-center", m.cls.split(" ")[0], className)}>
-        <StateIcon state={state as Exclude<ChatState, "idle">} />
+      <span role="status" aria-label={tip} title={tip} className={cn("inline-flex size-3 shrink-0 items-center justify-center", className)}>
+        <Dot tone={m.tone} pulse={m.tone === "live"} />
       </span>
     );
   }
   return (
-    <span
-      role="status"
-      title={tip}
-      className={clsx("inline-flex h-5 max-w-full items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium", m.cls, className)}
-    >
-      <StateIcon state={state as Exclude<ChatState, "idle">} />
-      <span className="truncate">{label}</span>
+    <span role="status" title={tip} className={cn("inline-flex h-5 min-w-0 max-w-full items-center", className)}>
+      <Status tone={m.tone} detail={showMessage && state !== "error" ? msg : undefined}>{m.label}</Status>
     </span>
   );
 }
