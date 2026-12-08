@@ -1,15 +1,19 @@
 // Literature: arXiv search everywhere; inside a project also the project's saved papers (saved here or
-// by an agent's save_paper). "Ask the agent" hands a paper to the chat page as a draft.
-import { useCallback, useEffect, useRef, useState } from "react";
+// by an agent's save_paper).
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { BookOpen, Bookmark, BookmarkCheck, Check, Copy, ExternalLink, FileText, Loader2, MessageSquare, MessageSquarePlus, Search, Trash2, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, Check, Copy, FileText, MessageSquare, Search, Trash2, X } from "lucide-react";
 import { api, errText, type Paper, type SavedPaper } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
-import { Button, Empty, ErrorNote, Input, PageHeader, Skeleton } from "../components/ui";
+import {
+  Button, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, PageHeader, Skeleton, Tooltip, UnderlineTabs, cn, shortAgo, underlineTabPanelProps, FOCUS_RING, REVEAL,
+} from "../components/ui";
 
-const DRAFT_KEY = "lf.chat.draft";
 const RECENT_KEY = "lf.literature.recent";
+
+/** Abstract preview: two lines of 13px text on a 20px line height. */
+const CLAMP_PX = 40;
 
 function fmtDate(s: string) {
   const d = new Date(s);
@@ -17,16 +21,22 @@ function fmtDate(s: string) {
   return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
 }
 
-function ageLabel(s: string) {
+/** Relative age for recent papers (shortAgo: "5h", "3d", "2w"), else the publication date. */
+function dateLabel(s: string) {
   const t = new Date(s).getTime();
-  if (Number.isNaN(t)) return null;
+  if (Number.isNaN(t)) return s;
   const days = (Date.now() - t) / 86_400_000;
-  if (days < 0) return null;
-  if (days < 1) return "today";
-  if (days < 14) return `${Math.floor(days)}d ago`;
-  if (days < 60) return `${Math.floor(days / 7)}w ago`;
-  return null;
+  if (days >= 0 && days < 60) return shortAgo(t);
+  return fmtDate(s);
 }
+
+function fullDate(s: string) {
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? s : `Published ${d.toLocaleDateString([], { year: "numeric", month: "long", day: "numeric" })}`;
+}
+
+/** Display names for stored source values. */
+const SOURCE: Record<string, string> = { arxiv: "arXiv" };
 
 function authorsLine(a: string[]) {
   if (a.length <= 4) return a.join(", ");
@@ -48,15 +58,6 @@ function writeRecent(list: string[]) {
   try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 6))); } catch { /* per-viewer convenience only */ }
 }
 
-/** Write a chat draft about this paper and open the chat page (which may pick it up). */
-function askAgent(p: Paper) {
-  const title = p.title.replace(/\s+/g, " ").trim();
-  const text = `Read arXiv:${p.id} ("${title}"). Summarize the method and main results, then tell me how it relates to this project and whether there is an experiment worth running.`;
-  try { localStorage.setItem(DRAFT_KEY, text); } catch { /* the chat simply opens without a draft */ }
-  const app = useApp.getState();
-  app.setView("chat");
-}
-
 const normTitle = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 /** Is this search result already in the project's list? */
@@ -65,88 +66,239 @@ function isSaved(p: Paper, saved: SavedPaper[]) {
   return saved.some((s) => (s.url && s.url.includes(p.id)) || normTitle(s.title) === t);
 }
 
-function PaperCard({ p, canAsk, saved, onSave }: { p: Paper; canAsk: boolean; saved?: boolean; onSave?: () => Promise<void> }) {
+// ---------- rows ----------
+
+/** List rows sit on the sheet (no hairlines); hover and focus mark the row the revealed actions belong to. */
+const ROW = "group lf-row -mx-3 rounded-lg px-3 py-3 hover:bg-surface-2 focus-within:bg-surface-2";
+/** Hover fill for controls inside a row, one step above the row's own surface-2 hover. */
+const IN_ROW_HOVER = "hover:bg-surface-3";
+const TITLE = "text-left text-[14px] font-medium leading-snug text-fg";
+const TITLE_LINK = `rounded-md decoration-fg-subtle underline-offset-2 transition-colors duration-150 hover:underline ${FOCUS_RING}`;
+
+/**
+ * Two-line abstract that expands in place. The height animates between the clamp and the full text;
+ * the ellipsis clamp is only applied once the collapse has finished so the text never jumps.
+ */
+function Abstract({ text, expanded, onOverflow }: { text: string; expanded: boolean; onOverflow: (v: boolean) => void }) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  const [clamped, setClamped] = useState(!expanded);
+  const first = useRef(true);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (first.current) {
+      first.current = false;
+      el.style.maxHeight = expanded ? "none" : `${CLAMP_PX}px`;
+      return;
+    }
+    if (expanded) {
+      setClamped(false);
+      // Unclamp first, then grow to the measured full height.
+      requestAnimationFrame(() => {
+        el.style.maxHeight = `${el.scrollHeight}px`;
+      });
+      const t = window.setTimeout(() => { el.style.maxHeight = "none"; }, 240);
+      return () => window.clearTimeout(t);
+    }
+    el.style.maxHeight = `${el.scrollHeight}px`;
+    void el.offsetHeight; // commit the start height so the collapse transitions
+    el.style.maxHeight = `${CLAMP_PX}px`;
+    const t = window.setTimeout(() => setClamped(true), 240);
+    return () => window.clearTimeout(t);
+  }, [expanded]);
+
+  // Only offer "More" when the abstract really is longer than two lines.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const check = () => { if (!expanded) onOverflow(el.scrollHeight > CLAMP_PX + 2); };
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expanded, onOverflow, text]);
+
+  return (
+    <p
+      ref={ref}
+      className={cn(
+        "mt-1.5 overflow-hidden text-[13px] leading-5 text-fg-muted transition-[max-height] duration-200 ease-[var(--ease-out)]",
+        clamped && !expanded && "line-clamp-2",
+      )}
+    >
+      {text}
+    </p>
+  );
+}
+
+function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: () => Promise<void> }) {
   const [saving, setSaving] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(`arXiv:${p.id}`);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1400);
     } catch { /* clipboard unavailable */ }
   };
   const summary = p.summary.replace(/\s+/g, " ").trim();
-  const long = summary.length > 320;
-  const age = ageLabel(p.published);
+  const authors = authorsLine(p.authors) || "Unknown authors";
+  const title = p.title.replace(/\s+/g, " ");
   return (
-    <article className="group rounded-lg border border-border bg-surface px-4 py-3.5 transition-colors hover:border-fg-subtle/40">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <h3 className="text-[13.5px] font-semibold leading-snug text-fg">
-            <button type="button" className="text-left hover:text-accent focus-visible:text-accent" onClick={() => open(p.url)} title="Open the abstract page">
-              {p.title.replace(/\s+/g, " ")}
+    <article className={ROW}>
+      <div className="flex items-baseline gap-4">
+        <h3 className="min-w-0 flex-1">
+          <Tooltip content="Open the abstract page" align="start" className="max-w-full">
+            <button type="button" className={cn(TITLE, TITLE_LINK)} onClick={() => open(p.url)}>
+              {title}
             </button>
-          </h3>
-          <div className="mt-1 text-xs text-fg-muted">
-            <span title={p.authors.join(", ")}>{authorsLine(p.authors) || "Unknown authors"}</span>
-          </div>
-        </div>
-        <div className="flex shrink-0 flex-col items-end gap-1 pt-0.5">
-          <span className="tabular whitespace-nowrap text-[11px] text-fg-muted" title={p.published}>{p.published ? fmtDate(p.published) : ""}</span>
-          {age && <span className="rounded bg-accent/10 px-1.5 text-[10.5px] font-medium leading-4 text-accent">{age}</span>}
-        </div>
+          </Tooltip>
+        </h3>
+        {p.published && (
+          <time dateTime={p.published} className="tabular shrink-0 whitespace-nowrap text-[11px] text-fg-subtle" title={fullDate(p.published)}>
+            {dateLabel(p.published)}
+          </time>
+        )}
       </div>
-      <p className={`mt-2 text-xs leading-relaxed text-fg-muted ${expanded ? "" : "line-clamp-3"}`}>{summary}</p>
-      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+      <div className="mt-0.5 truncate text-xs text-fg-muted" title={p.authors.join(", ")}>{authors}</div>
+      {summary && <Abstract text={summary} expanded={expanded} onOverflow={setLong} />}
+      {(long || expanded) && (
         <button
           type="button"
-          onClick={copy}
-          title="Copy the arXiv id"
-          aria-label={`Copy arXiv id ${p.id}`}
-          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border px-2 font-mono text-[11px] text-fg-muted hover:bg-surface-2 hover:text-fg"
+          onClick={() => setExpanded((e) => !e)}
+          aria-expanded={expanded}
+          className={cn("-ml-1 mt-1 rounded-md px-1 text-xs text-fg-muted transition-colors duration-150 hover:text-fg", FOCUS_RING)}
         >
-          {copied ? <Check className="size-3 text-good" /> : <Copy className="size-3" />} arXiv:{p.id}
+          {expanded ? "Show less" : "Show more"}
         </button>
-        {long && (
-          <Button size="sm" variant="ghost" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
-            {expanded ? "Show less" : "Full abstract"}
-          </Button>
-        )}
+      )}
+
+      <div className="-ml-2 mt-2 flex h-7 items-center gap-1">
+        <Tooltip content={copied ? "Copied" : "Copy arXiv id"} align="start">
+          <button
+            type="button"
+            onClick={copy}
+            aria-label={`Copy arXiv id ${p.id}`}
+            className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
+          >
+            {copied ? <Check aria-hidden className="size-3.5 text-good" /> : <Copy aria-hidden className="size-3.5" />}
+            <span className="tabular font-mono">arXiv:{p.id}</span>
+          </button>
+        </Tooltip>
+        <span className="sr-only" role="status">{copied ? "arXiv id copied" : ""}</span>
         <div className="flex-1" />
-        {onSave && (
+        {onSave && saved && (
+          <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-muted" title="Already in this project's literature">
+            <BookmarkCheck aria-hidden className="size-3.5 text-good" /> Saved
+          </span>
+        )}
+        {onSave && !saved && (
           <Button
             size="sm"
             variant="ghost"
-            disabled={saved || saving}
             loading={saving}
             onClick={async () => { setSaving(true); try { await onSave(); } finally { setSaving(false); } }}
-            title={saved ? "Already in this project's literature" : "Save to this project's literature, where agents can see it"}
+            title="Save to this project's literature, where agents can see it"
+            className={IN_ROW_HOVER}
           >
-            {saved ? <BookmarkCheck className="size-3.5 text-good" /> : <Bookmark className="size-3.5" />} {saved ? "Saved" : "Save to project"}
+            {!saving && <Bookmark className="size-3.5" />} Save to project
           </Button>
         )}
-        <Button size="sm" variant="ghost" onClick={() => open(p.url)}><ExternalLink className="size-3.5" /> Abstract</Button>
-        {p.pdfUrl && <Button size="sm" variant="ghost" onClick={() => open(p.pdfUrl)}><FileText className="size-3.5" /> PDF</Button>}
-        <Button
-          size="sm"
-          onClick={() => askAgent(p)}
-          disabled={!canAsk}
-          title={canAsk ? "Open a chat with a prompt about this paper" : "Add a project first: chats belong to a project"}
-        >
-          <MessageSquarePlus className="size-3.5" /> Ask the agent
-        </Button>
+        {p.pdfUrl && (
+          <IconButton label="Open PDF" onClick={() => open(p.pdfUrl)} className={cn(IN_ROW_HOVER, REVEAL)}>
+            <FileText className="size-4" />
+          </IconButton>
+        )}
       </div>
     </article>
   );
 }
 
-function ResultSkeleton() {
+function SavedRow({ p, onDelete }: { p: SavedPaper; onDelete: () => Promise<boolean> }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const remove = async () => {
+    setBusy(true);
+    // On success the row unmounts; on failure the error shows above the list and the confirm stays open.
+    if (!(await onDelete())) setBusy(false);
+  };
+  const chat = useChats((s) => (p.chatId ? s.chats?.find((c) => c.id === p.chatId) : undefined));
+  const openChat = useApp((s) => s.openChat);
+  const meta = [p.year, p.source ? SOURCE[p.source.toLowerCase()] ?? p.source : null].filter(Boolean).join(" · ");
+  const linked = !!p.url && /^https?:/i.test(p.url);
   return (
-    <div className="space-y-3" aria-hidden>
-      {[0, 1, 2].map((i) => (
-        <div key={i} className="space-y-2 rounded-lg border border-border bg-surface px-4 py-3.5">
-          <Skeleton className="h-3.5 w-3/4" />
+    <article className={cn(ROW, confirm && "bg-surface-2")}>
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <h3 className="min-w-0">
+            {linked ? (
+              <button type="button" className={cn(TITLE, TITLE_LINK)} onClick={() => open(p.url)} title={p.url ?? undefined}>{p.title}</button>
+            ) : <span className={TITLE}>{p.title}</span>}
+          </h3>
+          <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-xs">
+            <span className="truncate text-fg-muted" title={p.authors.join(", ")}>{authorsLine(p.authors) || "Unknown authors"}</span>
+            {meta && <span className="tabular shrink-0 text-fg-subtle">· {meta}</span>}
+          </div>
+          {p.note && <p className="mt-1.5 text-[13px] leading-5 text-fg-muted">{p.note}</p>}
+          {p.chatId && (
+            <button
+              type="button"
+              disabled={!chat}
+              onClick={() => chat && openChat(chat.id)}
+              className={cn("-ml-1 mt-1.5 inline-flex h-6 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-fg-subtle transition-colors duration-150 enabled:hover:bg-surface-3 enabled:hover:text-fg", FOCUS_RING)}
+              title={chat ? "Open the chat that saved it" : "The chat was deleted"}
+            >
+              <MessageSquare aria-hidden className="size-3.5 shrink-0" />
+              <span className="truncate">Saved by the agent{chat ? ` in “${chat.title || "Untitled chat"}”` : ""}</span>
+            </button>
+          )}
+        </div>
+        {confirm ? (
+          <InlineConfirm
+            layout="row"
+            question="Remove this paper?"
+            verb="Remove paper"
+            busy={busy}
+            onConfirm={() => void remove()}
+            onCancel={() => setConfirm(false)}
+            returnFocus={() => triggerRef.current}
+            className="-mr-1 -mt-1"
+          />
+        ) : (
+          <IconButton
+            ref={triggerRef}
+            label={`Remove ${p.title}`}
+            tip="Remove paper…"
+            tipSide="bottom"
+            tipAlign="end"
+            tone="danger"
+            onClick={() => setConfirm(true)}
+            className={cn("-mr-1 -mt-1", REVEAL)}
+          >
+            <Trash2 className="size-4" />
+          </IconButton>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function RowSkeleton() {
+  return (
+    <div className="space-y-1" aria-hidden>
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="space-y-2 py-3">
+          <div className="flex gap-4">
+            <Skeleton className={cn("h-4", i % 2 ? "w-2/3" : "w-3/4")} />
+            <Skeleton className="ml-auto h-3 w-12" />
+          </div>
           <Skeleton className="h-3 w-1/3" />
           <Skeleton className="h-3 w-full" />
           <Skeleton className="h-3 w-5/6" />
@@ -156,49 +308,13 @@ function ResultSkeleton() {
   );
 }
 
-function SavedCard({ p, onDelete }: { p: SavedPaper; onDelete: () => void }) {
-  const chat = useChats((s) => (p.chatId ? s.chats?.find((c) => c.id === p.chatId) : undefined));
-  const openChat = useApp((s) => s.openChat);
-  const meta = [p.year, p.source].filter(Boolean).join(" · ");
-  return (
-    <article className="group rounded-lg border border-border bg-surface px-4 py-3">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <h3 className="text-[13.5px] font-semibold leading-snug text-fg">
-            {p.url && /^https?:/i.test(p.url) ? (
-              <button type="button" className="text-left hover:text-accent" onClick={() => open(p.url)} title={p.url}>{p.title}</button>
-            ) : p.title}
-          </h3>
-          <div className="mt-1 text-xs text-fg-muted">
-            <span title={p.authors.join(", ")}>{authorsLine(p.authors) || "Unknown authors"}</span>
-            {meta && <span className="text-fg-subtle"> · {meta}</span>}
-          </div>
-          {p.note && <p className="mt-1.5 text-xs leading-relaxed text-fg-muted">{p.note}</p>}
-          {p.chatId && (
-            <button
-              type="button"
-              disabled={!chat}
-              onClick={() => chat && openChat(chat.id)}
-              className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-fg-subtle enabled:hover:text-fg"
-              title={chat ? "Open the chat that saved it" : "The chat was deleted"}
-            >
-              <MessageSquare className="size-3" /> Saved by the agent{chat ? ` in “${chat.title || "Untitled chat"}”` : ""}
-            </button>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={onDelete}
-          aria-label={`Remove ${p.title}`}
-          title="Remove from this project"
-          className="rounded p-1 text-fg-subtle opacity-0 hover:bg-surface-2 hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
-        >
-          <Trash2 className="size-3.5" />
-        </button>
-      </div>
-    </article>
-  );
+function List({ children }: { children: ReactNode }) {
+  return <div className="space-y-1">{children}</div>;
 }
+
+// ---------- page ----------
+
+type Tab = "saved" | "search";
 
 export default function Literature() {
   const [q, setQ] = useState("");
@@ -207,9 +323,8 @@ export default function Literature() {
   const [error, setError] = useState<string | null>(null);
   const [lastQuery, setLastQuery] = useState("");
   const [recent, setRecent] = useState<string[]>(readRecent);
-  const canAsk = useApp((s) => !!s.projectId);
   const projectId = useApp((s) => (s.projectOpen ? s.projectId : null));
-  const [tab, setTab] = useState<"saved" | "search">(projectId ? "saved" : "search");
+  const [tab, setTab] = useState<Tab>(projectId ? "saved" : "search");
   const [saved, setSaved] = useState<SavedPaper[] | null>(null);
   const [savedError, setSavedError] = useState<string | null>(null);
   const seq = useRef(0);
@@ -241,8 +356,15 @@ export default function Literature() {
     }
   };
   const removePaper = async (id: string) => {
-    try { await api.deleteProjectPaper(id); setSaved((l) => (l ?? []).filter((x) => x.id !== id)); }
-    catch (e) { setSavedError(`Could not remove the paper: ${errText(e)}`); }
+    try {
+      await api.deleteProjectPaper(id);
+      setSaved((l) => (l ?? []).filter((x) => x.id !== id));
+      setSavedError(null);
+      return true;
+    } catch (e) {
+      setSavedError(`Could not remove the paper: ${errText(e)}`);
+      return false;
+    }
   };
 
   const search = async (override?: string) => {
@@ -263,132 +385,136 @@ export default function Literature() {
       writeRecent(next);
     } catch (e) {
       if (my !== seq.current) return;
-      setError(`Search failed: ${errText(e)}. Check your internet connection and try again; arXiv can be slow to respond.`);
+      setError(`Search failed: ${errText(e).replace(/\.$/, "")}. Check your connection and try again.`);
     } finally {
       if (my === seq.current) setLoading(false);
     }
   };
 
+  const showSaved = !!projectId && tab === "saved";
+
+  const tabIds = useId();
+  const selectTab = (t: Tab) => { setTab(t); if (t === "saved") void loadSaved(); };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PageHeader
+        width={760}
         title="Literature"
-        subtitle={projectId
-          ? "Papers saved to this project, by you or by an agent, plus arXiv search. Agents see the saved list in every chat."
-          : "Search arXiv by keywords, title or id. Agents can search papers on their own too: just ask in a chat."}
+        subtitle={projectId ? "Agents see the saved papers in every chat of this project." : undefined}
       />
-      <div className="border-b border-border px-6 py-3">
-        <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void search(); }}>
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-fg-subtle" />
+      <div className="mx-auto w-full max-w-[760px] shrink-0">
+        <div className="px-8">
+          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void search(); }}>
             <Input
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="e.g. mixture of experts routing, or 2401.04088"
-              className="pl-8"
+              leading={<Search />}
+              wrapperClassName="flex-1"
+              placeholder="Search arXiv by keywords, title or id"
               autoFocus
               aria-label="Search arXiv"
+              spellCheck={false}
             />
-          </div>
-          <Button type="submit" variant="primary" loading={loading} disabled={!q.trim()}>Search</Button>
-        </form>
-        {recent.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="text-fg-subtle">Recent</span>
-            {recent.map((r) => (
-              <button
-                key={r}
-                type="button"
-                onClick={() => void search(r)}
-                className="max-w-[16rem] truncate rounded-full border border-border px-2 py-0.5 text-fg-muted hover:bg-surface-2 hover:text-fg"
-              >
-                {r}
-              </button>
-            ))}
-            <button
-              type="button"
-              aria-label="Clear recent searches"
-              title="Clear recent searches"
-              onClick={() => { setRecent([]); writeRecent([]); }}
-              className="rounded p-0.5 text-fg-subtle hover:text-fg"
-            >
-              <X className="size-3" />
-            </button>
-          </div>
+            <Button type="submit" variant="primary" loading={loading} disabled={!q.trim()}>Search</Button>
+          </form>
+
+          {recent.length > 0 && (
+            <div className="mt-2 flex flex-wrap items-center gap-1">
+              <span className="mr-1 text-xs text-fg-subtle">Recent</span>
+              {recent.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => void search(r)}
+                  title={r}
+                  className={cn("lf-row h-6 max-w-[16rem] truncate rounded-md bg-surface-2 px-2 text-xs text-fg-muted hover:bg-surface-3 hover:text-fg", FOCUS_RING)}
+                >
+                  {r}
+                </button>
+              ))}
+              <IconButton size="sm" label="Clear recent searches" onClick={() => { setRecent([]); writeRecent([]); }}>
+                <X />
+              </IconButton>
+            </div>
+          )}
+        </div>
+
+        {projectId && (
+          <UnderlineTabs<Tab>
+            className="mt-6 px-8"
+            label="Literature"
+            idBase={tabIds}
+            value={tab}
+            onChange={selectTab}
+            items={[
+              { id: "saved", label: "Saved", count: saved ? saved.length : null },
+              { id: "search", label: "Search results" },
+            ]}
+          />
         )}
       </div>
-      {projectId && (
-        <div className="flex gap-1 border-b border-border px-6" role="tablist" aria-label="Literature">
-          {(["saved", "search"] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              onClick={() => { setTab(t); if (t === "saved") void loadSaved(); }}
-              className={`-mb-px border-b-2 px-2.5 py-2 text-xs font-medium ${tab === t ? "border-accent text-fg" : "border-transparent text-fg-muted hover:text-fg"}`}
-            >
-              {t === "saved" ? `Saved${saved ? ` (${saved.length})` : ""}` : "Search results"}
-            </button>
-          ))}
-        </div>
-      )}
-      {projectId && tab === "saved" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-16 pt-4">
-          <div className="mx-auto max-w-3xl space-y-3">
-            <ErrorNote error={savedError} />
-            {!saved && <ResultSkeleton />}
-            {saved && saved.length === 0 && (
-              <Empty icon={<Bookmark className="size-8" />} title="No saved papers yet">
-                Search above and press <b className="text-fg">Save to project</b>, or ask an agent to find and save related work.
-                Saved papers are listed for the agent in every chat of this project.
-              </Empty>
-            )}
-            {saved?.map((p) => <SavedCard key={p.id} p={p} onDelete={() => void removePaper(p.id)} />)}
-          </div>
-        </div>
-      ) : (
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-16 pt-4">
-        <div className="mx-auto max-w-3xl space-y-3">
-          <ErrorNote error={error} />
-          {loading && !results && (
-            <>
-              <div className="flex items-center gap-2 text-xs text-fg-muted" role="status">
-                <Loader2 className="size-3.5 animate-spin" /> Searching arXiv…
-              </div>
-              <ResultSkeleton />
-            </>
-          )}
-          {!loading && !results && !error && (
-            <Empty icon={<BookOpen className="size-8" />} title="Find related work">
-              Search by keywords, a title or an arXiv id. Each result links to its abstract and PDF, and
-              <b className="text-fg"> Ask the agent</b> opens a chat with a prompt about the paper.
-            </Empty>
-          )}
-          {results && results.length === 0 && !loading && (
-            <Empty icon={<Search className="size-8" />} title={`No papers found for “${lastQuery}”`}>
-              Try fewer or broader keywords, or search an exact arXiv id.
-            </Empty>
-          )}
-          {results && results.length > 0 && (
-            <>
-              <div className="text-xs text-fg-subtle">
-                {results.length} result{results.length === 1 ? "" : "s"} for “{lastQuery}”{loading && " · updating…"}
-              </div>
-              {results.map((p) => (
-                <PaperCard
-                  key={p.id}
-                  p={p}
-                  canAsk={canAsk}
-                  saved={projectId ? isSaved(p, saved ?? []) : undefined}
-                  onSave={projectId ? () => savePaper(p) : undefined}
-                />
-              ))}
-            </>
+
+      <div className="sr-only" role="status" aria-live="polite">
+        {loading ? "Searching arXiv…" : results && !showSaved ? `${results.length} result${results.length === 1 ? "" : "s"} for ${lastQuery}` : ""}
+      </div>
+      <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
+        <div
+          key={showSaved ? "saved" : "search"}
+          {...(projectId ? underlineTabPanelProps(tabIds, tab) : {})}
+          className={cn("mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-16 focus:outline-none", projectId ? "pt-4" : "pt-6")}
+        >
+          {showSaved ? (
+            <div className="space-y-3">
+              <ErrorNote error={savedError} />
+              {!saved && <RowSkeleton />}
+              {saved && saved.length === 0 && (
+                <EmptyState title="No saved papers">
+                  Save papers from a search, or ask the agent to find and save related work.
+                </EmptyState>
+              )}
+              {saved && saved.length > 0 && (
+                <List>{saved.map((p) => <SavedRow key={p.id} p={p} onDelete={() => removePaper(p.id)} />)}</List>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <ErrorNote error={error} />
+              {loading && !results && <RowSkeleton />}
+              {!loading && !results && !error && (
+                <EmptyState title="Find related work">
+                  Search by keywords, a title or an arXiv id.
+                </EmptyState>
+              )}
+              {results && results.length === 0 && !loading && (
+                <EmptyState title={`No papers match “${lastQuery}”`}>
+                  Try broader keywords, or search an exact arXiv id.
+                </EmptyState>
+              )}
+              {results && results.length > 0 && (
+                <>
+                  <div className="text-xs text-fg-subtle">
+                    <span className="tabular">{results.length}</span> result{results.length === 1 ? "" : "s"} for “{lastQuery}”
+                    {loading && <span> · Updating…</span>}
+                  </div>
+                  <div className={cn("transition-opacity duration-150", loading && "opacity-60")}>
+                    <List>
+                      {results.map((p) => (
+                        <PaperRow
+                          key={p.id}
+                          p={p}
+                          saved={projectId ? isSaved(p, saved ?? []) : undefined}
+                          onSave={projectId ? () => savePaper(p) : undefined}
+                        />
+                      ))}
+                    </List>
+                  </div>
+                </>
+              )}
+            </div>
           )}
         </div>
       </div>
-      )}
     </div>
   );
 }

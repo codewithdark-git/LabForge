@@ -1,15 +1,16 @@
 // Skills (SKILL.md playbooks the agent can load with use_skill) and sub-agents (helpers the agent
 // can hand a self-contained task to with the delegate tool). Global page; when a project is
 // selected its project-scoped skills are listed too and new skills can be saved to it.
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
-import clsx from "clsx";
-import { Bot, Download, Pencil, Plus, Puzzle, ShieldAlert, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { Download, Eye, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { api, errText, SUB_AGENT_TOOLS, type AgentDef, type Skill } from "../lib/api";
 import { useApp } from "../lib/store";
 import {
-  Badge, Button, EmptyState, ErrorNote, Field, Input, PageHeader, Panel, Select, Skeleton, Tabs, Textarea, Toggle,
+  Button, EmptyState, ErrorNote, Field, IconButton, Input, Kbd, Notice, PageHeader, SectionHeader, Select, Skeleton, Textarea, Toggle,
+  UnderlineTabs, cn, underlineTabPanelProps, FOCUS_RING, REVEAL,
 } from "../components/ui";
-import { Modal } from "../components/ProjectDialog";
+import { Modal } from "../components/dialog";
+import { InlineConfirm, RowsSkeleton } from "../components/setup/common";
 
 type Tab = "skills" | "agents";
 type Scope = Skill["scope"];
@@ -26,22 +27,53 @@ Steps...
 
 const AGENT_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+const TABS: { id: Tab; label: string }[] = [{ id: "skills", label: "Skills" }, { id: "agents", label: "Sub-agents" }];
+const TAB_ID = "lf-skills";
+
 export default function SkillsPage() {
   const [tab, setTab] = useState<Tab>("skills");
+  // Each tab owns its "new" action; the header button asks the active tab to open its editor.
+  const [newSignal, setNewSignal] = useState(0);
+  const [installSignal, setInstallSignal] = useState(0);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PageHeader
         title="Skills"
-        subtitle="Playbooks and helpers the agent can reach for when a task calls for them"
-        actions={<Tabs<Tab> value={tab} onChange={setTab} items={[{ id: "skills", label: "Skills" }, { id: "agents", label: "Sub-agents" }]} />}
+        width={1040}
+        actions={
+          tab === "skills" ? (
+            <>
+              <Button onClick={() => setInstallSignal((n) => n + 1)}><Download className="size-3.5" /> Install from GitHub</Button>
+              <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> New skill</Button>
+            </>
+          ) : (
+            <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> New sub-agent</Button>
+          )
+        }
       />
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-4xl space-y-5 px-6 pb-16 pt-6">
-          {tab === "skills" ? <SkillsTab /> : <AgentsTab />}
+      <div className="mx-auto w-full max-w-[1040px] shrink-0 px-8">
+        <UnderlineTabs
+          value={tab}
+          onChange={(t) => { setTab(t); setNewSignal(0); setInstallSignal(0); }}
+          items={TABS}
+          label="Skills and sub-agents"
+          idBase={TAB_ID}
+        />
+      </div>
+      <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
+        <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] animate-lf-fade space-y-4 px-8 pb-16 pt-5 focus:outline-none">
+          {tab === "skills"
+            ? <SkillsTab newSignal={newSignal} installSignal={installSignal} />
+            : <AgentsTab newSignal={newSignal} />}
         </div>
       </div>
     </div>
   );
+}
+
+/** Calls `fn` each time `signal` goes up (header buttons open the active tab's dialogs). */
+function useSignal(signal: number, fn: () => void) {
+  useEffect(() => { if (signal > 0) fn(); }, [signal]);
 }
 
 // ---------- skills ----------
@@ -50,7 +82,7 @@ type SkillEditor =
   | { mode: "new" }
   | { mode: "edit"; skill: Skill };
 
-function SkillsTab() {
+function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSignal: number }) {
   const projectId = useApp((s) => s.projectId);
   const projectName = useApp((s) => s.projects.find((p) => p.id === s.projectId)?.name ?? null);
   const [skills, setSkills] = useState<Skill[] | null>(null);
@@ -73,49 +105,49 @@ function SkillsTab() {
     () => [...(skills ?? [])].sort((a, b) => (a.scope === b.scope ? 0 : a.scope === "project" ? -1 : 1) || a.name.localeCompare(b.name)),
     [skills],
   );
+  useSignal(newSignal, () => setEditor({ mode: "new" }));
+  useSignal(installSignal, () => setInstalling(true));
+  const groups = [
+    { id: "project", title: projectName ? `This project (${projectName})` : "This project", items: sorted.filter((s) => s.scope === "project") },
+    { id: "global", title: "Global", items: sorted.filter((s) => s.scope !== "project") },
+  ].filter((g) => g.items.length > 0);
 
   return (
     <>
-      <div className="flex flex-wrap items-start gap-4">
-        <p className="min-w-0 flex-1 text-xs leading-relaxed text-fg-muted">
-          A skill is a <code className="font-mono text-fg">SKILL.md</code> playbook in the Agent Skills format: YAML front matter with a
-          {" "}<code className="font-mono text-fg">name</code> and <code className="font-mono text-fg">description</code>, then Markdown instructions.
-          Only the name and description go into the agent's prompt; it loads the full skill with <code className="font-mono text-fg">use_skill</code> when
-          it is relevant. LabForge never runs a skill's scripts by itself.
-        </p>
-        <div className="flex shrink-0 gap-2">
-          <Button onClick={() => setInstalling(true)}><Download className="size-4" /> Install from GitHub</Button>
-          <Button variant="primary" onClick={() => setEditor({ mode: "new" })}><Plus className="size-4" /> New skill</Button>
-        </div>
-      </div>
+      <p className="max-w-[760px] text-xs leading-relaxed text-fg-muted">
+        Playbooks the agent loads with <code className="font-mono text-fg">use_skill</code> when they fit. LabForge never runs their scripts.
+      </p>
 
       <ErrorNote error={error} />
 
-      <Panel>
-        {skills == null ? (
-          <div className="space-y-3 p-4"><Skeleton className="h-4 w-1/3" /><Skeleton className="h-3 w-2/3" /><Skeleton className="h-4 w-1/4" /><Skeleton className="h-3 w-1/2" /></div>
-        ) : sorted.length === 0 ? (
-          <EmptyState
-            icon={<Puzzle className="size-5" />}
-            title="No skills yet"
-            action={<Button variant="primary" size="sm" onClick={() => setEditor({ mode: "new" })}><Plus className="size-3.5" /> New skill</Button>}
-          >
-            Write a playbook for something you do often (a training recipe, an evaluation checklist), or install one from GitHub.
-          </EmptyState>
-        ) : (
-          <ul className="divide-y divide-border">
-            {sorted.map((s) => (
-              <SkillRow
-                key={s.path}
-                skill={s}
-                onEdit={() => setEditor({ mode: "edit", skill: s })}
-                onChanged={() => void load()}
-                onToggled={(enabled) => setSkills((list) => list?.map((x) => (x.path === s.path ? { ...x, enabled } : x)) ?? list)}
-              />
-            ))}
-          </ul>
-        )}
-      </Panel>
+      {skills == null ? (
+        <RowsSkeleton rows={4} variant="list" />
+      ) : sorted.length === 0 ? (
+        <EmptyState title="No skills yet">
+          Write a playbook for something you do often, like a training recipe or an evaluation checklist, or install one from GitHub.
+        </EmptyState>
+      ) : (
+        <div className="space-y-6">
+          {groups.map((g) => (
+            <section key={g.id}>
+              {groups.length > 1 || g.id === "project" ? (
+                <SectionHeader title={<>{g.title}<span className="tabular font-normal">{g.items.length}</span></>} />
+              ) : null}
+              <ul className="-mx-3">
+                {g.items.map((s) => (
+                  <SkillRow
+                    key={s.path}
+                    skill={s}
+                    onEdit={() => setEditor({ mode: "edit", skill: s })}
+                    onChanged={() => void load()}
+                    onToggled={(enabled) => setSkills((list) => list?.map((x) => (x.path === s.path ? { ...x, enabled } : x)) ?? list)}
+                  />
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+      )}
 
       {editor && (
         <SkillEditorModal
@@ -144,6 +176,7 @@ function SkillRow({
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
 
   const toggle = async (enabled: boolean) => {
     setError(null);
@@ -168,37 +201,46 @@ function SkillRow({
   };
 
   return (
-    <li className="px-4 py-3">
-      <div className="flex items-start gap-3">
-        <div className={clsx("min-w-0 flex-1", !skill.enabled && "opacity-60")}>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-mono text-[13px] font-semibold text-fg">{skill.name}</span>
-            <Badge tone={skill.scope === "project" ? "info" : "neutral"}>{skill.scope === "project" ? "Project" : "Global"}</Badge>
-            {skill.bundled && <Badge>Bundled</Badge>}
+    <li>
+      <div className="group lf-row flex min-h-11 items-center gap-4 rounded-lg px-3 py-1.5 hover:bg-surface-2">
+        <button
+          type="button"
+          onClick={onEdit}
+          className={cn(`min-w-0 flex-1 rounded-md text-left transition-opacity duration-150 ${FOCUS_RING}`, !skill.enabled && "opacity-55")}
+        >
+          <span className="block truncate font-mono text-[13px] font-medium leading-5 text-fg" title={skill.path}>{skill.name}</span>
+          <span className="block truncate text-xs leading-4 text-fg-muted" title={skill.description || undefined}>
+            {skill.description || <span className="text-fg-subtle">No description</span>}
+          </span>
+        </button>
+        {confirm ? (
+          <InlineConfirm
+            className="max-w-[60%] shrink-0"
+            question={`Delete “${skill.name}” and its folder?`}
+            verb="Delete skill"
+            busy={busy}
+            onConfirm={() => void remove()}
+            onCancel={() => setConfirm(false)}
+            returnFocus={() => deleteRef.current}
+          />
+        ) : (
+          <div className="flex shrink-0 items-center gap-3">
+            {skill.bundled && <span className="text-xs text-fg-subtle">Built-in</span>}
+            <div className={cn("flex items-center gap-0.5 transition-opacity duration-150", REVEAL)}>
+              <IconButton label={`${skill.bundled ? "View" : "Edit"} skill ${skill.name}`} tip={skill.bundled ? "View" : "Edit"} onClick={onEdit} tabIndex={-1}>
+                {skill.bundled ? <Eye className="size-4" /> : <Pencil className="size-4" />}
+              </IconButton>
+              {!skill.bundled && (
+                <IconButton ref={deleteRef} label={`Delete skill ${skill.name}`} tip="Delete" tone="danger" onClick={() => setConfirm(true)}>
+                  <Trash2 className="size-4" />
+                </IconButton>
+              )}
+            </div>
+            <Toggle checked={skill.enabled} onChange={(v) => void toggle(v)} label={`Skill ${skill.name}`} />
           </div>
-          <p className="mt-1 text-xs leading-relaxed text-fg-muted">{skill.description || <span className="text-fg-subtle">No description.</span>}</p>
-          <p className="mt-1 truncate font-mono text-[10.5px] text-fg-subtle" title={skill.path}>{skill.path}</p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <Toggle checked={skill.enabled} onChange={(v) => void toggle(v)} label={`${skill.enabled ? "Disable" : "Enable"} skill ${skill.name}`} />
-          <Button size="sm" variant="ghost" onClick={onEdit} aria-label={`${skill.bundled ? "View" : "Edit"} skill ${skill.name}`} className="ml-2">
-            <Pencil className="size-3.5" /> {skill.bundled ? "View" : "Edit"}
-          </Button>
-          {!skill.bundled && !confirm && (
-            <Button size="sm" variant="ghost" onClick={() => setConfirm(true)} aria-label={`Delete skill ${skill.name}`} className="hover:text-danger">
-              <Trash2 className="size-3.5" />
-            </Button>
-          )}
-        </div>
+        )}
       </div>
-      {confirm && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs">
-          <span className="flex-1 text-fg">Delete “{skill.name}”? Its folder is removed from disk.</span>
-          <Button size="sm" variant="danger" loading={busy} onClick={() => void remove()}>Delete</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(false)} autoFocus>Keep it</Button>
-        </div>
-      )}
-      {error && <div className="mt-2"><ErrorNote error={error} /></div>}
+      {error && <div className="px-3 pb-2"><ErrorNote error={error} /></div>}
     </li>
   );
 }
@@ -257,13 +299,13 @@ function SkillEditorModal({
     <Modal
       title={readOnly ? `Skill: ${editing?.name}` : editing ? `Edit ${editing.name}` : "New skill"}
       onClose={onClose}
-      width="max-w-3xl"
+      size="wide"
       footer={
         <>
-          <span className="min-w-0 flex-1 text-[11px] text-fg-subtle">
-            {readOnly ? "Bundled with LabForge; read-only." : content != null && !hasFrontMatter ? (
+          <span className="min-w-0 flex-1 text-xs text-fg-subtle">
+            {readOnly ? "Built into LabForge, read-only." : content != null && !hasFrontMatter ? (
               <span className="text-warn">Start with front matter that has a name and a description.</span>
-            ) : "Ctrl+S to save."}
+            ) : <>Press <Kbd>Ctrl</Kbd> <Kbd>S</Kbd> to save</>}
           </span>
           <Button variant="ghost" onClick={onClose} disabled={saving}>{readOnly ? "Close" : "Cancel"}</Button>
           {!readOnly && (
@@ -295,7 +337,7 @@ function SkillEditorModal({
               autoFocus={!readOnly}
             />
           )}
-          <p className="text-[11px] text-fg-subtle">
+          <p className="text-xs text-fg-subtle">
             The <code className="font-mono">name</code> is lowercase with dashes; the <code className="font-mono">description</code> says what the skill does
             and when to use it, because that is all the agent sees until it loads the skill.
           </p>
@@ -337,7 +379,6 @@ function InstallModal({
       onClose={onClose}
       footer={
         <>
-          <span className="flex-1" />
           <Button variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
           <Button variant="primary" type="submit" form={`${ids}-form`} loading={busy} disabled={!looksValid}>Install</Button>
         </>
@@ -355,12 +396,11 @@ function InstallModal({
             aria-invalid={!!trimmed && !looksValid}
           />
         </Field>
-        {trimmed && !looksValid && <p className="text-[11px] text-danger">Enter a https://github.com/… link.</p>}
+        {trimmed && !looksValid && <p className="-mt-2 animate-lf-fade text-xs text-danger">Enter a https://github.com/… link.</p>}
         <ScopeField value={scope} onChange={setScope} projectId={projectId} projectName={projectName} />
-        <div className="flex items-start gap-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-xs leading-relaxed text-fg">
-          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-warn" aria-hidden />
-          <span>A skill is a set of instructions the agent will follow. Install skills only from sources you trust, and read them first.</span>
-        </div>
+        <Notice tone="warn" icon={<ShieldAlert />}>
+          A skill is a set of instructions the agent will follow. Install skills only from sources you trust, and read them first.
+        </Notice>
         <ErrorNote error={error} />
       </form>
     </Modal>
@@ -371,7 +411,7 @@ function InstallModal({
 
 type AgentEditor = { mode: "new" } | { mode: "edit"; def: AgentDef };
 
-function AgentsTab() {
+function AgentsTab({ newSignal }: { newSignal: number }) {
   const [defs, setDefs] = useState<AgentDef[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editor, setEditor] = useState<AgentEditor | null>(null);
@@ -391,39 +431,29 @@ function AgentsTab() {
     () => [...(defs ?? [])].sort((a, b) => Number(b.builtin) - Number(a.builtin) || a.name.localeCompare(b.name)),
     [defs],
   );
+  useSignal(newSignal, () => setEditor({ mode: "new" }));
 
   return (
     <>
-      <div className="flex flex-wrap items-start gap-4">
-        <p className="min-w-0 flex-1 text-xs leading-relaxed text-fg-muted">
-          With the <code className="font-mono text-fg">delegate</code> tool the agent can hand a self-contained task to a sub-agent. The sub-agent
-          gets its own context and read-only tools, and reports back a summary. Built-in sub-agents are
-          {" "}<span className="font-mono text-fg">researcher</span>, <span className="font-mono text-fg">explorer</span> and <span className="font-mono text-fg">reviewer</span>.
-        </p>
-        <Button variant="primary" onClick={() => setEditor({ mode: "new" })} className="shrink-0"><Plus className="size-4" /> New sub-agent</Button>
-      </div>
+      <p className="max-w-[760px] text-xs leading-relaxed text-fg-muted">
+        Helpers the agent hands a self-contained task to with <code className="font-mono text-fg">delegate</code>.
+      </p>
 
       <ErrorNote error={error} />
 
-      <Panel>
-        {defs == null ? (
-          <div className="space-y-3 p-4"><Skeleton className="h-4 w-1/3" /><Skeleton className="h-3 w-2/3" /><Skeleton className="h-4 w-1/4" /></div>
-        ) : sorted.length === 0 ? (
-          <EmptyState
-            icon={<Bot className="size-5" />}
-            title="No sub-agents"
-            action={<Button variant="primary" size="sm" onClick={() => setEditor({ mode: "new" })}><Plus className="size-3.5" /> New sub-agent</Button>}
-          >
-            Create a focused helper, for example one that only audits data loaders.
-          </EmptyState>
-        ) : (
-          <ul className="divide-y divide-border">
-            {sorted.map((d) => (
-              <AgentRow key={d.name} def={d} onEdit={() => setEditor({ mode: "edit", def: d })} onChanged={() => void load()} />
-            ))}
-          </ul>
-        )}
-      </Panel>
+      {defs == null ? (
+        <RowsSkeleton rows={3} variant="list" />
+      ) : sorted.length === 0 ? (
+        <EmptyState title="No sub-agents yet">
+          Create a focused helper, for example one that only audits data loaders.
+        </EmptyState>
+      ) : (
+        <ul className="-mx-3">
+          {sorted.map((d) => (
+            <AgentRow key={d.name} def={d} onEdit={() => setEditor({ mode: "edit", def: d })} onChanged={() => void load()} />
+          ))}
+        </ul>
+      )}
 
       {editor && (
         <AgentEditorModal
@@ -441,6 +471,7 @@ function AgentRow({ def, onEdit, onChanged }: { def: AgentDef; onEdit: () => voi
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
   const remove = async () => {
     setBusy(true);
     setError(null);
@@ -452,42 +483,54 @@ function AgentRow({ def, onEdit, onChanged }: { def: AgentDef; onEdit: () => voi
       setBusy(false);
     }
   };
+  const tools = def.tools.join(", ");
   return (
-    <li className="px-4 py-3">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-mono text-[13px] font-semibold text-fg">{def.name}</span>
-            {def.builtin && <Badge tone="info">Built-in</Badge>}
-          </div>
-          <p className="mt-1 text-xs leading-relaxed text-fg-muted">{def.description || <span className="text-fg-subtle">No description.</span>}</p>
-          {def.tools.length > 0 && (
-            <ul className="mt-2 flex flex-wrap gap-1" aria-label="Tools">
-              {def.tools.map((t) => (
-                <li key={t} className="rounded border border-border bg-surface-2 px-1.5 py-px font-mono text-[10.5px] text-fg-muted">{t}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-        {!def.builtin && (
-          <div className="flex shrink-0 items-center gap-1">
-            <Button size="sm" variant="ghost" onClick={onEdit} aria-label={`Edit sub-agent ${def.name}`}><Pencil className="size-3.5" /> Edit</Button>
-            {!confirm && (
-              <Button size="sm" variant="ghost" onClick={() => setConfirm(true)} aria-label={`Delete sub-agent ${def.name}`} className="hover:text-danger">
-                <Trash2 className="size-3.5" />
-              </Button>
+    <li>
+      <div className="group lf-row flex min-h-11 items-center gap-4 rounded-lg px-3 py-1.5 hover:bg-surface-2">
+        <button
+          type="button"
+          onClick={onEdit}
+          className={`min-w-0 flex-1 rounded-md text-left ${FOCUS_RING}`}
+        >
+          <span className="flex min-w-0 items-baseline gap-2">
+            <span className="truncate font-mono text-[13px] font-medium leading-5 text-fg" title={def.name}>{def.name}</span>
+            {def.builtin && <span className="shrink-0 text-xs text-fg-subtle">Built-in</span>}
+          </span>
+          <span className="block truncate text-xs leading-4 text-fg-muted" title={def.description || undefined}>
+            {def.description || <span className="text-fg-subtle">No description</span>}
+          </span>
+        </button>
+        {confirm ? (
+          <InlineConfirm
+            className="max-w-[60%] shrink-0"
+            question={`Delete “${def.name}”?`}
+            verb="Delete sub-agent"
+            busy={busy}
+            onConfirm={() => void remove()}
+            onCancel={() => setConfirm(false)}
+            returnFocus={() => deleteRef.current}
+          />
+        ) : (
+          <div className="flex shrink-0 items-center gap-3">
+            {def.tools.length > 0 && (
+              <span className="max-w-[260px] truncate font-mono text-[11px] text-fg-subtle" title={`Tools: ${tools}`}>
+                <span className="sr-only">Tools: </span>{tools}
+              </span>
             )}
+            <div className={cn("flex items-center gap-0.5 transition-opacity duration-150", REVEAL)}>
+              <IconButton label={`${def.builtin ? "View" : "Edit"} sub-agent ${def.name}`} tip={def.builtin ? "View" : "Edit"} onClick={onEdit} tabIndex={-1}>
+                {def.builtin ? <Eye className="size-4" /> : <Pencil className="size-4" />}
+              </IconButton>
+              {!def.builtin && (
+                <IconButton ref={deleteRef} label={`Delete sub-agent ${def.name}`} tip="Delete" tone="danger" onClick={() => setConfirm(true)}>
+                  <Trash2 className="size-4" />
+                </IconButton>
+              )}
+            </div>
           </div>
         )}
       </div>
-      {confirm && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs">
-          <span className="flex-1 text-fg">Delete the sub-agent “{def.name}”?</span>
-          <Button size="sm" variant="danger" loading={busy} onClick={() => void remove()}>Delete</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(false)} autoFocus>Keep it</Button>
-        </div>
-      )}
-      {error && <div className="mt-2"><ErrorNote error={error} /></div>}
+      {error && <div className="px-3 pb-2"><ErrorNote error={error} /></div>}
     </li>
   );
 }
@@ -496,12 +539,15 @@ function AgentEditorModal({
   editor, existing, onClose, onSaved,
 }: { editor: AgentEditor; existing: string[]; onClose: () => void; onSaved: () => void }) {
   const def = editor.mode === "edit" ? editor.def : null;
+  const readOnly = !!def?.builtin;
   const [name, setName] = useState(def?.name ?? "");
   const [description, setDescription] = useState(def?.description ?? "");
   const [tools, setTools] = useState<string[]>(def?.tools ?? ["list_files", "read_file"]);
   const [prompt, setPrompt] = useState(def?.prompt ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Missing fields show as a quiet hint until the user tries to save, then in red.
+  const [tried, setTried] = useState(false);
   const ids = useId();
 
   const n = name.trim();
@@ -520,7 +566,8 @@ function AgentEditorModal({
 
   const save = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (problem || saving) return;
+    setTried(true);
+    if (problem || saving || readOnly) return;
     setSaving(true);
     setError(null);
     try {
@@ -534,19 +581,27 @@ function AgentEditorModal({
 
   return (
     <Modal
-      title={def ? `Edit ${def.name}` : "New sub-agent"}
+      title={readOnly ? `Sub-agent: ${def?.name}` : def ? `Edit ${def.name}` : "New sub-agent"}
       onClose={onClose}
-      width="max-w-2xl"
+      size="wide"
       footer={
         <>
-          <span className="min-w-0 flex-1 text-[11px] text-danger">{(n || description || prompt) ? problem : null}</span>
-          <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
-          <Button variant="primary" type="submit" form={`${ids}-form`} loading={saving} disabled={!!problem}>Save sub-agent</Button>
+          {readOnly ? (
+            <span className="min-w-0 flex-1 text-xs text-fg-subtle">Built into LabForge, read-only.</span>
+          ) : (
+            <span role={tried && problem ? "alert" : undefined} className={cn("min-w-0 flex-1 text-xs", tried ? "text-danger" : "text-fg-subtle")}>
+              {tried || n || description || prompt ? problem : null}
+            </span>
+          )}
+          <Button variant="ghost" onClick={onClose} disabled={saving}>{readOnly ? "Close" : "Cancel"}</Button>
+          {!readOnly && (
+            <Button variant="primary" type="submit" form={`${ids}-form`} loading={saving}>Save sub-agent</Button>
+          )}
         </>
       }
     >
       <form id={`${ids}-form`} onSubmit={save} className="space-y-4">
-        <Field label="Name" hint={def ? "The name cannot be changed; create a new sub-agent instead." : "Lowercase with dashes. The agent calls it by this name."}>
+        <Field label="Name" hint={readOnly ? undefined : def ? "The name cannot be changed; create a new sub-agent instead." : "Lowercase with dashes. The agent calls it by this name."}>
           <Input
             value={name}
             onChange={(e) => setName(e.target.value.toLowerCase().replace(/\s+/g, "-"))}
@@ -559,34 +614,36 @@ function AgentEditorModal({
           />
         </Field>
         <Field label="Description" hint="When the main agent should delegate to it.">
-          <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Audits data loading code for leakage and shuffling bugs." autoFocus={!!def} />
+          <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Audits data loading code for leakage and shuffling bugs." autoFocus={!!def && !readOnly} readOnly={readOnly}  />
         </Field>
         <fieldset className="space-y-1.5">
           <legend className="text-xs font-medium text-fg-muted">Tools</legend>
-          <div className="grid gap-1.5 sm:grid-cols-3">
+          <div className="-mx-2 grid gap-x-2 sm:grid-cols-3">
             {toolOptions.map((t) => {
               const on = tools.includes(t);
               return (
                 <label
                   key={t}
-                  className={clsx(
-                    "flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition-colors focus-within:ring-2 focus-within:ring-accent/45",
-                    on ? "border-accent/50 bg-accent/10 text-fg" : "border-border text-fg-muted hover:bg-surface-2",
+                  className={cn(
+                    "lf-row flex h-7 items-center gap-2 rounded-lg px-2 font-mono text-xs hover:bg-surface-2 focus-within:ring-2 focus-within:ring-accent/45",
+                    on ? "text-fg" : "text-fg-muted",
+                    readOnly ? "cursor-default" : "cursor-pointer",
                   )}
                 >
-                  <input type="checkbox" checked={on} onChange={(e) => toggleTool(t, e.target.checked)} className="size-3.5 accent-[var(--lf-accent)] focus:outline-none" />
+                  <input type="checkbox" checked={on} disabled={readOnly} onChange={(e) => toggleTool(t, e.target.checked)} className="size-3.5 accent-[var(--lf-accent)] focus:outline-none" />
                   {t}
                 </label>
               );
             })}
           </div>
-          <p className="text-[11px] text-fg-subtle">Sub-agents only get read-only tools: they cannot edit files or launch runs.</p>
+          <p className="text-xs text-fg-subtle">Sub-agents only get read-only tools: they cannot edit files or launch runs.</p>
         </fieldset>
         <Field label="Instructions">
           <Textarea
             rows={9}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
+            readOnly={readOnly}
             placeholder={"You review data loading code. Look for train/test leakage, missing shuffling and wrong normalization.\nReport each finding with the file, the line and why it matters."}
             className="text-xs leading-relaxed"
           />
