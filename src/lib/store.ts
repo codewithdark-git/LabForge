@@ -34,6 +34,9 @@ interface AppStore {
   openChat: (chatId: string) => void;
   openRun: (runId: string | null) => void;
   refreshProjects: () => Promise<Project[]>;
+  /** Text to put in a project's composer the next time its chat opens (Literature "Ask the agent"). */
+  pendingDraft: { projectId: string; text: string } | null;
+  setPendingDraft: (d: { projectId: string; text: string } | null) => void;
 }
 
 export const useApp = create<AppStore>((set, get) => ({
@@ -48,6 +51,8 @@ export const useApp = create<AppStore>((set, get) => ({
   panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" ? v : null; } catch { return null; } })(),
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
   filePath: null,
+  pendingDraft: null,
+  setPendingDraft: (pendingDraft) => set({ pendingDraft }),
   togglePanel: (tab) => {
     const panel = get().panel === tab ? null : tab;
     try { localStorage.setItem("lf.panel", panel ?? ""); } catch { /* per-viewer convenience only */ }

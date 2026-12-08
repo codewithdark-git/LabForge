@@ -1,9 +1,8 @@
 // Right panel with three tabs opened from the top bar: Files (project tree + viewer),
 // Terminal (a shell in the project folder) and Tasks (plan, runs, agents, quota).
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import clsx from "clsx";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowLeft, ChevronDown, ChevronRight, CloudOff, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen,
+  ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen,
   ListChecks, RefreshCw, Search, SquareTerminal, X,
 } from "lucide-react";
 import hljs from "highlight.js/lib/common";
@@ -15,13 +14,35 @@ import { api, errText, events, type FileEntry, type FilePreview, type Project } 
 import { useApp, type PanelTab } from "../lib/store";
 import { Markdown } from "./MessageView";
 import { TasksBody } from "./ActivityRail";
-import { ErrorNote, IconButton, Skeleton, formatMb } from "./ui";
+import {
+  Button, Collapse, EmptyState, ErrorNote, IconButton, Input, Notice, Skeleton, cn, formatMb, useDisclosure, FOCUS_RING,
+} from "./ui";
 
-export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; needsProject: boolean }[] = [
-  { id: "files", label: "Files", icon: FolderOpen, needsProject: true },
-  { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true },
-  { id: "tasks", label: "Tasks", icon: ListChecks, needsProject: false },
+/** The panel tabs and their shortcuts: the one table the top bar, the close button and App's key handler read. */
+export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; needsProject: boolean; shortcut: string[] }[] = [
+  { id: "files", label: "Files", icon: FolderOpen, needsProject: true, shortcut: ["Ctrl", "Shift", "E"] },
+  { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true, shortcut: ["Ctrl", "`"] },
+  { id: "tasks", label: "Tasks", icon: ListChecks, needsProject: false, shortcut: ["Ctrl", "."] },
 ];
+
+/** "Ctrl+Shift+E" as an aria-keyshortcuts value ("Control+Shift+E"). */
+const ariaKeys = (keys: string[]) => keys.map((k) => (k === "Ctrl" ? "Control" : k)).join("+");
+
+/** Panel-level empty state: always vertically centred in the panel body, so every one sits at the same height. */
+function PanelEmpty({ children }: { children: ReactNode }) {
+  return <div className="flex flex-1 flex-col justify-center px-6 pb-12">{children}</div>;
+}
+
+/** Panel rows: 28px, 13px, list hover / selected on the sheet. */
+const ROW =
+  `lf-row flex h-7 w-full min-w-0 items-center rounded-lg text-left text-[13px] ${FOCUS_RING}`;
+/** Toolbar under the panel title (Files tree and viewer share it, so swapping them never shifts). */
+const TOOLBAR = "flex h-9 shrink-0 items-center gap-1 px-2 pb-2";
+
+// Panel width bounds for the keyboard resize; the store clamps drags to the same range.
+const MIN_W = 280;
+const MAX_W = 900;
+const DEFAULT_W = 380;
 
 const fmtSize = (b: number) => (b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : formatMb(b / 1024 / 1024));
 
@@ -35,21 +56,43 @@ function fileIcon(name: string) {
 
 // ---------- files: tree ----------
 
-function TreeNode({ projectId, entry, depth, selected, onOpen }: {
-  projectId: string; entry: FileEntry; depth: number; selected: string | null; onOpen: (p: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
+type TreeProps = {
+  projectId: string; depth: number; selected: string | null; onOpen: (p: string) => void;
+  /** Expanded folder paths, owned by FileTree so they survive a refresh. */
+  expanded: Set<string>; onToggle: (path: string, open: boolean) => void;
+  /** Bumped by Refresh: open folders re-read their listing in place. */
+  nonce: number;
+};
+
+function TreeNode({ entry, ...props }: TreeProps & { entry: FileEntry }) {
+  const { projectId, depth, selected, onOpen, expanded, onToggle, nonce } = props;
+  const d = useDisclosure(expanded.has(entry.path));
+  const open = d.open;
   const [kids, setKids] = useState<FileEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    try { setKids(await api.listDir(projectId, entry.path)); setError(null); } catch (e) { setError(errText(e)); setKids((k) => k ?? []); }
+  }, [projectId, entry.path]);
+  // Restored as open (a refresh re-created this node): read its listing.
+  useEffect(() => { if (entry.dir && open && !kids) void load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Refresh: open folders re-read without clearing what is on screen; closed ones re-read on next open.
+  const openRef = useRef(open);
+  openRef.current = open;
+  useEffect(() => {
+    if (nonce === 0 || !entry.dir) return;
+    if (openRef.current) void load(); else setKids(null);
+  }, [nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   const toggle = async () => {
     if (!entry.dir) { onOpen(entry.path); return; }
     const next = !open;
-    setOpen(next);
-    if (next && !kids) {
-      try { setKids(await api.listDir(projectId, entry.path)); } catch (e) { setError(errText(e)); setKids([]); }
-    }
+    d.setOpen(next);
+    onToggle(entry.path, next);
+    if (next && !kids) await load();
   };
   const Icon = entry.dir ? (open ? FolderOpen : Folder) : fileIcon(entry.name);
+  const pad = 8 + depth * 14;
+  // Child rows (loading, error, empty) line up with the children's names: chevron + icon + gaps.
+  const childPad = pad + 14 + 22;
   return (
     <li>
       <button
@@ -57,24 +100,30 @@ function TreeNode({ projectId, entry, depth, selected, onOpen }: {
         onClick={toggle}
         title={entry.dir ? entry.path : `${entry.path} · ${fmtSize(entry.size)}`}
         aria-expanded={entry.dir ? open : undefined}
-        className={clsx(
-          "flex h-6 w-full items-center gap-1 rounded pr-2 text-left text-[12px] transition-colors",
-          selected === entry.path ? "bg-accent/12 text-fg" : "hover:bg-surface-2",
-          entry.ignored ? "text-fg-subtle/70" : "text-fg-muted",
+        aria-current={selected === entry.path || undefined}
+        className={cn(
+          ROW, "gap-1.5 pr-2",
+          selected === entry.path ? "bg-surface-2 text-fg" : "hover:bg-surface-2 hover:text-fg",
+          selected !== entry.path && (entry.ignored ? "text-fg-subtle" : "text-fg-muted"),
         )}
-        style={{ paddingLeft: 6 + depth * 12 }}
+        style={{ paddingLeft: pad }}
       >
-        {entry.dir ? (open ? <ChevronDown className="size-3 shrink-0" /> : <ChevronRight className="size-3 shrink-0" />) : <span className="w-3 shrink-0" />}
-        <Icon className={clsx("size-3.5 shrink-0", entry.dir && !entry.ignored && "text-accent/80")} />
+        {entry.dir
+          ? <ChevronRight aria-hidden className={cn("size-3.5 shrink-0 text-fg-subtle transition-transform duration-200 ease-[var(--ease-out)]", open && "rotate-90")} />
+          : <span aria-hidden className="w-3.5 shrink-0" />}
+        <Icon aria-hidden className="size-4 shrink-0 text-fg-subtle" />
         <span className="min-w-0 flex-1 truncate">{entry.name}</span>
       </button>
-      {open && (
-        <ul>
-          {error && <li className="px-6 py-0.5 text-[11px] text-danger">{error}</li>}
-          {!kids && <li className="px-6 py-1"><Skeleton className="h-2.5 w-24" /></li>}
-          {kids?.length === 0 && !error && <li className="py-0.5 text-[11px] text-fg-subtle" style={{ paddingLeft: 30 + depth * 12 }}>empty</li>}
-          {kids?.map((k) => <TreeNode key={k.path} projectId={projectId} entry={k} depth={depth + 1} selected={selected} onOpen={onOpen} />)}
-        </ul>
+      {entry.dir && (
+        // -mb-1 cancels Collapse's pb-1 so nested folders keep the 28px row rhythm.
+        <Collapse open={open} mounted={d.mounted} className="-mb-1">
+          <ul>
+            {error && <li className="py-1 pr-2 text-xs leading-snug text-danger" style={{ paddingLeft: childPad }}>{error}</li>}
+            {open && !kids && <li aria-hidden className="flex h-7 items-center" style={{ paddingLeft: childPad }}><Skeleton className="h-2.5 w-24" /></li>}
+            {kids?.length === 0 && !error && <li className="flex h-7 items-center text-xs text-fg-subtle" style={{ paddingLeft: childPad }}>Empty folder</li>}
+            {kids?.map((k) => <TreeNode key={k.path} {...props} entry={k} depth={depth + 1} />)}
+          </ul>
+        </Collapse>
       )}
     </li>
   );
@@ -85,62 +134,97 @@ function FileTree({ project, selected, onOpen }: { project: Project; selected: s
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<FileEntry[] | null>(null);
+  const [searching, setSearching] = useState(false);
   const [nonce, setNonce] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const onToggle = useCallback((path: string, open: boolean) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(path); else next.delete(path);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     let alive = true;
-    setRoot(null);
-    api.listDir(project.id).then((l) => { if (alive) { setRoot(l); setError(null); } }).catch((e) => { if (alive) { setError(errText(e)); setRoot([]); } });
+    // A refresh keeps the tree on screen, with its open folders and scroll; only the icon spins.
+    if (nonce === 0) setRoot(null);
+    setBusy(true);
+    api.listDir(project.id)
+      .then((l) => { if (alive) { setRoot(l); setError(null); } })
+      .catch((e) => { if (alive) { setError(errText(e)); setRoot((r) => r ?? []); } })
+      .finally(() => { if (alive) setBusy(false); });
     return () => { alive = false; };
   }, [project.id, nonce]);
 
   useEffect(() => {
     const q = query.trim();
-    if (!q) { setHits(null); return; }
+    if (!q) { setHits(null); setSearching(false); return; }
     let alive = true;
+    setSearching(true);
+    // Folders are left out: a hit opens a file.
     const t = setTimeout(() => {
-      api.findFiles(project.id, q).then((h) => { if (alive) setHits(h); }).catch(() => { if (alive) setHits([]); });
+      api.findFiles(project.id, q)
+        .then((h) => { if (alive) setHits(h.filter((x) => !x.dir)); })
+        .catch(() => { if (alive) setHits([]); })
+        .finally(() => { if (alive) setSearching(false); });
     }, 180);
     return () => { alive = false; clearTimeout(t); };
   }, [query, project.id]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-1 px-3 pb-2">
-        <div className="relative min-w-0 flex-1">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-fg-subtle" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Find a file"
-            aria-label="Find a file"
-            className="h-7 w-full rounded-md border border-border bg-bg pl-7 pr-2 text-[12px] text-fg outline-none placeholder:text-fg-subtle focus:border-accent/50"
-          />
-        </div>
-        <IconButton label="Reload" onClick={() => setNonce((n) => n + 1)}><RefreshCw className="size-3.5" /></IconButton>
-        <IconButton label="Open the folder in Explorer" onClick={() => void openPath(project.path).catch(() => { /* ignore */ })}>
-          <ExternalLink className="size-3.5" />
+      <div className={TOOLBAR}>
+        <Input
+          size="sm"
+          leading={<Search />}
+          wrapperClassName="min-w-0 flex-1"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); } }}
+          placeholder="Find a file"
+          aria-label="Find a file"
+          trailing={query ? (
+            <IconButton size="sm" label="Clear" tip={false} onClick={() => setQuery("")}><X /></IconButton>
+          ) : undefined}
+        />
+        <IconButton label="Refresh" tipSide="bottom" aria-busy={busy || undefined} onClick={() => { if (!busy) setNonce((n) => n + 1); }}>
+          <RefreshCw className={cn("size-4", busy && nonce > 0 && "animate-spin")} />
+        </IconButton>
+        <IconButton label="Open the folder in Explorer" tipSide="bottom" tipAlign="end" onClick={() => void openPath(project.path).catch(() => { /* ignore */ })}>
+          <ExternalLink className="size-4" />
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-4">
-        <ErrorNote error={error} />
-        {hits ? (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-4">
+        {error && <div className="pb-2"><ErrorNote error={error} /></div>}
+        {query.trim() && !hits && searching ? (
+          <div aria-hidden>
+            {["w-28", "w-20"].map((w) => (
+              <div key={w} className="flex h-7 items-center gap-2 px-2"><Skeleton className="size-4 rounded-md" /><Skeleton className={cn("h-2.5", w)} /></div>
+            ))}
+          </div>
+        ) : hits ? (
           hits.length === 0 ? (
-            <div className="px-3 py-2 text-[12px] text-fg-subtle">No file matches.</div>
+            <p className="flex h-7 items-center px-2 text-xs text-fg-subtle">No files match.</p>
           ) : (
-            <ul>
+            <ul className="animate-lf-fade">
               {hits.map((h) => {
-                const Icon = h.dir ? Folder : fileIcon(h.name);
+                const Icon = fileIcon(h.name);
+                const on = selected === h.path;
+                const dir = h.path.slice(0, Math.max(0, h.path.length - h.name.length)).replace(/[\\/]+$/, "");
                 return (
                   <li key={h.path}>
                     <button
                       type="button"
-                      disabled={h.dir}
                       onClick={() => onOpen(h.path)}
-                      className="flex h-6 w-full items-center gap-1.5 rounded px-2 text-left text-[12px] text-fg-muted hover:bg-surface-2 disabled:opacity-60"
+                      title={h.path}
+                      aria-current={on || undefined}
+                      className={cn(ROW, "gap-2 overflow-hidden px-2", on ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg")}
                     >
-                      <Icon className="size-3.5 shrink-0" />
-                      <span className="min-w-0 flex-1 truncate" title={h.path}>{h.path}</span>
+                      <Icon aria-hidden className="size-4 shrink-0 text-fg-subtle" />
+                      <span className="min-w-0 max-w-full shrink-0 truncate">{h.name}</span>
+                      {dir && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle" dir="rtl"><bdi dir="ltr">{dir}</bdi></span>}
                     </button>
                   </li>
                 );
@@ -148,9 +232,30 @@ function FileTree({ project, selected, onOpen }: { project: Project; selected: s
             </ul>
           )
         ) : !root ? (
-          <div className="space-y-2 px-3 py-2"><Skeleton className="h-2.5 w-32" /><Skeleton className="h-2.5 w-24" /><Skeleton className="h-2.5 w-28" /></div>
+          <div aria-hidden>
+            {["w-32", "w-24", "w-28", "w-20"].map((w) => (
+              <div key={w} className="flex h-7 items-center gap-1.5 pl-7 pr-2"><Skeleton className="size-4 rounded-md" /><Skeleton className={cn("h-2.5", w)} /></div>
+            ))}
+          </div>
+        ) : root.length === 0 && !error ? (
+          <PanelEmpty><EmptyState compact title="This folder is empty">Files you or the agent add show up here.</EmptyState></PanelEmpty>
         ) : (
-          <ul>{root.map((e) => <TreeNode key={e.path} projectId={project.id} entry={e} depth={0} selected={selected} onOpen={onOpen} />)}</ul>
+          // Fades in only on the first load (skeleton to tree); a refresh updates rows in place.
+          <ul className={nonce === 0 ? "animate-lf-fade" : undefined}>
+            {root.map((e) => (
+              <TreeNode
+                key={e.path}
+                entry={e}
+                projectId={project.id}
+                depth={0}
+                selected={selected}
+                onOpen={onOpen}
+                expanded={expanded}
+                onToggle={onToggle}
+                nonce={nonce}
+              />
+            ))}
+          </ul>
         )}
       </div>
     </div>
@@ -173,8 +278,8 @@ const CodeView = memo(function CodeView({ text, ext }: { text: string; ext: stri
   }, [text, ext]);
   const lines = useMemo(() => text.split("\n").length, [text]);
   return (
-    <div className="lf-code flex min-w-max font-mono text-[12px] leading-[18px]">
-      <pre aria-hidden className="select-none border-r border-border/60 px-2 text-right text-fg-subtle/70">
+    <div className="lf-code flex min-w-max font-mono text-xs leading-[18px]">
+      <pre aria-hidden className="select-none pl-3 pr-2 text-right text-fg-subtle">
         {Array.from({ length: lines }, (_, i) => i + 1).join("\n")}
       </pre>
       {html ? (
@@ -206,21 +311,24 @@ function CsvView({ text, sep }: { text: string; sep: string }) {
     return out;
   }, [text, sep]);
   const [head, ...body] = rows;
-  if (!head) return <div className="p-3 text-xs text-fg-subtle">Empty file.</div>;
+  if (!head) return <PanelEmpty><EmptyState compact title="This file is empty" /></PanelEmpty>;
   return (
-    <table className="min-w-full border-collapse text-[11px]">
-      <thead className="sticky top-0 bg-surface-2">
-        <tr>{head.map((h, i) => <th key={i} className="whitespace-nowrap border-b border-border px-2 py-1 text-left font-semibold text-fg">{h}</th>)}</tr>
-      </thead>
-      <tbody>
-        {body.map((r, i) => (
-          <tr key={i} className="odd:bg-surface/60">
-            {r.map((c, j) => <td key={j} className="max-w-[240px] truncate whitespace-nowrap border-b border-border/50 px-2 py-0.5 text-fg-muted" title={c}>{c}</td>)}
-          </tr>
-        ))}
-      </tbody>
-      {body.length >= 200 && <caption className="caption-bottom py-2 text-[11px] text-fg-subtle">First 200 rows.</caption>}
-    </table>
+    <div className="px-2 pb-2">
+      <table className="lf-table">
+        <thead className="sticky top-0 z-[1] bg-bg">
+          <tr>{head.map((h, i) => <th key={i} title={h}><div className="max-w-[240px] truncate">{h}</div></th>)}</tr>
+        </thead>
+        <tbody>
+          {body.map((r, i) => (
+            <tr key={i}>
+              {/* max-width is ignored on auto-layout cells, so the cap sits on an inner block. */}
+              {r.map((c, j) => <td key={j} className="whitespace-nowrap" title={c}><div className="max-w-[240px] truncate">{c}</div></td>)}
+            </tr>
+          ))}
+        </tbody>
+        {body.length >= 200 && <caption className="caption-bottom px-2 py-2 text-left text-xs text-fg-subtle">Showing the first 200 rows.</caption>}
+      </table>
+    </div>
   );
 }
 
@@ -243,51 +351,80 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
   const [raw, setRaw] = useState(false);
+  const [busy, setBusy] = useState(false);
   const url = useBlobUrl(preview);
   useEffect(() => {
     let alive = true;
-    setPreview(null);
+    // Keyed by path, so this starts from the skeleton; a refresh keeps the file on screen while it reloads.
     setError(null);
-    api.readProjectFile(project.id, path).then((p) => { if (alive) setPreview(p); }).catch((e) => { if (alive) setError(errText(e)); });
+    setBusy(true);
+    api.readProjectFile(project.id, path)
+      .then((p) => { if (alive) setPreview(p); })
+      .catch((e) => { if (alive) { setPreview(null); setError(errText(e)); } })
+      .finally(() => { if (alive) setBusy(false); });
     return () => { alive = false; };
   }, [project.id, path, nonce]);
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   const isMd = ext === "md" || ext === "markdown";
   const isCsv = ext === "csv" || ext === "tsv";
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   const full = `${project.path.replace(/[\\/]+$/, "")}\\${path.replace(/\//g, "\\")}`;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border/70 px-2">
-        <IconButton label="Back to files" className="size-6" onClick={onBack}><ArrowLeft className="size-3.5" /></IconButton>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-muted" title={path}>{path}</span>
-        {preview && <span className="tabular shrink-0 text-[10px] text-fg-subtle">{fmtSize(preview.size)}</span>}
+      <div className={TOOLBAR}>
+        <IconButton label="Back to files" tipSide="bottom" tipAlign="start" onClick={onBack}><ArrowLeft className="size-4" /></IconButton>
+        <span className="flex min-w-0 flex-1 items-baseline overflow-hidden px-1 font-mono text-xs" title={path}>
+          {slash > 0 && <span className="min-w-0 shrink-[2] truncate text-fg-subtle" dir="rtl"><bdi dir="ltr">{path.slice(0, slash + 1)}</bdi></span>}
+          <span className="min-w-0 max-w-full shrink-0 truncate text-fg">{path.slice(slash + 1)}</span>
+        </span>
+        {preview && <span className="tabular shrink-0 px-1 text-[11px] text-fg-subtle">{fmtSize(preview.size)}</span>}
         {(isMd || isCsv) && preview?.kind === "text" && (
-          <button type="button" onClick={() => setRaw((r) => !r)} className="rounded px-1.5 text-[11px] text-fg-subtle hover:bg-surface-2 hover:text-fg">
-            {raw ? "Preview" : "Source"}
-          </button>
+          <IconButton
+            label="Show source"
+            tipSide="bottom"
+            active={raw}
+            aria-pressed={raw}
+            onClick={() => setRaw((r) => !r)}
+          >
+            <Code2 className="size-4" />
+          </IconButton>
         )}
-        <IconButton label="Reload" className="size-6" onClick={() => setNonce((n) => n + 1)}><RefreshCw className="size-3" /></IconButton>
-        <IconButton label="Open with the default app" className="size-6" onClick={() => void openPath(full).catch(() => { /* ignore */ })}>
-          <ExternalLink className="size-3" />
+        <IconButton label="Refresh" tipSide="bottom" aria-busy={busy || undefined} onClick={() => { if (!busy) setNonce((n) => n + 1); }}>
+          <RefreshCw className={cn("size-4", busy && nonce > 0 && "animate-spin")} />
+        </IconButton>
+        <IconButton label="Open with the default app" tipSide="bottom" tipAlign="end" onClick={() => void openPath(full).catch(() => { /* ignore */ })}>
+          <ExternalLink className="size-4" />
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">
-        {error && <div className="p-3"><ErrorNote error={error} /></div>}
-        {!preview && !error && <div className="space-y-2 p-3"><Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-1/2" /></div>}
+      <div className="flex min-h-0 flex-1 flex-col overflow-auto">
+        {error && <div className="px-2 pb-2"><ErrorNote error={error} /></div>}
+        {!preview && !error && (
+          // Left edge matches the code gutter (pl-3), so nothing shifts when the file lands.
+          <div aria-hidden className="space-y-2 pb-2 pl-3 pr-4 pt-1">
+            <Skeleton className="h-2.5 w-3/4" /><Skeleton className="h-2.5 w-1/2" /><Skeleton className="h-2.5 w-2/3" /><Skeleton className="h-2.5 w-2/5" />
+          </div>
+        )}
         {preview?.kind === "text" && (
-          isMd && !raw ? <div className="px-4 py-3"><Markdown text={preview.text ?? ""} /></div>
-          : isCsv && !raw ? <CsvView text={preview.text ?? ""} sep={ext === "tsv" ? "\t" : ","} />
-          : <div className="py-2"><CodeView text={preview.text ?? ""} ext={ext} /></div>
+          <div key={raw ? "raw" : "view"} className="flex shrink-0 grow animate-lf-fade flex-col">
+            {isMd && !raw ? <div className="px-4 pb-6 pt-1"><Markdown text={preview.text ?? ""} /></div>
+              : isCsv && !raw ? <CsvView text={preview.text ?? ""} sep={ext === "tsv" ? "\t" : ","} />
+              : <div className="pb-4"><CodeView text={preview.text ?? ""} ext={ext} /></div>}
+          </div>
         )}
         {preview?.kind === "image" && url && (
-          <div className="flex justify-center p-4"><img src={url} alt={path} className="max-w-full rounded border border-border bg-[repeating-conic-gradient(var(--lf-surface-2)_0%_25%,transparent_0%_50%)] bg-[length:16px_16px]" /></div>
+          <div className="flex justify-center px-4 pb-4 pt-1"><img src={url} alt={path} className="max-w-full animate-lf-fade rounded-lg bg-surface-2 shadow-sheet" /></div>
         )}
-        {preview?.kind === "pdf" && url && <iframe title={path} src={url} className="h-full w-full border-0 bg-white" />}
+        {preview?.kind === "pdf" && url && <iframe title={path} src={url} className="min-h-0 w-full flex-1 border-0 bg-surface" />}
         {(preview?.kind === "binary" || preview?.kind === "too_large") && (
-          <div className="p-4 text-xs leading-relaxed text-fg-muted">
-            {preview.kind === "binary" ? "This is a binary file, so it has no text preview." : `This file is ${fmtSize(preview.size)}, too large to preview here.`}{" "}
-            <button type="button" className="text-accent hover:underline" onClick={() => void openPath(full).catch(() => { /* ignore */ })}>Open it with the default app</button>.
-          </div>
+          <PanelEmpty>
+            <EmptyState
+              compact
+              title={preview.kind === "binary" ? "No preview for this file" : "Too large to preview"}
+              action={<Button variant="secondary" onClick={() => void openPath(full).catch(() => { /* ignore */ })}>Open with the default app</Button>}
+            >
+              {preview.kind === "binary" ? "Open it in the app that handles this type." : `${fmtSize(preview.size)} is over the preview limit.`}
+            </EmptyState>
+          </PanelEmpty>
         )}
       </div>
     </div>
@@ -297,9 +434,18 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
 function FilesTab({ project }: { project: Project }) {
   const filePath = useApp((s) => s.filePath);
   const openFile = useApp((s) => s.openFile);
-  return filePath
-    ? <FileViewer project={project} path={filePath} onBack={() => openFile(null)} />
-    : <FileTree project={project} selected={filePath} onOpen={openFile} />;
+  // The tree stays mounted while a file is open, so expanded folders and the scroll position
+  // survive "Back to files", and the last opened file stays highlighted.
+  const [lastFile, setLastFile] = useState<string | null>(filePath);
+  useEffect(() => { if (filePath) setLastFile(filePath); }, [filePath]);
+  return (
+    <>
+      <div className={cn("min-h-0 flex-1 flex-col", filePath ? "hidden" : "flex")}>
+        <FileTree project={project} selected={lastFile} onOpen={openFile} />
+      </div>
+      {filePath && <FileViewer key={filePath} project={project} path={filePath} onBack={() => openFile(null)} />}
+    </>
+  );
 }
 
 // ---------- terminal ----------
@@ -308,21 +454,26 @@ function TerminalTab({ project }: { project: Project }) {
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [ended, setEnded] = useState(false);
+  const [live, setLive] = useState(false);
   const [nonce, setNonce] = useState(0);
   const remote = project.defaultBackend === "kaggle";
 
   useEffect(() => {
     if (remote || !host.current) return;
     const css = getComputedStyle(document.documentElement);
+    // Fallbacks are the dark theme's token values (index.css), used only if a variable is missing.
     const term = new Terminal({
       fontFamily: '"Cascadia Mono", Consolas, monospace',
       fontSize: 12,
       cursorBlink: true,
       theme: {
-        background: css.getPropertyValue("--lf-bg").trim() || "#131416",
-        foreground: css.getPropertyValue("--lf-fg").trim() || "#e8e9eb",
-        cursor: css.getPropertyValue("--lf-accent").trim() || "#7b93ff",
-        selectionBackground: "#7b93ff55",
+        background: css.getPropertyValue("--lf-bg").trim() || "#1b1b1a",
+        foreground: css.getPropertyValue("--lf-fg").trim() || "#ecebe7",
+        cursor: css.getPropertyValue("--lf-accent").trim() || "#9ba4ff",
+        selectionBackground: (() => {
+          const acc = css.getPropertyValue("--lf-accent").trim();
+          return /^#[0-9a-f]{6}$/i.test(acc) ? `${acc}45` : "#9ba4ff45";
+        })(),
       },
     });
     const fit = new FitAddon();
@@ -333,10 +484,11 @@ function TerminalTab({ project }: { project: Project }) {
     let disposed = false;
     setEnded(false);
     setError(null);
+    setLive(false);
     const unData = events.onTermData((d) => { if (d.id === id) term.write(d.data); });
     const unExit = events.onTermExit((d) => { if (d.id === id) setEnded(true); });
     api.termOpen(project.id, term.cols, term.rows)
-      .then((tid) => { if (disposed) void api.termClose(tid); else { id = tid; term.focus(); } })
+      .then((tid) => { if (disposed) void api.termClose(tid); else { id = tid; setLive(true); term.focus(); } })
       .catch((e) => setError(errText(e)));
     const input = term.onData((data) => { if (id) void api.termWrite(id, data).catch(() => setEnded(true)); });
     const ro = new ResizeObserver(() => {
@@ -357,25 +509,34 @@ function TerminalTab({ project }: { project: Project }) {
 
   if (remote) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-        <CloudOff className="size-5 text-fg-subtle" />
-        <div className="text-xs font-medium text-fg">This project runs on Kaggle</div>
-        <p className="text-[11px] leading-relaxed text-fg-muted">
-          Kaggle notebooks have no shell to attach to. Runs and their logs are on the Runs page; the agent can still read and edit files here.
-        </p>
-      </div>
+      <PanelEmpty>
+        <EmptyState compact title="No shell for Kaggle projects">Run logs are on the Runs page.</EmptyState>
+      </PanelEmpty>
     );
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {error && <div className="p-3"><ErrorNote error={error} /></div>}
-      {ended && (
-        <div className="flex items-center gap-2 border-b border-border/70 px-3 py-1.5 text-[11px] text-fg-muted">
-          <span className="flex-1">The shell has exited.</span>
-          <button type="button" className="text-accent hover:underline" onClick={() => setNonce((n) => n + 1)}>Start a new one</button>
-        </div>
+      {error && (
+        <Notice
+          tone="danger"
+          role="alert"
+          className="mx-2 mb-2 shrink-0"
+          action={<Button size="sm" variant="ghost" onClick={() => setNonce((n) => n + 1)}>Try again</Button>}
+        >
+          Could not start a shell: {error}
+        </Notice>
       )}
-      <div ref={host} className="min-h-0 flex-1 bg-bg px-2 py-1" />
+      {ended && (
+        <Notice
+          role="status"
+          className="mx-2 mb-2 shrink-0"
+          action={<Button size="sm" variant="ghost" className="text-fg" onClick={() => setNonce((n) => n + 1)}>Start a new shell</Button>}
+        >
+          The shell has exited.
+        </Notice>
+      )}
+      {/* Kept laid out (invisible, not hidden) until the shell starts, so xterm can measure its size. */}
+      <div ref={host} className={cn("min-h-0 flex-1 bg-bg pb-2 pl-3 pr-1", !live && "invisible")} />
     </div>
   );
 }
@@ -389,12 +550,14 @@ export default function RightPanel() {
   const togglePanel = useApp((s) => s.togglePanel);
   const project = useApp((s) => (s.projectOpen ? s.projects.find((p) => p.id === s.projectId) ?? null : null));
   const drag = useRef<{ x: number; w: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   const onMove = useCallback((e: PointerEvent) => {
     if (drag.current) setWidth(drag.current.w + (drag.current.x - e.clientX));
   }, [setWidth]);
   const onUp = useCallback(() => {
     drag.current = null;
+    setDragging(false);
     document.body.style.cursor = "";
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
@@ -409,7 +572,7 @@ export default function RightPanel() {
   const needsProject = !!tab?.needsProject && !project;
   return (
     <aside
-      className={clsx("relative shrink-0 flex-col border-l border-border bg-surface", tab ? "flex" : "hidden")}
+      className={cn("relative my-2 mr-2 shrink-0 animate-lf-slide-in", tab ? "flex" : "hidden")}
       style={{ width }}
       aria-label={tab?.label ?? "Panel"}
     >
@@ -417,31 +580,69 @@ export default function RightPanel() {
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize the panel"
-        className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-accent/20"
+        aria-valuemin={MIN_W}
+        aria-valuemax={MAX_W}
+        aria-valuenow={Math.round(width)}
+        aria-valuetext={`${Math.round(width)} pixels`}
+        tabIndex={0}
+        className="group absolute inset-y-0 -left-2 z-10 w-2 cursor-col-resize focus:outline-none"
+        onDoubleClick={() => setWidth(DEFAULT_W)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") { e.preventDefault(); setWidth(Math.min(MAX_W, width + 16)); }
+          else if (e.key === "ArrowRight") { e.preventDefault(); setWidth(Math.max(MIN_W, width - 16)); }
+          else if (e.key === "Home") { e.preventDefault(); setWidth(DEFAULT_W); }
+        }}
         onPointerDown={(e) => {
+          e.preventDefault();
           drag.current = { x: e.clientX, w: width };
+          setDragging(true);
           document.body.style.cursor = "col-resize";
           window.addEventListener("pointermove", onMove);
           window.addEventListener("pointerup", onUp);
         }}
-      />
-      {tab && (
-        <div className="flex h-10 shrink-0 items-center gap-2 px-3">
-          <tab.icon className="size-3.5 text-fg-subtle" />
-          <h2 className="flex-1 text-[13px] font-semibold text-fg">{tab.label}</h2>
-          <IconButton label="Close the panel" className="size-6" onClick={() => togglePanel(tab.id)}><X className="size-3.5" /></IconButton>
-        </div>
-      )}
-      {needsProject && (
-        <div className="px-4 py-6 text-center text-xs text-fg-muted">Open a project to see its {tab?.id === "files" ? "files" : "terminal"}.</div>
-      )}
-      {tab?.id === "files" && project && <FilesTab key={project.id} project={project} />}
-      {termFor && project?.id === termFor && (
-        <div className={clsx("min-h-0 flex-1 flex-col", tab?.id === "terminal" ? "flex" : "hidden")}>
-          <TerminalTab key={project.id} project={project} />
-        </div>
-      )}
-      {tab?.id === "tasks" && <TasksBody />}
+      >
+        <span
+          aria-hidden
+          className={cn(
+            "absolute inset-y-3 left-1/2 w-0.5 -translate-x-1/2 rounded-full transition-opacity duration-150",
+            // Neutral on hover; the accent only marks focus and an active drag.
+            dragging ? "bg-accent/60 opacity-100"
+              : "bg-border-strong opacity-0 group-hover:opacity-100 group-hover:delay-150 group-focus-visible:bg-accent/60 group-focus-visible:opacity-100 group-focus-visible:delay-0",
+          )}
+        />
+      </div>
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
+        {tab && (
+          <div className="flex h-11 shrink-0 items-center gap-2 pl-4 pr-2">
+            <h2 className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{tab.label}</h2>
+            <IconButton
+              label={`Close ${tab.label}`}
+              shortcut={tab.shortcut}
+              aria-keyshortcuts={ariaKeys(tab.shortcut)}
+              tipSide="bottom"
+              tipAlign="end"
+              onClick={() => togglePanel(tab.id)}
+            >
+              <X className="size-4" />
+            </IconButton>
+          </div>
+        )}
+        {needsProject && (
+          <PanelEmpty>
+            <EmptyState compact title="No project open">
+              Open a project to see its {tab?.id === "files" ? "files" : "terminal"}.
+            </EmptyState>
+          </PanelEmpty>
+        )}
+        {tab?.id === "files" && project && <FilesTab key={project.id} project={project} />}
+        {termFor && project?.id === termFor && (
+          <div className={cn("min-h-0 flex-1 flex-col", tab?.id === "terminal" ? "flex" : "hidden")}>
+            <TerminalTab key={project.id} project={project} />
+          </div>
+        )}
+        {tab?.id === "tasks" && <TasksBody />}
+      </div>
     </aside>
   );
 }

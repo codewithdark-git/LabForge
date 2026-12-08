@@ -413,7 +413,7 @@ export const PROVIDER_PRESETS: Record<ProviderPreset, { label: string; baseUrl: 
 };
 
 export const AGENT_LABELS: Record<AgentId, string> = {
-  builtin: "LabForge Agent", mlintern: "ML Intern", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
+  builtin: "Agent", mlintern: "ML Intern", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode",
 };
 
 export function errText(e: unknown): string {
