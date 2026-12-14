@@ -49,6 +49,7 @@ pub async fn term_open(app: AppHandle, state: State<'_, SharedState>, project_id
     let mut cmd = shell();
     cmd.cwd(&dir);
     let child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start the shell: {e:#}"))?;
+    crate::proc::tie_to_app(child.process_id());
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| format!("{e:#}"))?;
     let writer = pair.master.take_writer().map_err(|e| format!("{e:#}"))?;

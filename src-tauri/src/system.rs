@@ -563,6 +563,7 @@ fn std_capture(program: &Path, args: &[&str], timeout: Duration) -> Option<ProcO
         .spawn()
         .ok()?;
     let pid = child.id();
+    proc::tie_to_app(Some(pid));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());

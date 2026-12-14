@@ -276,6 +276,7 @@ async fn run_smi_child(smi: &PathBuf, n: usize) -> bool {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else { return false };
+    proc::tie_to_app(child.id());
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         return false;
