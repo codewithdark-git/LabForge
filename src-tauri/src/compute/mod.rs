@@ -486,6 +486,9 @@ pub struct LaunchInput {
     #[serde(default)]
     pub accelerator: Option<String>,
     pub note: Option<String>,
+    /// Local runs: "cmd" | "powershell"; None = picked from the command's syntax.
+    #[serde(default)]
+    pub shell: Option<String>,
 }
 
 /// Kaggle accelerator ids LabForge offers (mirrors KAGGLE_ACCELERATORS in src/lib/api.ts).
@@ -574,6 +577,10 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     // is kept here too, where it is never overwritten. See run_label.
     if let Some(l) = input.note.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
         handle["label"] = serde_json::Value::String(l.to_string());
+    }
+    if backend == "local" {
+        let plan = crate::shell::plan(&command, input.shell.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+        handle["shell"] = serde_json::json!(plan.shell.label());
     }
     let run = Run {
         id: db::new_id("run"),
