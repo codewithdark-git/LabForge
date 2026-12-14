@@ -805,6 +805,16 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
         }
         Kind::OpenCode => {
             args.extend([s("run"), s("--format"), s("json"), s("--thinking"), s("--dir"), i.project.path.clone()]);
+            let mut cfg = json!({});
+            if let Some(o) = i.once {
+                // Its modes alone do not stop the shell, so a sub-agent's limits are spelled out.
+                let allow = |ok: bool| if ok { "allow" } else { "deny" };
+                cfg["permission"] = json!({
+                    "edit": allow(o.access != Access::Read),
+                    "bash": allow(o.access == Access::Run),
+                    "webfetch": allow(o.web),
+                });
+            }
             if let Some(p) = &i.provider {
                 let model = i.model.clone().ok_or_else(|| anyhow!("no model"))?;
                 let mut options = json!({ "baseURL": p.base_url });
@@ -813,18 +823,18 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                 }
                 let mut models = serde_json::Map::new();
                 models.insert(model.clone(), json!({}));
-                let cfg = json!({
-                    "provider": { "labforge": {
-                        "npm": "@ai-sdk/openai-compatible",
-                        "name": format!("LabForge: {}", p.name),
-                        "options": options,
-                        "models": models,
-                    }}
-                });
-                env.push((s("OPENCODE_CONFIG_CONTENT"), cfg.to_string()));
+                cfg["provider"] = json!({ "labforge": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": format!("LabForge: {}", p.name),
+                    "options": options,
+                    "models": models,
+                }});
                 args.extend([s("-m"), format!("labforge/{model}")]);
             } else if let Some(m) = &i.model {
                 args.extend([s("-m"), m.clone()]);
+            }
+            if cfg != json!({}) {
+                env.push((s("OPENCODE_CONFIG_CONTENT"), cfg.to_string()));
             }
             if let Some(sid) = &i.session {
                 args.extend([s("-s"), sid.clone()]);
@@ -1109,8 +1119,18 @@ pub async fn run_task(
     let error = sink.msg.parts.iter().rev().find_map(|p| if let Part::Error { text } = p { Some(text.clone()) } else { None });
     match (final_answer(&sink.msg.parts), error) {
         (Some(a), None) => Ok(a),
-        (_, Some(e)) => Err(e),
+        (_, Some(e)) => Err(with_sign_in_hint(e, def.name)),
         (None, None) => Err(format!("{} finished without an answer.", def.name)),
+    }
+}
+
+/// A CLI's own sign-in error says "run /login", which means nothing inside LabForge.
+fn with_sign_in_hint(e: String, name: &str) -> String {
+    let l = e.to_lowercase();
+    if ["not logged in", "/login", "401", "unauthorized"].iter().any(|k| l.contains(k)) {
+        format!("{e}\n{name} could not sign in. Open it in a terminal from Settings, Agents and sign in there, or route it through a LabForge provider where it supports that.")
+    } else {
+        e
     }
 }
 
@@ -1909,6 +1929,12 @@ mod tests {
         assert!(split_args("\"open").is_err());
         assert!(split_args("   ").unwrap().is_empty());
         assert_eq!(split_args("''").unwrap(), vec![""]);
+    }
+
+    #[test]
+    fn sign_in_hint() {
+        assert!(with_sign_in_hint("Not logged in · Please run /login".into(), "Claude Code").contains("Claude Code could not sign in"));
+        assert_eq!(with_sign_in_hint("model not found".into(), "Pi"), "model not found");
     }
 
     #[test]
