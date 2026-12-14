@@ -93,8 +93,8 @@ export default function AgentsSetup({ onChange }: { onChange?: (agents: AgentInf
 
   return (
     <SettingGroup
-      title="Agents"
-      description="LabForge never edits your own agent configuration."
+      title="Installed on this PC"
+      description="Pick one for a new chat, or give it a sub-agent’s work on the Skills page. LabForge never edits their own configuration."
       actions={
         <IconButton label="Refresh agent detection" tip="Refresh" aria-busy={loading} onClick={() => { if (!loading) void load(true); }}>
           <RefreshCw className={cn("size-4", loading && "animate-spin")} />
@@ -124,6 +124,8 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [termBusy, setTermBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [tested, setTested] = useState<{ ok: boolean; message: string; ms: number } | null>(null);
   const [toggling, setToggling] = useState(false);
   // "Full access" is picked but not yet confirmed: the Select keeps the previous mode until then.
   const [askFull, setAskFull] = useState(false);
@@ -191,6 +193,14 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
     } finally {
       setToggling(false);
     }
+  };
+
+  const test = async () => {
+    setTesting(true);
+    setTested(null);
+    try { setTested(await api.testAgent(a.id)); }
+    catch (e) { setTested({ ok: false, message: errText(e), ms: 0 }); }
+    finally { setTesting(false); }
   };
 
   const openTerminal = async () => {
@@ -330,7 +340,15 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
             />
 
             <ErrorNote error={error} />
+            {tested && (
+              <Notice tone={tested.ok ? "neutral" : "danger"} role="status" icon={tested.ok ? undefined : <TriangleAlert />}>
+                {tested.ok ? <>{a.name} answered in {(tested.ms / 1000).toFixed(1)} s: “{tested.message}”</> : <span className="whitespace-pre-wrap break-words">{tested.message}</span>}
+              </Notice>
+            )}
             <div className="flex items-center justify-end gap-2">
+              <Tooltip content={dirty ? "Save your changes first" : "Asks one short question with these settings. Uses the agent’s own account."} className={cn(!(savedAt && !dirty) && "mr-auto")}>
+                <Button size="sm" variant="secondary" loading={testing} disabled={!a.installed || dirty} onClick={() => void test()}>Test</Button>
+              </Tooltip>
               {savedAt && !dirty && <Status tone="good" className="mr-auto animate-lf-fade">Saved</Status>}
               {dirty && <Button size="sm" variant="ghost" onClick={() => { setD(draftOf(a)); setDirty(false); setError(null); setAskFull(false); }}>Discard</Button>}
               <Button variant={dirty ? "primary" : "secondary"} size="sm" onClick={() => void save()} loading={saving} disabled={!dirty}>Save</Button>
