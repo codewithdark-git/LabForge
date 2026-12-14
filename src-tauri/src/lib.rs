@@ -27,6 +27,7 @@ pub mod shell;
 pub mod state;
 pub mod system;
 pub mod term;
+pub mod vision;
 
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +114,7 @@ pub fn run() {
             commands::get_run_log,
             commands::get_run_metrics,
             commands::cancel_run,
+            commands::move_run,
             commands::abandon_run,
             commands::delete_run,
             commands::run_dir_path,
