@@ -18,6 +18,7 @@ pub mod llm_guard;
 pub mod outbox;
 pub mod papers;
 pub mod scholar;
+pub mod websearch;
 mod pdf;
 pub mod proc;
 pub mod progress;
@@ -65,6 +66,7 @@ pub fn run() {
             });
             app.manage(st.clone());
             agents::skills::seed(&st);
+            agents::skills::unique_names(&st);
             agents::builtin::HUB_PRIVATE.store(
                 db::get_setting::<bool>(&st, "hf.private").unwrap_or(true),
                 std::sync::atomic::Ordering::Relaxed,
@@ -168,7 +170,11 @@ pub fn run() {
             agents::skills::set_skill_enabled,
             agents::skills::list_agent_defs,
             agents::skills::save_agent_def,
+            agents::skills::save_agent_role,
             agents::skills::delete_agent_def,
+            agents::external::test_agent,
+            websearch::web_search_status,
+            websearch::save_web_search,
             // right panel and attachments
             files::list_dir,
             files::read_project_file,
