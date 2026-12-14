@@ -262,7 +262,9 @@ You run an autonomous research loop. The user is not watching; do not ask questi
 2. If there is no baseline, launch the code unchanged and record it with status "baseline".
 3. Loop: pick ONE idea (build on the best or the suggested branch, use lessons, avoid discarded ideas), make a
    small focused change, launch_run, wait_for_run, then record_experiment with the run id. LabForge decides keep or
-   discard from the metric. On discard or crash, call restore_code with the best run id before the next idea.
+   discard from the metric. On discard, call restore_code with the best run id before the next idea.
+   On a crash, first fix the cause (at most two different fixes, each checked with a short smoke run). If it still
+   crashes, record it as a crash, restore_code and go on with another idea.
 4. Keep runs short and comparable (same data, same eval, a fixed time or step budget). Prefer simple changes:
    a tiny gain that adds a lot of complexity is not worth keeping.
 5. Stop when the target is reached or the budget is used, and write a short report: best result, what worked,
