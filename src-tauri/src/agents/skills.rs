@@ -73,7 +73,7 @@ pub struct AgentDef {
     pub model: Option<String>,
 }
 
-/// What an agent can do to the project, from the tools it has.
+/// What an agent can do to the project, from the tools it has and where it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 pub enum Access {
     Read,
@@ -84,9 +84,11 @@ pub enum Access {
 impl AgentDef {
     pub fn access(&self) -> Access {
         let has = |n: &str| self.tools.iter().any(|t| t == n);
-        if has("run_shell") {
+        let writes = has("write_file") || has("edit_file");
+        // Codex has no mode that edits but cannot run commands, so there writing means running too.
+        if has("run_shell") || (writes && self.runs_on.as_deref() == Some("codex")) {
             Access::Run
-        } else if has("write_file") || has("edit_file") {
+        } else if writes {
             Access::Write
         } else {
             Access::Read
@@ -862,6 +864,8 @@ mod tests {
         assert_eq!(access("researcher"), Access::Read);
         assert_eq!(access("writer"), Access::Write);
         assert_eq!(access("command-runner"), Access::Run);
+        let on = |cli: &str| AgentDef { runs_on: Some(cli.into()), ..builtin_agents().into_iter().find(|a| a.name == "writer").unwrap() }.access();
+        assert_eq!((on("codex"), on("opencode"), on("claude")), (Access::Run, Access::Write, Access::Write));
         assert!(builtin_agents().iter().all(|a| a.tools.iter().all(|t| SUB_TOOLS.contains(&t.as_str()))));
     }
 
