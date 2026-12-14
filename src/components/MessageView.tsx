@@ -137,7 +137,7 @@ function toolIcon(name: string) {
   if (n === "update_plan") return ListChecks;
   if (n === "delegate") return Users;
   if (n === "use_skill") return BookOpen;
-  if (n === "hf_dataset_info") return Database;
+  if (/dataset/.test(n)) return Database;
   if (n === "hf_search") return Search;
   if (n === "hub_push") return UploadCloud;
   if (n === "set_research_goal") return Target;
@@ -184,6 +184,9 @@ function describeTool(name: string, input: string, running: boolean): [string, s
     case "delegate": return [`${(str("agent") || "sub-agent").replace(/^./, (c) => c.toUpperCase())} sub-agent`, oneLine(str("task"), 90)];
     case "use_skill": return [ing("Loading skill", "Loaded skill"), str("name") + (str("file") ? ` / ${str("file")}` : "")];
     case "hf_search": return [ing(`Searching Hub ${str("kind") || ""}`, `Searched Hub ${str("kind") || ""}`).trim(), str("query")];
+    case "find_dataset": return [ing("Searching datasets", "Searched datasets"), str("query")];
+    case "get_dataset": return [ing("Downloading dataset", "Downloaded dataset"), str("dataset")];
+    case "inspect_dataset":
     case "hf_dataset_info": return [ing("Inspecting dataset", "Inspected dataset"), str("dataset")];
     case "hub_push": return [ing("Pushing to Hugging Face", "Pushed to Hugging Face"), str("run_id")];
     case "set_research_goal": return ["Set the research goal", `${o.direction === "min" ? "minimize" : "maximize"} ${str("metric")}`];
