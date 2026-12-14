@@ -194,6 +194,13 @@ export interface SavedDataset {
   runs: string[];
 }
 
+/** Why a run failed, read from its log by LabForge. */
+export interface RunFailure {
+  kind: string; title: string; evidence?: string | null; cause: string; next: string; user: string;
+  /** Failures of this kind in a row in the chat, this one included. */
+  attempt: number;
+}
+
 export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
@@ -331,6 +338,7 @@ export const api = {
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
   getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
   abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
   deleteRun: (id: string) => invoke<void>("delete_run", { id }),
