@@ -177,6 +177,11 @@ pub fn python_setting(st: &SharedState) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// The Python chosen in Settings, else the one found on this PC (remembered after the first look).
+pub fn local_python(st: &SharedState) -> Option<PathBuf> {
+    detect_python(st, false)
+}
+
 fn detect_python(st: &SharedState, refresh: bool) -> Option<PathBuf> {
     if let Some(p) = python_setting(st) {
         return Some(p);
