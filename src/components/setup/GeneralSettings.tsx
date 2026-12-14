@@ -5,6 +5,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
 import { Button, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle } from "../ui";
+import DataSettings from "./DataSettings";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
@@ -246,6 +247,8 @@ export default function GeneralSettings() {
         </div>
       </SettingGroup>
 
+      <DataSettings settings={settings} />
+
       <SettingGroup title="Setup">
         <SettingRow
           label="Setup wizard"
@@ -263,7 +266,7 @@ export default function GeneralSettings() {
           <li>
             Data leaves this PC only when you use a service: prompts go to the model provider you chose,
             {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
-            {" "}and literature search queries arXiv.
+            {" "}dataset search queries Hugging Face and Kaggle, and literature search queries arXiv.
           </li>
           {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: LabForge sees only the files it created in your Drive.</li>}
         </ul>
