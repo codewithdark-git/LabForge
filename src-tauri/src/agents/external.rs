@@ -4,6 +4,8 @@
 //! playbook to its system prompt, and normalizes its JSON event stream into
 //! message parts (text, reasoning, tool call/result, error).
 //!
+//! The same adapters also run one task for a sub-agent ([`run_task`]) and the Test button.
+//!
 //! Configuration lives in the `agent_configs` table. Environment variable VALUES
 //! are secrets (Credential Manager key `agent.<id>.<NAME>`); only the names are
 //! stored in `env_json`.
@@ -20,6 +22,7 @@ use serde_json::{json, Value};
 use tauri::State;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+use crate::agents::skills::{Access, AgentDef as SubAgent};
 use crate::chats::{TurnCtx, TurnOutcome, TurnSink};
 use crate::commands::CmdResult;
 use crate::db::{Message, Part, Project};
@@ -108,6 +111,11 @@ const AGENTS: [AgentDef; 4] = [
 
 fn agent_def(id: &str) -> Option<&'static AgentDef> {
     AGENTS.iter().find(|a| a.id == id)
+}
+
+/// Err with the list of agents when `id` is not one of them.
+pub fn known(id: &str) -> Result<(), String> {
+    agent_def(id).map(|_| ()).ok_or_else(|| unknown_agent(id))
 }
 
 fn unknown_agent(id: &str) -> String {
@@ -651,6 +659,14 @@ struct Inputs<'a> {
     text: String,
     extra: Vec<String>,
     provider: Option<RoutedProvider>,
+    /// One task for a sub-agent: no saved session, and only the tools its access needs.
+    once: Option<Once>,
+}
+
+#[derive(Clone, Copy)]
+struct Once {
+    access: Access,
+    web: bool,
 }
 
 #[derive(Clone)]
@@ -688,6 +704,12 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             if i.perm == "auto" {
                 args.extend([s("--allowedTools"), claude_auto_tools(&i.project.run_command)]);
             }
+            if let Some(o) = i.once {
+                args.push(s("--no-session-persistence"));
+                if o.web {
+                    args.extend([s("--allowedTools"), s("WebSearch,WebFetch")]);
+                }
+            }
             args.extend(i.extra.iter().cloned());
             if cmdline_len(&args) + i.text.len() > MAX_CMDLINE {
                 stdin = Some(i.text.clone()); // `claude -p` reads the prompt from stdin
@@ -709,6 +731,9 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                 }
             } else {
                 args.extend([s("--json"), s("--skip-git-repo-check"), s("-C"), i.project.path.clone()]);
+                if i.once.is_some() {
+                    args.push(s("--ephemeral"));
+                }
                 match i.perm {
                     "full" => args.push(s("--dangerously-bypass-approvals-and-sandbox")),
                     "plan" => args.extend([s("-s"), s("read-only")]),
@@ -752,7 +777,11 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             native = Some(sid.clone());
             args.extend([s("-p"), s("--mode"), s("json")]);
             args.extend([s("--append-system-prompt"), i.playbook.to_string()]);
-            args.extend([s("--session-id"), sid]);
+            if i.once.is_some() {
+                args.push(s("--no-session"));
+            } else {
+                args.extend([s("--session-id"), sid]);
+            }
             if let Some(p) = &i.provider {
                 // Pi has built-in providers for these presets; route via its
                 // provider flag and its standard key variable (never argv).
@@ -765,8 +794,11 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             if let Some(m) = &i.model {
                 args.extend([s("--model"), m.clone()]);
             }
-            if i.perm == "plan" {
-                args.extend([s("--tools"), s("read,grep,find,ls")]);
+            match i.once.map(|o| o.access) {
+                Some(Access::Run) => args.extend([s("--tools"), s("read,grep,find,ls,bash")]),
+                Some(Access::Write) => args.extend([s("--tools"), s("read,grep,find,ls,edit,write")]),
+                _ if i.perm == "plan" => args.extend([s("--tools"), s("read,grep,find,ls")]),
+                _ => {}
             }
             args.extend(i.extra.iter().cloned());
             args.push(guard_dash(i.text.clone()));
@@ -841,6 +873,8 @@ fn pi_provider(p: &RoutedProvider) -> Option<(&'static str, &'static str)> {
 
 pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let agent_id = ctx.chat.agent.clone();
+    let follow = crate::agents::skills::mentions_for_cli(&ctx.state, &ctx.project, &ctx.user_text);
+    ctx.user_text.push_str(&follow);
     let Some(def) = agent_def(&agent_id) else {
         let msg = unknown_agent(&agent_id);
         ctx.sink.error(&msg);
@@ -948,6 +982,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         text,
         extra,
         provider,
+        once: None,
     };
     let plan = match build_plan(&inputs) {
         Ok(p) => p,
@@ -1002,6 +1037,153 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             Err(anyhow!(msg))
         }
     }
+}
+
+/// Run one task on an installed agent CLI and return its final answer. `progress` gets its steps so far.
+/// What the agent may do follows from its tools; the caller has asked the user where that is needed.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_task(
+    app: &tauri::AppHandle,
+    st: &SharedState,
+    cli: &str,
+    project: &Project,
+    agent: &SubAgent,
+    task: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    progress: impl Fn(String) + Send + Sync + 'static,
+) -> Result<String, String> {
+    let def = agent_def(cli).ok_or_else(|| unknown_agent(cli))?;
+    let cfg = load_config(st, def.id).map_err(|e| format!("Could not read {} settings: {e}", def.name))?;
+    if !cfg.enabled {
+        return Err(format!("{} is turned off in Settings → Agents.", def.name));
+    }
+    let launch = proc::resolve(def.bin).ok_or_else(|| format!("{} is not installed. Install it with: {}", def.name, def.install_hint))?;
+    let mut model = agent.model.clone().or_else(|| cfg.model.clone());
+    let provider = match agent.provider_id.as_ref().or(cfg.provider_id.as_ref()) {
+        None => None,
+        Some(id) => {
+            let p = crate::llm::get_provider(st, id).map_err(|e| e.to_string())?;
+            model = model.or_else(|| p.default_model.clone().filter(|m| !m.is_empty()));
+            let r = RoutedProvider { name: p.name.clone(), preset: p.preset.clone(), base_url: p.base_url.clone(), key: crate::llm::provider_key(&p.id).filter(|k| !k.is_empty()) };
+            let ok = match def.kind {
+                Kind::Pi => pi_provider(&r).is_some(),
+                Kind::Claude => false,
+                _ => model.is_some(),
+            };
+            if !ok {
+                return Err(format!("{} cannot use the provider {}. Pick another provider for it, or its own login.", def.name, p.name));
+            }
+            Some(r)
+        }
+    };
+    let playbook = format!(
+        "{}\n\nYou are the \"{}\" agent inside LabForge, working for its main agent on the project \"{}\". Work on the task alone and \
+         finish with your final answer only: it is returned word for word to the main agent, so make it complete and cite sources.",
+        agent.prompt, agent.name, project.name
+    );
+    let has = |t: &str| agent.tools.iter().any(|x| x == t);
+    let inputs = Inputs {
+        def,
+        project,
+        playbook: &playbook,
+        model,
+        perm: match agent.access() {
+            Access::Read => "plan",
+            Access::Write => "ask",
+            Access::Run => "auto",
+        },
+        session: None,
+        text: task.to_string(),
+        extra: cfg.extra_args.as_deref().map(split_args).transpose().map_err(|e| format!("{} extra arguments: {e}", def.name))?.unwrap_or_default(),
+        provider,
+        once: Some(Once { access: agent.access(), web: has("web_search") || has("fetch_url") }),
+    };
+    let plan = build_plan(&inputs).map_err(|e| format!("{e:#}"))?;
+    let mut env = config_env(def.id, &cfg);
+    env.extend(plan.env.iter().cloned());
+    let mut sink = TurnSink::detached(app.clone(), st.clone(), move |m| progress(steps_log(&m.parts)));
+    let r = execute(&launch, def, &project.path, &plan, &env, &mut sink, cancel).await.map_err(|e| format!("{e:#}"))?;
+    if r.cancelled {
+        return Err("Cancelled".into());
+    }
+    let error = sink.msg.parts.iter().rev().find_map(|p| if let Part::Error { text } = p { Some(text.clone()) } else { None });
+    match (final_answer(&sink.msg.parts), error) {
+        (Some(a), None) => Ok(a),
+        (_, Some(e)) => Err(e),
+        (None, None) => Err(format!("{} finished without an answer.", def.name)),
+    }
+}
+
+/// One line per step of a CLI agent, like the built-in sub-agents show.
+fn steps_log(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        if let Part::Tool { name, input, status, .. } = p {
+            let v: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+            let what = ["path", "file_path", "filePath", "command", "pattern", "query", "url"].iter().find_map(|k| v[*k].as_str()).unwrap_or("");
+            let mark = match status.as_str() {
+                "running" => "…",
+                "done" => "✓",
+                _ => "✗",
+            };
+            out.push_str(&format!("{mark} {name} {}\n", what.lines().next().unwrap_or("").chars().take(80).collect::<String>()));
+        }
+    }
+    out
+}
+
+/// The text after the last step (the answer), else all text.
+fn final_answer(parts: &[Part]) -> Option<String> {
+    let text = |ps: &[Part]| {
+        let t = ps.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.trim()) } else { None }).collect::<Vec<_>>().join("\n\n");
+        (!t.trim().is_empty()).then(|| t.trim().to_string())
+    };
+    let after = parts.iter().rposition(|p| matches!(p, Part::Tool { .. })).map(|i| i + 1).unwrap_or(0);
+    text(&parts[after..]).or_else(|| text(parts))
+}
+
+#[derive(Serialize)]
+pub struct AgentTest {
+    ok: bool,
+    /// The reply, or what went wrong.
+    message: String,
+    ms: u64,
+}
+
+/// Settings → Agents → Test: one short question, in an empty folder, read-only.
+#[tauri::command]
+pub async fn test_agent(app: tauri::AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<AgentTest> {
+    let st = state.inner().clone();
+    let dir = st.data_dir.join("agent-test");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let project: Project = serde_json::from_value(json!({
+        "id": "agent-test", "name": "Test", "path": dir.to_string_lossy(), "runCommand": "", "defaultBackend": "local", "createdAt": 0
+    }))
+    .map_err(|e| e.to_string())?;
+    let agent = SubAgent {
+        name: "test".into(),
+        description: String::new(),
+        tools: vec!["read_file".into()],
+        prompt: "This is a connection test.".into(),
+        path: String::new(),
+        builtin: true,
+        runs_on: None,
+        provider_id: None,
+        model: None,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let t0 = std::time::Instant::now();
+    let run = run_task(&app, &st, &id, &project, &agent, "Reply with one short sentence: which model are you?", &cancel, |_| {});
+    let r = match tokio::time::timeout(Duration::from_secs(150), run).await {
+        Ok(r) => r,
+        // Dropping the run kills the process (kill_on_drop).
+        Err(_) => Err("No answer within 150 seconds. Open the agent in a terminal to see what it is waiting for (often a login).".into()),
+    };
+    let (ok, message) = match r {
+        Ok(a) => (true, a.chars().take(300).collect()),
+        Err(e) => (false, e),
+    };
+    Ok(AgentTest { ok, message, ms: t0.elapsed().as_millis() as u64 })
 }
 
 struct RunResult {
