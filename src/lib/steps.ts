@@ -66,7 +66,7 @@ const KINDS: { test: (n: string) => boolean; say: (names: string[]) => string }[
   { test: isEdit, say: (n) => { const f = unique(n); return f.length === 1 && f[0] ? `edited ${f[0]}` : `edited ${count(f.length, "file")}`; } },
   { test: isRead, say: (n) => { const f = unique(n); return f.length === 1 && f[0] ? `read ${f[0]}` : `read ${count(f.length, "file")}`; } },
   { test: (n) => /^(list_files|ls|glob|grep|search_files)$/i.test(n), say: () => "looked through the project" },
-  { test: (n) => /^(search_papers|hf_search|find_dataset|web_?search|fetch_url|web_?fetch)$/i.test(n), say: (n) => `searched ${count(n.length, "source")}` },
+  { test: (n) => /^(search_papers|get_paper|hf_search|find_dataset|web_?search|fetch_url|web_?fetch)$/i.test(n), say: (n) => `searched ${count(n.length, "source")}` },
   { test: (n) => n === "launch_run", say: (n) => (n.length === 1 ? "launched a run" : `launched ${n.length} runs`) },
   { test: (n) => /^(run_status|wait_for_run)$/.test(n), say: () => "checked runs" },
   { test: (n) => n === "delegate", say: (n) => `asked ${count(n.length, "sub-agent")}` },

@@ -171,8 +171,9 @@ function describeTool(name: string, input: string, running: boolean): [string, s
     case "write_file": return [ing("Writing", "Wrote"), str("path")];
     case "edit_file": return [ing("Editing", "Edited"), str("path")];
     case "run_shell": return [ing("Running", "Ran"), oneLine(str("command"), 80)];
-    case "search_papers": return [ing("Searching arXiv", "Searched arXiv"), str("query")];
+    case "search_papers": return [ing("Searching papers", "Searched papers"), str("query")];
     case "fetch_url": return [ing("Reading page", "Read page"), str("url")];
+    case "get_paper": return [ing("Getting paper", "Got paper"), oneLine(str("paper"), 90)];
     case "save_paper": return [ing("Saving paper", "Saved paper"), oneLine(str("title"), 90)];
     case "stop_run": return [ing("Stopping run", "Stopped run"), str("run_id")];
     case "launch_run": {
@@ -328,7 +329,7 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
   trackTiming(part);
   const now = useNow(running);
   const elapsed = toolElapsed(part, now);
-  const [verb, detail] = describeTool(part.name, part.input, running);
+  const [verb, detail] = describeTool(part.name, part.input, running || pending);
   const verdictWord = part.name === "record_experiment" && part.output ? /as (KEEP|DISCARD|CRASH|BASELINE)/.exec(part.output)?.[1] : undefined;
   // record_experiment verdicts, worded and toned like the Research page.
   const verdict = verdictWord ? EXPERIMENT_STATUS[verdictWord.toLowerCase() as keyof typeof EXPERIMENT_STATUS] : undefined;
