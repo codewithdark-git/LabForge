@@ -11,7 +11,7 @@ import {
   SquareTerminal, Target, UploadCloud, Users, Wrench,
 } from "lucide-react";
 import type { Message, Part, ToolStatus } from "../lib/api";
-import { useApp } from "../lib/store";
+import { useApp, type FileSpot } from "../lib/store";
 import { useChats } from "../lib/chats";
 import { AttachmentChip, splitAttachments } from "./Composer";
 import { MentionChip } from "./SlashMenu";
@@ -269,7 +269,7 @@ function trackTiming(part: ToolPart) {
 type DiffLine = { sign: "+" | "-"; text: string };
 interface StepInfo {
   kind: "shell" | "edit" | "read" | "other";
-  detail?: string; path?: string; command?: string; output?: string; exit?: number;
+  detail?: string; path?: string; at?: FileSpot; command?: string; output?: string; exit?: number;
   added?: number; removed?: number; diff?: DiffLine[];
 }
 
@@ -301,7 +301,10 @@ function stepInfo(part: ToolPart): StepInfo {
     const range = off || lim ? ` · lines ${off ?? 1}–${lim ? (off ?? 1) + lim - 1 : "end"}` : "";
     // Only project-relative paths can open in the Files panel.
     const rel = path && !/^([a-z]:|[\\/])/i.test(path) ? path : undefined;
-    return { kind: "read", path: rel, detail: path + range };
+    const pages = str("pages") || (num("pages") ? String(num("pages")) : "");
+    const page = parseInt(pages, 10);
+    const at: FileSpot | undefined = page > 0 ? { page } : off || lim ? { from: off ?? 1, to: lim ? (off ?? 1) + lim - 1 : undefined } : undefined;
+    return { kind: "read", path: rel, at, detail: path + (pages ? ` · page ${pages}` : range) };
   }
   return { kind: "other" };
 }
@@ -340,7 +343,7 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
   const opensFile = step.kind === "read" && !!step.path;
   const toggle = () => {
     // A read opens the file in the right panel; everything else expands in place.
-    if (opensFile && !running) useApp.getState().openFile(step.path!);
+    if (opensFile && !running) useApp.getState().openFile(step.path!, step.at);
     else d.toggle();
   };
   const word = STATUS_WORD[part.status];
