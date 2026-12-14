@@ -1,7 +1,8 @@
 //! local compute backend. See compute/mod.rs for the backend contract.
 //!
-//! The command runs through `cmd.exe /d /s /c "<command>"` in the project folder,
-//! so `&&`, pipes and quoting behave like a terminal. stdout and stderr are read
+//! The command runs in the project folder through `shell` (cmd.exe or PowerShell, the same
+//! Python and environment as the agent's own commands). Runs that may use the GPU start one
+//! at a time; later ones wait as "queued". stdout and stderr are read
 //! concurrently and appended to the run log in ~200 ms batches (whole lines, so
 //! `::lf::` metric lines are never split). Receipts in the run dir follow the
 //! runner protocol: `started`, then `exit.json` written atomically.
@@ -23,7 +24,7 @@ use crate::compute::{self, resources, Run, RunPatch};
 use crate::db::{self, Project};
 use crate::proc;
 use crate::state::SharedState;
-use crate::system;
+use crate::shell;
 
 /// Runs whose cancel was requested by the user (consumed by the waiter).
 static CANCEL_REQUESTED: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -59,13 +60,157 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e}\n")),
     }
 
-    let mut cmd = shell_command(&run.command);
+    let Some(ahead) = gpu_run_ahead(&st, &run) else {
+        return start(app, st, run, project).await;
+    };
+    // The GPU is taken: wait for it without holding up the caller.
+    let note = |id: &str| format!("Waiting for the GPU: {id} is using it");
+    compute::append_log(&app, &st, &run.id, &format!("[labforge] {} (one GPU run at a time on this PC)\n", note(&ahead)));
+    compute::update_run(&app, &st, &run.id, RunPatch { status: Some("queued".into()), note: Some(note(&ahead)), ..Default::default() })?;
+    let token = compute::watcher_token(&st, &run.id);
+    tauri::async_runtime::spawn(async move {
+        let mut shown = ahead;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = token.cancelled() => return,
+            }
+            // Cancelled, deleted or quitting while it waited.
+            if crate::lifecycle::quitting() || !compute::get_run(&st, &run.id).is_ok_and(|r| !r.is_terminal()) {
+                CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+                st.run_watchers.lock().unwrap().remove(&run.id);
+                return;
+            }
+            match gpu_run_ahead(&st, &run) {
+                Some(id) if id == shown => {}
+                Some(id) => {
+                    let _ = compute::update_run(&app, &st, &run.id, RunPatch { note: Some(note(&id)), ..Default::default() });
+                    shown = id;
+                }
+                None => break,
+            }
+        }
+        let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+            note: Some(compute::run_label(&run).unwrap_or_default()),
+            ..Default::default()
+        });
+        if let Err(e) = start(app.clone(), st.clone(), run.clone(), project).await {
+            compute::append_log(&app, &st, &run.id, &format!("\n[labforge] launch failed: {e:#}\n"));
+            let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+                status: Some("failed".into()),
+                note: Some(format!("launch failed: {e}")),
+                ..Default::default()
+            });
+        }
+    });
+    Ok(())
+}
+
+/// The earlier local run that has the GPU, if `run` needs it too. Background commands do not
+/// count (a server left running would block every run), nor does a PC without an NVIDIA GPU.
+fn gpu_run_ahead(st: &SharedState, run: &Run) -> Option<String> {
+    if !run.gpu || !compute::telemetry::has_gpu() {
+        return None;
+    }
+    let active = compute::list_active_runs(st).unwrap_or_default();
+    first_ahead(&active, run).map(|r| compute::run_label(r).unwrap_or_else(|| r.id.clone()))
+}
+
+fn first_ahead<'a>(active: &'a [Run], run: &Run) -> Option<&'a Run> {
+    active
+        .iter()
+        .filter(|r| {
+            r.backend == "local"
+                && r.gpu
+                && r.id != run.id
+                && r.handle.get("background").and_then(|b| b.as_bool()) != Some(true)
+                && (r.created_at, &r.id) < (run.created_at, &run.id)
+        })
+        .min_by_key(|r| (r.created_at, r.id.clone()))
+}
+
+const CHECK_PY: &str = include_str!("../../assets/lf_check.py");
+
+/// Problems worth knowing before a local run starts (missing packages, a CPU-only PyTorch,
+/// little free GPU memory or disk). Only reported: the run starts anyway.
+async fn preflight(st: &SharedState, run: &Run, cwd: &Path, dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let (s, c) = (st.clone(), cwd.to_path_buf());
+    let py = tokio::task::spawn_blocking(move || shell::project_python(&s, &c)).await.ok().flatten();
+    let script = python_script(&run.command);
+    match py {
+        None if run.command.contains("python") => out.push("no Python was found on this PC; set one in Settings".to_string()),
+        Some(py) => {
+            let check = dir.join("lf_check.py");
+            if std::fs::write(&check, CHECK_PY).is_ok() {
+                let mut c = proc::command(&py);
+                c.arg(&check)
+                    .arg(script.unwrap_or_default())
+                    .args([if run.gpu { "1" } else { "0" }, if compute::telemetry::has_gpu() { "1" } else { "0" }])
+                    .current_dir(cwd)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONDONTWRITEBYTECODE", "1")
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(Ok(o)) = tokio::time::timeout(Duration::from_secs(15), c.output()).await {
+                    out.extend(String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+                }
+                let _ = std::fs::remove_file(&check);
+            }
+        }
+        None => {}
+    }
+    if run.gpu {
+        if let Some((free, total)) = compute::telemetry::gpu_free_mb() {
+            if total > 0.0 && free < total * 0.5 {
+                out.push(format!("only {:.1} of {:.1} GB GPU memory is free; another program is using the GPU", free / 1024.0, total / 1024.0));
+            }
+        }
+    }
+    if let Some(free) = free_disk(cwd).filter(|f| *f < 5 * 1024 * 1024 * 1024) {
+        out.push(format!("only {:.1} GB free on the project's disk", free as f64 / 1_073_741_824.0));
+    }
+    out
+}
+
+/// The script of a plain `python [flags] script.py …` command. None when other commands run
+/// before it (they may install what it needs).
+fn python_script(command: &str) -> Option<String> {
+    let c = command.trim();
+    if c.contains(['&', '|', ';', '\n', '"', '\'']) {
+        return None;
+    }
+    let mut words = c.split_whitespace();
+    let prog = words.next()?.to_ascii_lowercase();
+    if !matches!(prog.trim_end_matches(".exe"), "python" | "python3" | "py") {
+        return None;
+    }
+    words.find(|w| !w.starts_with('-')).filter(|w| w.ends_with(".py")).map(str::to_string)
+}
+
+/// Free bytes on the disk that holds `path`.
+pub fn free_disk(path: &Path) -> Option<u64> {
+    let p = path.to_string_lossy().trim_start_matches(r"\\?\").to_ascii_lowercase();
+    sysinfo::Disks::new_with_refreshed_list()
+        .iter()
+        .filter(|d| p.starts_with(&d.mount_point().to_string_lossy().to_ascii_lowercase()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+}
+
+/// Start the process and hand it to the supervisor.
+async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
+    let cwd = PathBuf::from(&project.path);
+    let dir = compute::run_dir(&st, &run.id);
+    for w in preflight(&st, &run, &cwd, &dir).await {
+        compute::append_log(&app, &st, &run.id, &format!("[labforge] check: {w}\n"));
+    }
+    let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
+    let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
+    shell::set_env(&mut cmd, &st, &cwd).await;
     cmd.current_dir(&cwd)
         .env("LF_RUN_ID", &run.id)
         .env("LF_OUT", &dir)
-        .env("PYTHONUNBUFFERED", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -73,24 +218,22 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     if !run.gpu {
         cmd.env("CUDA_VISIBLE_DEVICES", "-1");
     }
-    if let Some(path) = path_with_python(&st) {
-        cmd.env("PATH", path);
-    }
 
     compute::append_log(
         &app,
         &st,
         &run.id,
         &format!(
-            "[labforge] run {} starting: {}\n[labforge] cwd: {}{}\n",
+            "[labforge] run {} starting: {}\n[labforge] shell: {}, folder: {}{}\n",
             run.id,
             run.command,
+            plan.shell.label(),
             cwd.display(),
             if run.gpu { "" } else { "  (GPU hidden: CUDA_VISIBLE_DEVICES=-1)" }
         ),
     );
 
-    let mut child = cmd.spawn().context("could not start cmd.exe for this run")?;
+    let mut child = cmd.spawn().with_context(|| format!("could not start {} for this run", plan.shell.label()))?;
     let pid = child.id().unwrap_or(0);
     proc::tie_to_app(Some(pid));
     let started_at = db::now_ms();
@@ -105,7 +248,11 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     }
     if let Err(e) = compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("running".into()),
-        handle: Some(serde_json::json!({ "pid": pid })),
+        handle: Some({
+            let mut h = run.handle.clone();
+            h["pid"] = serde_json::json!(pid);
+            h
+        }),
         started_at: Some(started_at),
         ..Default::default()
     }) {
@@ -543,31 +690,6 @@ fn final_status(code: i64, cancelled: bool) -> &'static str {
     }
 }
 
-#[cfg(windows)]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let comspec = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"));
-    let mut c = proc::command(comspec);
-    // /s: cmd strips the outer quotes and runs the rest verbatim.
-    c.raw_arg(format!("/d /s /c \"{command}\""));
-    c
-}
-
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let mut c = proc::command("sh");
-    c.arg("-c").arg(command);
-    c
-}
-
-/// PATH with the configured interpreter's folder (and its Scripts) in front.
-fn path_with_python(st: &SharedState) -> Option<std::ffi::OsString> {
-    let py = system::python_setting(st)?;
-    let dir = py.parent()?.to_path_buf();
-    let mut dirs = vec![dir.clone(), dir.join("Scripts")];
-    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    std::env::join_paths(dirs).ok()
-}
-
 /// Write a file atomically (tmp + rename).
 fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
@@ -687,6 +809,47 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_runs_wait_their_turn() {
+        let run = |id: &str, t: i64, backend: &str, gpu: bool, handle: serde_json::Value| Run {
+            id: id.into(),
+            project_id: "p".into(),
+            chat_id: None,
+            backend: backend.into(),
+            command: "python a.py".into(),
+            status: "running".into(),
+            exit_code: None,
+            external_url: None,
+            handle,
+            metrics: Default::default(),
+            note: None,
+            gpu,
+            created_at: t,
+            started_at: None,
+            ended_at: None,
+        };
+        let none = serde_json::json!({});
+        let active = vec![
+            run("run_bg", 1, "local", true, serde_json::json!({"background": true})),
+            run("run_cpu", 2, "local", false, none.clone()),
+            run("run_kaggle", 3, "kaggle", true, none.clone()),
+            run("run_b", 5, "local", true, none.clone()),
+            run("run_a", 4, "local", true, none.clone()),
+            run("run_me", 6, "local", true, none.clone()),
+            run("run_later", 7, "local", true, none),
+        ];
+        assert_eq!(first_ahead(&active, &active[5]).unwrap().id, "run_a");
+        assert!(first_ahead(&active, &active[4]).is_none(), "the first one starts");
+    }
+
+    #[test]
+    fn script_of_a_plain_python_command() {
+        assert_eq!(python_script("python -u src/train.py --lr 1").as_deref(), Some("src/train.py"));
+        assert_eq!(python_script("python -m pip install x"), None);
+        assert_eq!(python_script("pip install x && python a.py"), None);
+        assert!(free_disk(&std::env::temp_dir()).unwrap() > 0);
+    }
 
     #[test]
     fn a_reused_pid_is_not_the_run() {
