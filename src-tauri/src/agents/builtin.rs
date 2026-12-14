@@ -122,7 +122,9 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 {SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - wait_for_run parks this chat on a live run: LabForge starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
-- search_papers searches arXiv; fetch_url reads a web page as plain text.
+- search_papers searches arXiv and OpenAlex (all fields and publishers); get_paper takes a DOI, arXiv id, paper link or exact title,
+  saves the open-access PDF into literature/ and to the Literature page; then read it with read_file. fetch_url reads a web page as plain text.
+  Read a paper before you rely on its numbers or method; if there is no open copy, say that you only know the abstract.
 - Data: find_dataset (Hugging Face + Kaggle), inspect_dataset (size, columns, rows, licence), then {DATA}
   Private and gated data works through the accounts connected in Settings: never ask for a token, never print one, and
   never write one into code. Check the real columns before writing code. If access is refused, say exactly what the user must do.
@@ -748,7 +750,7 @@ fn effective_perm(mode: &str, autoresearch: bool) -> Perm {
 /// read-only commands (see [`is_read_only_command`]).
 const PLAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_papers", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
-    "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper",
+    "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper", "get_paper",
 ];
 
 /// Why Plan mode refuses this call, if it does.
@@ -1685,11 +1687,17 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "Force a shell (default: picked from the command's syntax)"},
               "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 120, max 1800)", "minimum": 1, "maximum": 1800}
           }, "required": ["command"]})),
-        f("search_papers", "Search arXiv for papers. Accepts keywords or arXiv ids.",
+        f("search_papers", "Search for papers on arXiv and OpenAlex together. Accepts keywords, a title, a DOI or arXiv ids.",
           json!({"type": "object", "properties": {
               "query": {"type": "string"},
+              "source": {"type": "string", "enum": ["arxiv", "openalex", "crossref", "semanticscholar"], "description": "Only one index (default: arXiv + OpenAlex)"},
               "max": {"type": "integer", "description": "Max results (default 8, max 25)", "minimum": 1, "maximum": 25}
           }, "required": ["query"]})),
+        f("get_paper", "Get one paper: its details and abstract, and its open-access PDF saved into the project's literature/ folder (and on the Literature page). Then read it with read_file.",
+          json!({"type": "object", "properties": {
+              "paper": {"type": "string", "description": "DOI, arXiv id, link to the paper, or its exact title"},
+              "note": {"type": "string", "description": "One line on why it matters for this project"}
+          }, "required": ["paper"]})),
         f("save_paper", "Save a paper to this project's Literature page so the user (and later chats) can find it. Use it for papers you rely on or recommend; one call per paper.",
           json!({"type": "object", "properties": {
               "title": {"type": "string"},
@@ -2058,6 +2066,9 @@ impl Tools {
             "edit_file" => self.edit_file(args),
             "run_shell" => self.run_shell(args, cancel).await,
             "search_papers" => self.search_papers(args).await,
+            "get_paper" => crate::scholar::tool_get(&self.st, &self.project, &self.chat_id, require(args, "paper")?, arg_str(args, "note").map(str::to_string))
+                .await
+                .map_err(|e| format!("{e:#}")),
             "fetch_url" => self.fetch_url(args).await,
             "launch_run" => self.launch_run(args).await,
             "run_status" => self.run_status(args),
@@ -2408,33 +2419,16 @@ impl Tools {
             return Err("query is empty".into());
         }
         let max = arg_u64(args, "max").unwrap_or(8).clamp(1, 25) as u32;
-        let papers = crate::lit::search_arxiv(&self.st, &query, max).await.map_err(|e| format!("{e:#}"))?;
-        if papers.is_empty() {
-            return Ok(format!("No arXiv results for \"{query}\". Try broader or different keywords."));
+        let (papers, notes) = crate::scholar::search(&self.st, &query, max, arg_str(args, "source")).await.map_err(|e| format!("{e:#}"))?;
+        let mut out = if papers.is_empty() {
+            format!("No papers found for \"{query}\". Try broader or different keywords.")
+        } else {
+            crate::scholar::render(&papers)
+        };
+        for n in notes {
+            out.push_str(&format!("\n\nNote: one index did not answer, so results may be missing. {n}"));
         }
-        let mut out = String::new();
-        for (i, p) in papers.iter().enumerate() {
-            let mut authors = p.authors.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-            if p.authors.len() > 4 {
-                authors.push_str(" et al.");
-            }
-            let summary: String = if p.summary.chars().count() > 500 {
-                format!("{}…", p.summary.chars().take(500).collect::<String>())
-            } else {
-                p.summary.clone()
-            };
-            out.push_str(&format!(
-                "{}. [arXiv:{}] {} ({})\n   {}\n   {}\n   {}\n\n",
-                i + 1,
-                p.id,
-                p.title,
-                p.published,
-                authors,
-                p.url,
-                summary
-            ));
-        }
-        Ok(out.trim_end().to_string())
+        Ok(out)
     }
 
     async fn fetch_url(&self, args: &Value) -> Result<String, String> {
@@ -2494,7 +2488,7 @@ impl Tools {
             || ctype.contains("xml")
             || ctype.contains("javascript");
         if !textual {
-            let hint = if ctype.contains("pdf") { " For arXiv papers, fetch the /abs/ page instead of the PDF." } else { "" };
+            let hint = if ctype.contains("pdf") { " For a paper, use get_paper: it saves the PDF and read_file reads it." } else { "" };
             return Err(format!("{final_url} returned non-text content ({ctype}, {}).{hint}", human_size(bytes.len() as u64)));
         }
         let body = String::from_utf8_lossy(&bytes).to_string();
