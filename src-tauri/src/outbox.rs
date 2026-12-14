@@ -405,6 +405,10 @@ fn notice_facts(n: &Notice) -> String {
             known = true;
         }
     }
+    if let Some(f) = p_str(p, "failure") {
+        out.push_str(&format!("why it failed (read from the log by LabForge):\n{f}\n"));
+        known = true;
+    }
     if let Some(t) = p_str(p, "logTail") {
         // Neutralize fences so log text cannot close the data block.
         let t = tail_chars(t, LOG_TAIL_CHARS).replace("```", "'''");
@@ -418,7 +422,8 @@ fn notice_facts(n: &Notice) -> String {
 }
 
 const REPORT: &str = "Report what is new in plain language: the outcome, key metrics vs earlier runs if known, anything abnormal, \
-     and the next experiment you would run (as a plan, not a question). If nothing matters, reply exactly NOTHING_NEW.";
+     and the next experiment you would run (as a plan, not a question). For a failed run, follow \"When a run or command \
+     fails\". If nothing matters, reply exactly NOTHING_NEW.";
 const HELD: &str = "These events happened after LabForge was closed or reopened. The user has not asked you to continue yet. \
      Use them when the user writes next.";
 
