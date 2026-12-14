@@ -710,6 +710,7 @@ async fn follow_once(app: &AppHandle, st: &SharedState, run_id: &str, kref: &str
         .kill_on_drop(true);
     let mut child = c.spawn().context("could not start the Kaggle CLI")?;
     let pid = child.id();
+    proc::tie_to_app(pid);
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout from the Kaggle CLI"))?;
     let stderr = child.stderr.take();
     let err_task = tokio::spawn(async move {
@@ -1739,6 +1740,7 @@ pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, S
         .kill_on_drop(true);
     let child = c.spawn().context("could not start the Kaggle CLI")?;
     let pid = child.id();
+    proc::tie_to_app(pid);
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(res) => {
             let out = res.context("the Kaggle CLI failed")?;
