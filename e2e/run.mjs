@@ -9,9 +9,10 @@
 // (If the installed LabForge is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, kaggle, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labforge-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
+//   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
 //   node e2e/run.mjs --keep               # keep the test projects (default: delete them when all pass)
 //
 // Kaggle suites create private notebooks lf-run-<id> and, for the large project, a private
@@ -29,10 +30,11 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,agent,data,recover,kaggle,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
+const CLI = opt("--cli");
 const RUN_TIMEOUT_MS = Number(opt("--timeout-min") ?? 30) * 60_000;
 const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
 
@@ -524,6 +526,47 @@ if (ONLY.includes("agent")) {
     const p = list.find((x) => /attention is all you need/i.test(x.title));
     assert(p, `not in the list: ${JSON.stringify(list.map((x) => x.title))}`);
     assert(p.chatId === c.id, "the saved paper does not point to its chat");
+  });
+}
+
+// A helper picked with / in the message, on LabForge and on an installed agent CLI (--cli pi).
+if (ONLY.includes("subagents")) {
+  const { dir } = makeProject("subagents");
+  const p = await newProject("subagents", dir, "local");
+  const ask = "Which loss values does check.py print? Use the explorer.\n\nUsing: `/explorer` (agent)";
+  const explore = async (name) => {
+    const c = await newChat(p.id, "auto", name);
+    const parts = await turn(c.id, ask);
+    const d = toolCalls(parts, "delegate").at(-1);
+    assert(d?.status === "done" && d.input.includes("explorer"), `delegate: ${d?.status} ${d?.output ?? answerText(parts)}`);
+    assert(/0\.25/.test(answerText(parts)), `the answer misses the values: ${answerText(parts).slice(0, 300)}`);
+  };
+  await check("subagents", "a mentioned helper does the work", () => explore("E2E explorer"));
+  if (CLI) {
+    await check("subagents", `the helper runs on ${CLI}`, async () => {
+      const was = (await invoke("get_settings"))["agents.roles"]?.explorer ?? { runsOn: null, providerId: null, model: null, tools: null };
+      await invoke("save_agent_role", { name: "explorer", config: { runsOn: CLI, providerId: null, model: null, tools: null } });
+      try { await explore(`E2E explorer on ${CLI}`); } finally { await invoke("save_agent_role", { name: "explorer", config: was }); }
+    });
+  }
+}
+
+// Several Kaggle runs at once: one goes into Kaggle's queue, the others wait in LabForge.
+if (ONLY.includes("queue") && kaggleReady) {
+  const p = await newProject("queue", makeProject("queue").dir, "kaggle");
+  await check("queue", "later Kaggle runs wait for their turn, then run", async () => {
+    const [a, b, c] = await Promise.all([1, 2, 3].map((n) => invoke("launch_run", { input: { projectId: p.id, backend: "kaggle", command: "python check.py", gpu: false, note: `queue ${n}` } })));
+    const order = [a, b, c].sort((x, y) => x.createdAt - y.createdAt || (x.id < y.id ? -1 : 1));
+    const held = (await Promise.all(order.slice(1).map((r) => invoke("get_run", { id: r.id })))).filter((r) => r.handle?.waiting);
+    assert(held.length, "no run waited");
+    assert(/^Waiting for its turn: queue \d is still/.test(held[0].note), held[0].note);
+    // The last one is stopped while it waits: nothing of it reaches Kaggle.
+    const stopped = await invoke("cancel_run", { id: order[2].id });
+    assert(stopped.status === "cancelled" && !stopped.externalUrl, `${stopped.status} ${stopped.externalUrl ?? ""}`);
+    const [x, y] = [await waitRun(order[0].id), await waitRun(order[1].id)];
+    assert(x.status === "succeeded" && y.status === "succeeded", `${x.status} ${x.note}, ${y.status} ${y.note}`);
+    assert(y.metrics.loss === 0.25, JSON.stringify(y.metrics));
+    return `${held.length} waited; second pushed ${Math.round((y.handle.timing.pushedAt - x.handle.timing.pushedAt) / 1000)} s after the first`;
   });
 }
 
