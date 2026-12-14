@@ -528,7 +528,7 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> anyhow::Resu
 
 fn note_is_ours(note: Option<&str>) -> bool {
     let n = note.unwrap_or("");
-    n.is_empty() || n == QUEUED_NOTE || n == RUNNING_NOTE || LEGACY_NOTES.contains(&n) || n.starts_with(STATUS_FAIL_NOTE)
+    n.is_empty() || n == QUEUED_NOTE || n == RUNNING_NOTE || n == crate::progress::FETCHING_NOTE || LEGACY_NOTES.contains(&n) || n.starts_with(STATUS_FAIL_NOTE)
 }
 
 /// Set "queued"/"running" (and our note) when it differs from what is stored.
@@ -895,6 +895,7 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
     let kdir = compute::run_dir(st, &run.id).join("kaggle");
     let out_dir = kdir.join("output");
     let _ = std::fs::create_dir_all(&out_dir);
+    let _ = compute::update_run(app, st, &run.id, RunPatch { note: Some(crate::progress::FETCHING_NOTE.into()), ..Default::default() });
 
     let mut download_err: Option<String> = None;
     for attempt in 0..3u32 {
