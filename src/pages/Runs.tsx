@@ -22,6 +22,7 @@ import { MenuItem, MenuSeparator, Popover } from "../components/PermissionPicker
 import StatusBadge from "../components/StatusBadge";
 import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
 import ResourceChart, { RESOURCE_CHART_H, isGpuSample } from "../components/ResourceChart";
+import FailureDetails from "../components/FailureDetails";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
 
@@ -654,6 +655,12 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               </Tooltip>
             </div>
           </div>
+
+          {(run.status === "failed" || run.status === "lost") && (
+            <section aria-label="Why it failed" className="rounded-lg bg-surface px-4 py-3 shadow-sheet empty:hidden">
+              <FailureDetails runId={run.id} />
+            </section>
+          )}
 
           {confirmDel && (
             <InlineConfirm
