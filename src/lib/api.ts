@@ -93,7 +93,7 @@ export interface Message {
   hidden?: boolean;
 }
 
-export type ChatState = "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "error";
+export type ChatState = "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "paused" | "error";
 export interface ChatStatus { chatId: string; state: ChatState; message: string; updatedAt: number }
 
 export interface Notice {

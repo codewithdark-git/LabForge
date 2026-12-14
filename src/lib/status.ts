@@ -16,8 +16,8 @@ export const isTerminalRun = (s: RunStatus) => TERMINAL_RUN.includes(s);
 
 /** The agent is actively doing something in this chat (a turn is in flight). */
 export const isBusy = (s?: ChatState | null) => s === "thinking" || s === "running_tools" || s === "waiting_approval";
-/** Worth a dot in the nav: busy, parked on a run, or failed. */
-export const needsEye = (s?: ChatState | null) => isBusy(s) || s === "waiting_run";
+/** Worth a dot in the nav: busy, parked on a run, or paused until the user continues. */
+export const needsEye = (s?: ChatState | null) => isBusy(s) || s === "waiting_run" || s === "paused";
 
 export interface ComputeSample { t: number; cpu: number; ram: number | null; gpus: (number | null)[] }
 
