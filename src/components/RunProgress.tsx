@@ -67,6 +67,14 @@ export function RunCard({ runId }: { runId: string }) {
   }, [runId]);
   const p = useRunProgress(run);
   const live = !!run && !isTerminalRun(run.status);
+  const [why, setWhy] = useState<string | null>(null);
+  const failed = run?.status === "failed";
+  useEffect(() => {
+    if (!failed) return;
+    let alive = true;
+    api.runFailure(runId).then((f) => { if (alive) setWhy(f?.title ?? null); }, () => { /* the status alone still says it failed */ });
+    return () => { alive = false; };
+  }, [failed, runId]);
   const now = useNow(live);
 
   if (gone) return <p className="text-xs text-fg-subtle">Run <span className="font-mono">{runId}</span> was deleted.</p>;
@@ -94,6 +102,7 @@ export function RunCard({ runId }: { runId: string }) {
         {[word, backendLabel(run.backend), run.gpu && run.backend === "kaggle" ? accel ?? "GPU" : null, took != null && took >= 1000 ? formatClock(took) : null].filter(Boolean).join(" · ")}
         {metrics.map(([k, v]) => <span key={k}> · {k} <span className="text-fg-muted">{fmtMetric(v)}</span></span>)}
       </div>
+      {failed && why && <p className="mt-1 pl-4 text-xs text-fg-muted">{why}.</p>}
       {live && p?.reason && <p className="mt-1 pl-4 text-xs text-fg-muted">{p.reason}</p>}
       {live && <RunProgressLine p={p} className="mt-2 pl-4" />}
       {live && !!p?.tail.length && (
