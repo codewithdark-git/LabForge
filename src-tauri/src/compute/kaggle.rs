@@ -124,7 +124,8 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     // Held until the kernel is pushed, so another run of this project cannot replace the
     // dataset version in between (see upload_snapshot).
     let mut _dataset_lock = None;
-    let mut dataset_sources: Vec<String> = Vec::new();
+    let inputs = crate::datasets::for_kaggle(&app, &st, &run).await?;
+    let mut dataset_sources = inputs.datasets;
     if script.is_empty() || script.len() >= EMBED_LIMIT {
         _dataset_lock = Some(project_lock(&project.id).lock_owned().await);
         let file = snapshot_file_name(&run.id);
@@ -154,7 +155,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         "enable_tpu": false,
         "enable_internet": true,
         "dataset_sources": dataset_sources,
-        "competition_sources": [],
+        "competition_sources": inputs.competitions,
         "kernel_sources": [],
     });
     if let Some(a) = &accelerator {
@@ -1467,10 +1468,64 @@ async fn upload_snapshot(
     })
     .await
     .map_err(|e| anyhow!("staging task failed: {e}"))??;
-    let result = upload_staged(app, st, run_id, project_id, cli, env, &dref, &dir).await;
+    let what = Upload {
+        what: "code dataset",
+        title: format!("LabForge code {project_id}"),
+        intro: format!("the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}"),
+        folders: "skip",
+        timeout: PUSH_TIMEOUT,
+    };
+    let result = upload_staged(app, st, run_id, &what, cli, env, &dref, &dir).await;
     // The staged file duplicates snapshot.zip; drop it whether or not the upload worked.
     let _ = std::fs::remove_file(&staged);
     result.map(|_| dref)
+}
+
+/// How one upload is named and sent.
+struct Upload {
+    what: &'static str,
+    title: String,
+    intro: String,
+    /// The CLI's `-r` mode for subfolders: "skip" | "zip" (Kaggle unpacks them again).
+    folders: &'static str,
+    timeout: Duration,
+}
+
+/// Put the folder of a downloaded dataset on Kaggle as the private dataset `dref`.
+pub(crate) async fn upload_data(
+    app: &AppHandle,
+    st: &SharedState,
+    run_id: &str,
+    dref: &str,
+    title: &str,
+    data: &Path,
+    skip: &str,
+) -> anyhow::Result<()> {
+    let (user, key) = kaggle_auth::credentials(st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Kaggle"))?;
+    let cli = kaggle_auth::kaggle_cli_async(st).await.ok_or_else(|| anyhow!("Install the Kaggle CLI in Settings → Kaggle"))?;
+    let env = cli_env(st, run_id, &user, &key)?;
+    // Staged next to the data, so the files are hard links and take no extra space.
+    let stage = data.with_file_name(format!(".upload-{run_id}"));
+    let (from, to, skip) = (data.to_path_buf(), stage.clone(), skip.to_string());
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to)?;
+        for e in std::fs::read_dir(&from)?.flatten().filter(|e| e.file_name().to_string_lossy() != skip.as_str()) {
+            crate::hf::copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    })
+    .await??;
+    let what = Upload {
+        what: "dataset",
+        title: title.to_string(),
+        intro: format!("uploading to the private dataset {dref}"),
+        folders: "zip",
+        timeout: Duration::from_secs(4 * 3600),
+    };
+    let r = upload_staged(app, st, run_id, &what, &cli, &env, dref, &stage).await;
+    let _ = std::fs::remove_dir_all(&stage);
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1478,14 +1533,14 @@ async fn upload_staged(
     app: &AppHandle,
     st: &SharedState,
     run_id: &str,
-    project_id: &str,
+    up: &Upload,
     cli: &proc::Launch,
     env: &[(String, String)],
     dref: &str,
     dir: &Path,
 ) -> anyhow::Result<()> {
     let meta = serde_json::json!({
-        "title": format!("LabForge code {project_id}"),
+        "title": up.title,
         "id": dref,
         "licenses": [{ "name": "unknown" }],
     });
@@ -1496,10 +1551,11 @@ async fn upload_staged(
         StatusRead::Found(s) => Some(s),
         StatusRead::Absent => None,
         StatusRead::Unauthorized(text) => bail!(
-            "Kaggle rejected the stored credentials while checking the code dataset {dref} — create a new API token at kaggle.com/settings and save it in Settings → Compute.\n{text}"
+            "Kaggle rejected the stored credentials while checking the {} {dref} — create a new API token at kaggle.com/settings and save it in Settings → Kaggle.\n{text}", up.what
         ),
         StatusRead::Unknown(text) => bail!(
-            "could not check the Kaggle code dataset {dref}; launch the run again in a moment:\n{}",
+            "could not check the Kaggle {} {dref}; launch the run again in a moment:\n{}",
+            up.what,
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text }
         ),
     };
@@ -1507,21 +1563,19 @@ async fn upload_staged(
         app,
         st,
         run_id,
-        &format!(
-            "[labforge] the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}\n"
-        ),
+        &format!("[labforge] {}\n", up.intro),
     );
     let dir_arg = dir.display().to_string();
     let message = format!("LabForge run {run_id}");
-    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", "skip", "-q"];
+    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", up.folders, "-q"];
     let mut out = if before.is_some() {
-        run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?
+        run_cli(cli, &version_args, env, up.timeout).await?
     } else {
-        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", "skip", "-q"], env, PUSH_TIMEOUT).await?
+        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", up.folders, "-q"], env, up.timeout).await?
     };
     if before.is_none() && upload_failed(&out) && out.text.to_lowercase().contains("already") {
         // Created in the meantime (or the status check missed it): add a version instead.
-        out = run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?;
+        out = run_cli(cli, &version_args, env, up.timeout).await?;
     }
     if upload_failed(&out) {
         let text = out.text.trim();
@@ -1534,7 +1588,7 @@ async fn upload_staged(
             );
         }
         bail!(
-            "uploading the code to the Kaggle dataset {dref} failed:\n{}",
+            "uploading to the Kaggle dataset {dref} failed:\n{}",
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { text }
         );
     }
@@ -1555,7 +1609,7 @@ async fn upload_staged(
             };
             // An older version's status says nothing about this upload.
             if newer && (s.status.contains("error") || s.status.contains("failed")) {
-                bail!("Kaggle could not process the code dataset {dref} (status: {})", s.status);
+                bail!("Kaggle could not process the {} {dref} (status: {})", up.what, s.status);
             }
             if newer && s.status.contains("ready") {
                 compute::append_log(
@@ -1563,8 +1617,8 @@ async fn upload_staged(
                     st,
                     run_id,
                     &match s.version {
-                        Some(v) => format!("[labforge] code dataset ready (version {v})\n"),
-                        None => "[labforge] code dataset ready\n".to_string(),
+                        Some(v) => format!("[labforge] {} ready (version {v})\n", up.what),
+                        None => format!("[labforge] {} ready\n", up.what),
                     },
                 );
                 return Ok(());
@@ -1573,7 +1627,8 @@ async fn upload_staged(
         }
         if started.elapsed() >= DATASET_READY_TIMEOUT {
             bail!(
-                "the code dataset {dref} was not ready after {} minutes (last status: {}); launch the run again",
+                "the {} {dref} was not ready after {} minutes (last status: {}); launch the run again",
+                up.what,
                 DATASET_READY_TIMEOUT.as_secs() / 60,
                 if last.is_empty() { "unknown" } else { &last }
             );
