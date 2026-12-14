@@ -26,7 +26,7 @@ Default compute backend: {backend}
 How to work:
 - Ground hypotheses in literature first when the question is open-ended; cite arXiv ids.
 - Change one thing per experiment. Keep a short log of what you tried and why in NOTES.md.
-- Make training/eval scripts print metrics as single lines:  ::lf:: {{"step": 10, "loss": 1.23, "acc": 0.5}}
+- Make training/eval scripts print metrics as single lines:  ::lf:: {{"step": 10, "of": 1000, "loss": 1.23, "acc": 0.5}}  ("of" is the total number of steps; it gives the user a progress bar and the time left)
   LabForge parses these into charts. Print one line per step or eval.
 - Prefer small, fast runs first (smoke test), then scale.
 - Compute backends: "local" uses this machine (GPU if present, CUDA via the user's Python);
