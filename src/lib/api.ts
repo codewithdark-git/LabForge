@@ -201,6 +201,13 @@ export interface RunFailure {
   attempt: number;
 }
 
+/** Where a run is right now (the same for Kaggle and this PC). */
+export interface RunProgress {
+  stage: "preparing" | "queued" | "running" | "finishing" | "done";
+  reason?: string | null; step?: number | null; total?: number | null; unit: "step" | "epoch";
+  elapsedMs?: number | null; leftMs?: number | null; tail: string[];
+}
+
 export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
@@ -338,6 +345,7 @@ export const api = {
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
   getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
   abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
