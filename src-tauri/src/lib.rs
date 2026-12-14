@@ -8,6 +8,7 @@ pub mod compute;
 pub mod db;
 pub mod files;
 pub mod hf;
+pub mod lifecycle;
 mod kaggle_auth;
 pub mod lit;
 pub mod llm;
@@ -30,6 +31,14 @@ use state::{AppState, SharedState};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First: a second start only brings the running window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -55,10 +64,18 @@ pub fn run() {
                 db::get_setting::<bool>(&st, "hf.private").unwrap_or(true),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            lifecycle::recover(&st);
             compute::resume_all(app.handle(), &st);
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && lifecycle::on_close_requested(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             // core
@@ -153,9 +170,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building LabForge")
-        .run(|_, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                term::close_all();
+                lifecycle::stop_everything(app);
             }
         });
 }
