@@ -124,11 +124,19 @@ pub struct TurnSink {
     state: SharedState,
     pub msg: Message,
     last_flush: Instant,
+    /// Set for work inside a turn (a sub-agent on a CLI): updates go here instead of the chat.
+    watch: Option<Box<dyn Fn(&Message) + Send + Sync>>,
 }
 
 impl TurnSink {
     pub fn new(app: AppHandle, state: SharedState, msg: Message) -> Self {
-        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1) }
+        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), watch: None }
+    }
+
+    /// A sink that is never saved or shown as a message; `watch` sees every update.
+    pub fn detached(app: AppHandle, state: SharedState, watch: impl Fn(&Message) + Send + Sync + 'static) -> Self {
+        let msg = Message { role: "assistant".into(), ..Default::default() };
+        Self { watch: Some(Box::new(watch)), ..Self::new(app, state, msg) }
     }
 
     pub fn text_delta(&mut self, s: &str) {
@@ -212,6 +220,10 @@ impl TurnSink {
             return;
         }
         self.last_flush = Instant::now();
+        if let Some(w) = &self.watch {
+            w(&self.msg);
+            return;
+        }
         let _ = db::save_message(&self.state, &self.msg);
         let _ = self.app.emit("chat://update", &self.msg);
     }
