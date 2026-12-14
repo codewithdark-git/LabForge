@@ -1040,6 +1040,7 @@ async fn execute(
         .spawn()
         .map_err(|e| anyhow!("Could not start {} ({}): {e}", def.name, launch.program.display()))?;
     let pid = child.id();
+    proc::tie_to_app(pid);
 
     if let (Some(input), Some(mut w)) = (plan.stdin.clone(), child.stdin.take()) {
         tokio::spawn(async move {
