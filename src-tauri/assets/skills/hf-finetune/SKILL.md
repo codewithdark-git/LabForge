@@ -9,7 +9,7 @@ description: Fine-tune a Hugging Face model (transformers Trainer or TRL SFT) on
 
 - `hf_search` kind=models for candidate checkpoints (prefer popular, recent, right size for the GPU:
   ~1B params max for a T4 16 GB with full fine-tuning in bf16/fp16, larger only with LoRA).
-- `hf_search` kind=datasets, then `hf_dataset_info` to confirm splits, column names and a few rows.
+- `find_dataset`, then `inspect_dataset` to confirm splits, column names and a few rows.
   Map the real column names in code; never guess them.
 
 ## 2. Script skeleton (train.py)
