@@ -5,6 +5,7 @@ pub mod chats;
 pub mod commands;
 pub mod context_map;
 pub mod compute;
+pub mod datasets;
 pub mod db;
 pub mod files;
 pub mod hf;
@@ -138,6 +139,10 @@ pub fn run() {
             papers::list_project_papers,
             papers::save_project_paper,
             papers::delete_project_paper,
+            // datasets
+            datasets::list_datasets,
+            datasets::delete_dataset,
+            datasets::datasets_dir,
             // hugging face
             hf::hf_status,
             hf::hf_save,
