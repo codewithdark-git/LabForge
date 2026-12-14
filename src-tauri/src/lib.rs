@@ -19,6 +19,7 @@ pub mod outbox;
 pub mod papers;
 mod pdf;
 pub mod proc;
+pub mod progress;
 pub mod secrets;
 pub mod shell;
 pub mod state;
@@ -142,6 +143,7 @@ pub fn run() {
             papers::delete_project_paper,
             // datasets
             failure::run_failure,
+            progress::run_progress,
             datasets::list_datasets,
             datasets::delete_dataset,
             datasets::datasets_dir,
