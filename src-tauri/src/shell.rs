@@ -279,8 +279,9 @@ pub fn project_python(st: &SharedState, project_dir: &Path) -> Option<PathBuf> {
 
 /// The saved Hugging Face and Kaggle accounts as the variables their libraries read, so
 /// private data loads without a login. Off with the setting "compute.passTokens". The values
-/// are masked in logs and command output.
-fn account_env(st: &SharedState) -> Vec<(String, String)> {
+/// are masked in logs. Only tracked runs get them: the agent's own shell commands do not, because
+/// masking cannot stop a command from sending a token somewhere.
+pub fn account_env(st: &SharedState) -> Vec<(String, String)> {
     if !crate::db::get_setting::<bool>(st, "compute.passTokens").unwrap_or(true) {
         return Vec::new();
     }
@@ -300,11 +301,9 @@ fn account_env(st: &SharedState) -> Vec<(String, String)> {
     v
 }
 
-/// The environment every command gets: one Python in front of PATH, UTF-8, unbuffered output,
-/// and the connected accounts.
+/// The environment every command gets: one Python in front of PATH, UTF-8, unbuffered output.
 pub async fn set_env(cmd: &mut tokio::process::Command, st: &SharedState, project_dir: &Path) {
     cmd.env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    cmd.envs(account_env(st));
     let (s, dir) = (st.clone(), project_dir.to_path_buf());
     let py = tokio::task::spawn_blocking(move || project_python(&s, &dir)).await.ok().flatten();
     if let Some(home) = py.as_deref().and_then(Path::parent) {

@@ -208,6 +208,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
     let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
     let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
     shell::set_env(&mut cmd, &st, &cwd).await;
+    cmd.envs(shell::account_env(&st));
     cmd.current_dir(&cwd)
         .env("LF_RUN_ID", &run.id)
         .env("LF_OUT", &dir)
