@@ -25,7 +25,7 @@ fn cap(s: &str, n: usize) -> String {
 }
 
 fn one_line(args: &Value) -> String {
-    for k in ["query", "path", "url", "dataset", "name", "run_id"] {
+    for k in ["query", "path", "url", "paper", "dataset", "name", "run_id"] {
         if let Some(v) = args.get(k).and_then(Value::as_str) {
             return v.chars().take(80).collect();
         }

@@ -244,7 +244,7 @@ pub fn tool_use(st: &AppState, project: &Project, args: &Value) -> Result<String
 
 /// Tools a sub-agent may use (all read-only or Hub/web lookups).
 pub const SUB_TOOLS: &[&str] =
-    &["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
+    &["list_files", "read_file", "search_papers", "get_paper", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
 
 fn builtin_agents() -> Vec<AgentDef> {
     let mk = |name: &str, description: &str, tools: &[&str], prompt: &str| AgentDef {
@@ -259,7 +259,7 @@ fn builtin_agents() -> Vec<AgentDef> {
         mk(
             "researcher",
             "Literature and Hub research: finds papers, models, datasets and reference implementations, and returns a short cited summary.",
-            &["search_papers", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "read_file", "list_files"],
+            &["search_papers", "get_paper", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "read_file", "list_files"],
             "You are a research assistant. Search arXiv and the Hugging Face Hub, read the most relevant sources, and return \
              a concise, cited answer (arXiv ids, Hub repo ids, URLs). Prefer recent, well-cited work and working code. \
              Report concrete numbers (datasets, metrics, hyperparameters) when you find them. 300-900 words.",
