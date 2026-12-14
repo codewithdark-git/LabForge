@@ -22,6 +22,8 @@ pub struct SavedPaper {
     pub url: Option<String>,
     /// One line on why it matters for the project.
     pub note: Option<String>,
+    /// The PDF inside the project ("literature/…"), when one was saved.
+    pub pdf_path: Option<String>,
     /// The chat it was saved from (agent saves).
     pub chat_id: Option<String>,
     pub created_at: i64,
@@ -37,6 +39,9 @@ pub struct PaperInput {
     pub source: Option<String>,
     pub url: Option<String>,
     pub note: Option<String>,
+    /// Set by LabForge after a download, never by a caller.
+    #[serde(skip)]
+    pub pdf_path: Option<String>,
 }
 
 fn clean(s: Option<String>) -> Option<String> {
@@ -78,10 +83,11 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SavedPaper> {
         chat_id: r.get(8)?,
         created_at: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
         updated_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+        pdf_path: r.get(11)?,
     })
 }
 
-const COLS: &str = "id,project_id,title,authors_json,year,source,url,note,chat_id,created_at,updated_at";
+const COLS: &str = "id,project_id,title,authors_json,year,source,url,note,chat_id,created_at,updated_at,pdf_path";
 
 pub fn list(st: &AppState, project_id: &str) -> Result<Vec<SavedPaper>> {
     let db = st.db.lock().unwrap();
@@ -117,15 +123,16 @@ pub fn save(st: &AppState, project_id: &str, chat_id: Option<&str>, input: Paper
         chat_id: existing.as_ref().and_then(|e| e.chat_id.clone()).or_else(|| chat_id.map(str::to_string)),
         created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
         updated_at: now,
+        pdf_path: input.pdf_path.or_else(|| existing.as_ref().and_then(|e| e.pdf_path.clone())),
     };
     db.execute(
-        "INSERT INTO papers(id,project_id,key,title,authors_json,year,source,url,note,chat_id,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+        "INSERT INTO papers(id,project_id,key,title,authors_json,year,source,url,note,chat_id,created_at,updated_at,pdf_path)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
          ON CONFLICT(id) DO UPDATE SET title=excluded.title, authors_json=excluded.authors_json, year=excluded.year,
-         source=excluded.source, url=excluded.url, note=excluded.note, chat_id=excluded.chat_id, updated_at=excluded.updated_at",
+         source=excluded.source, url=excluded.url, note=excluded.note, chat_id=excluded.chat_id, updated_at=excluded.updated_at, pdf_path=excluded.pdf_path",
         params![
             p.id, p.project_id, key, p.title, serde_json::to_string(&p.authors)?, p.year, p.source, p.url, p.note,
-            p.chat_id, p.created_at, p.updated_at
+            p.chat_id, p.created_at, p.updated_at, p.pdf_path
         ],
     )?;
     Ok((p, existing.is_none()))
@@ -163,6 +170,9 @@ pub fn prompt_block(st: &AppState, project_id: &str) -> String {
         }
         if let Some(n) = &p.note {
             s.push_str(&format!(": {n}"));
+        }
+        if let Some(f) = &p.pdf_path {
+            s.push_str(&format!(" [PDF: {f}]"));
         }
         s.push('\n');
     }

@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS papers(
 
 /// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.
 const COLUMN_MIGRATIONS: &[&str] = &[
+    "ALTER TABLE papers ADD COLUMN pdf_path TEXT",
     "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
     "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
