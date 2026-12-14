@@ -18,6 +18,7 @@ pub mod papers;
 mod pdf;
 pub mod proc;
 pub mod secrets;
+pub mod shell;
 pub mod state;
 pub mod system;
 pub mod term;
