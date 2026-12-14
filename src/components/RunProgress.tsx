@@ -3,7 +3,7 @@
 // which also gives them to the agent.
 import { useEffect, useState } from "react";
 import { Square } from "lucide-react";
-import { api, errText, events, type Run, type RunProgress } from "../lib/api";
+import { KAGGLE_ACCELERATORS, api, errText, events, type Run, type RunProgress } from "../lib/api";
 import { backendLabel } from "../lib/labels";
 import { RUN_STATUS_TEXT, acceleratorLabel, isTerminalRun, runLabel } from "../lib/status";
 import { useApp } from "../lib/store";
@@ -47,6 +47,29 @@ export function RunProgressLine({ p, className }: { p: RunProgress | null; class
         <span>{p.unit} {p.step.toLocaleString()}{p.total ? ` of ${p.total.toLocaleString()}` : ""}</span>
         {p.leftMs != null && <span>about {shortDuration(p.leftMs)} left</span>}
       </div>
+    </div>
+  );
+}
+
+/** Ways out for a run that has been in Kaggle's queue for a long time. Nothing otherwise. */
+export function QueueHelp({ run, className }: { run: Run; className?: string }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (run.backend !== "kaggle" || run.status !== "queued" || !run.handle?.longQueue) return null;
+  const move = async (to: string | null) => {
+    setBusy(to ?? "cpu");
+    setError(null);
+    try { useApp.getState().openRun((await api.moveRun(run.id, to)).id); } catch (e) { setError(`Could not move the run: ${errText(e)}`); } finally { setBusy(null); }
+  };
+  const others = run.gpu ? KAGGLE_ACCELERATORS.filter((a) => a.id !== run.handle?.accelerator) : [];
+  return (
+    <div className={className}>
+      <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
+        <span>Stop it and run on</span>
+        {others.map((a) => <Button key={a.id} size="sm" variant="secondary" disabled={!!busy} loading={busy === a.id} onClick={() => void move(a.id)}>{acceleratorLabel(a.id)}</Button>)}
+        {run.gpu && <Button size="sm" variant="secondary" disabled={!!busy} loading={busy === "cpu"} onClick={() => void move(null)}>CPU</Button>}
+      </div>
+      <ErrorNote error={error} />
     </div>
   );
 }
@@ -104,6 +127,7 @@ export function RunCard({ runId }: { runId: string }) {
       </div>
       {failed && why && <p className="mt-1 pl-4 text-xs text-fg-muted">{why}.</p>}
       {live && p?.reason && <p className="mt-1 pl-4 text-xs text-fg-muted">{p.reason}</p>}
+      <QueueHelp run={run} className="mt-2 pl-4" />
       {live && <RunProgressLine p={p} className="mt-2 pl-4" />}
       {live && !!p?.tail.length && (
         <div className="mt-2 pl-4 font-mono text-xs leading-5 text-fg-subtle" aria-label="Latest output">
