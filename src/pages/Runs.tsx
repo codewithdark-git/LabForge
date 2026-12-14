@@ -23,6 +23,7 @@ import StatusBadge from "../components/StatusBadge";
 import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
 import ResourceChart, { RESOURCE_CHART_H, isGpuSample } from "../components/ResourceChart";
 import FailureDetails from "../components/FailureDetails";
+import { RunProgressLine, useRunProgress } from "../components/RunProgress";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
 
@@ -270,14 +271,16 @@ function Timeline({ run, now }: { run: Run; now: number }) {
   const terminal = idx === 3;
   const st = statusOf(run.status);
   const kt = kaggleTiming(run, now);
+  const p = useRunProgress(run);
+  const finishing = p?.stage === "finishing";
   const steps: { label: string; time?: number | null; state: StepState; tone?: StatusTone; extra?: string }[] = [
-    { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : "Submitted", time: run.createdAt, state: idx === 0 ? "current" : "done" },
+    { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : idx === 0 ? "Preparing" : "Prepared", time: run.createdAt, state: idx === 0 ? "current" : "done" },
     {
       label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending",
       extra: kt?.queueMs != null ? (kt.waiting ? `${shortDuration(kt.queueMs)} so far` : `Waited ${shortDuration(kt.queueMs)}`) : undefined,
     },
     {
-      label: "Running", time: run.startedAt,
+      label: finishing ? "Finishing" : "Running", time: run.startedAt,
       state: idx === 2 ? "current" : terminal ? (run.startedAt ? "done" : "skipped") : "pending",
       extra: idx === 2 && run.startedAt ? formatClock(now - run.startedAt) : terminal && run.startedAt && run.endedAt ? formatDuration(run.startedAt, run.endedAt) : undefined,
     },
@@ -326,6 +329,8 @@ function Timeline({ run, now }: { run: Run; now: number }) {
           );
         })}
       </ol>
+      {p?.reason && !terminal && <p className="mt-3 text-xs text-fg-muted">{p.reason}</p>}
+      <RunProgressLine p={p} className="mt-3 max-w-md" />
       {kt && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
           {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. LabForge keeps retrying with backoff.
@@ -693,7 +698,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
             </div>
           )}
 
-          {(error || run.status === "waiting_user" || run.status === "lost") && (
+          {(error || run.status === "waiting_user") && (
             <div className="space-y-2">
               <ErrorNote error={error} />
               {run.status === "waiting_user" && run.backend === "colab" && (
@@ -707,12 +712,6 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               )}
               {run.status === "waiting_user" && run.backend !== "colab" && (
                 <Notice tone="warn" icon={<TriangleAlert />} role="status">This run is waiting for an action on the backend.</Notice>
-              )}
-              {run.status === "lost" && (
-                <Notice tone="danger" icon={<TriangleAlert />}>
-                  LabForge lost track of this run: the app closed or the backend stopped answering. Its folder keeps whatever was written; check
-                  {run.backend === "kaggle" ? " the notebook on Kaggle" : " the log"} for the outcome.
-                </Notice>
               )}
             </div>
           )}
