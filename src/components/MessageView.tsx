@@ -20,6 +20,7 @@ import { backendLabel } from "../lib/labels";
 import {
   Button, Collapse, Dot, ErrorNote, IconButton, SectionHeader, Status, Tooltip, cn, formatClock, formatTime, useDisclosure, useNow, type StatusTone,
 } from "./ui";
+import FailureDetails from "./FailureDetails";
 import PlanChecklist, { type PlanItem } from "./PlanChecklist";
 import { EXPERIMENT_STATUS } from "../lib/labels";
 import { normalizePermission } from "./PermissionPicker";
@@ -625,6 +626,7 @@ function noticeTone(n: NoticePart): StatusTone {
 }
 
 function NoticeCard({ part, at }: { part: NoticePart; at: number }) {
+  const failed = part.kind === "terminal" && noticeTone(part) === "bad";
   const d = useDisclosure();
   const detail = part.detail?.trim() ?? "";
   const firstLine = detail.split("\n")[0];
@@ -651,6 +653,7 @@ function NoticeCard({ part, at }: { part: NoticePart; at: number }) {
       <Collapse open={d.open} mounted={d.mounted} className="pb-2 pl-7 pr-3">
         <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg-muted">{detail}</div>
       </Collapse>
+      {failed && part.runId && <FailureDetails runId={part.runId} className="pb-3 pl-7 pr-3" />}
     </div>
   );
 }
