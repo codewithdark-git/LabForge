@@ -11,7 +11,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, errText, events, type FileEntry, type FilePreview, type Project } from "../lib/api";
-import { useApp, type PanelTab } from "../lib/store";
+import { diffLines, type DiffRow } from "../lib/diff";
+import { parseNotebook, type NbCell } from "../lib/notebook";
+import { isEdit } from "../lib/steps";
+import { useApp, type FileSpot, type PanelTab } from "../lib/store";
 import { Markdown } from "./MessageView";
 import { TasksBody } from "./ActivityRail";
 import {
@@ -270,15 +273,29 @@ const LANG_BY_EXT: Record<string, string> = {
   cpp: "cpp", cu: "cpp", java: "java", go: "go", sql: "sql", html: "xml", xml: "xml", css: "css", r: "r", jl: "julia",
 };
 
-const CodeView = memo(function CodeView({ text, ext }: { text: string; ext: string }) {
+const LINE_PX = 18;
+
+const CodeView = memo(function CodeView({ text, ext, spot }: { text: string; ext: string; spot?: FileSpot | null }) {
   const html = useMemo(() => {
     const lang = LANG_BY_EXT[ext];
     if (!lang || text.length > 400_000 || !hljs.getLanguage(lang)) return null;
     try { return hljs.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch { return null; }
   }, [text, ext]);
   const lines = useMemo(() => text.split("\n").length, [text]);
+  const mark = useRef<HTMLDivElement>(null);
+  const from = spot?.from ? Math.min(spot.from, lines) : 0;
+  const to = Math.min(spot?.to ?? lines, lines);
+  useEffect(() => { if (from) mark.current?.scrollIntoView({ block: "start" }); }, [from, to]);
   return (
-    <div className="lf-code flex min-w-max font-mono text-xs leading-[18px]">
+    <div className="lf-code relative flex min-w-max font-mono text-xs leading-[18px]">
+      {from > 0 && (
+        <div
+          ref={mark}
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 scroll-mt-9 bg-accent/10"
+          style={{ top: (from - 1) * LINE_PX, height: Math.max(1, to - from + 1) * LINE_PX }}
+        />
+      )}
       <pre aria-hidden className="select-none pl-3 pr-2 text-right text-fg-subtle">
         {Array.from({ length: lines }, (_, i) => i + 1).join("\n")}
       </pre>
@@ -290,6 +307,40 @@ const CodeView = memo(function CodeView({ text, ext }: { text: string; ext: stri
     </div>
   );
 });
+
+/** The file with every change since it was opened, in place. */
+function ChangesView({ rows }: { rows: DiffRow[] }) {
+  const first = useRef<HTMLDivElement>(null);
+  const at = rows.findIndex((r) => r.kind !== "same");
+  useEffect(() => { first.current?.scrollIntoView({ block: "center" }); }, [rows]);
+  return (
+    <div className="min-w-max pb-4 font-mono text-xs leading-[18px]">
+      {rows.map((r, i) => (
+        <div key={i} ref={i === at ? first : undefined} className={cn("flex", r.kind === "add" ? "bg-good/10" : r.kind === "del" && "bg-danger/10 text-fg-muted")}>
+          <span aria-hidden className="w-12 shrink-0 select-none pr-2 text-right text-fg-subtle">{r.kind === "del" ? "" : r.n}</span>
+          <span className={cn("w-4 shrink-0 select-none", r.kind === "add" ? "text-good" : "text-danger")}>{r.kind === "add" ? "+" : r.kind === "del" ? "−" : ""}</span>
+          <span className="whitespace-pre pr-3">{r.text || " "}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function NotebookView({ cells }: { cells: NbCell[] }) {
+  if (!cells.length) return <PanelEmpty><EmptyState compact title="This notebook is empty" /></PanelEmpty>;
+  return (
+    <div className="space-y-4 px-4 pb-6 pt-1">
+      {cells.map((c, i) => c.type === "markdown" ? <Markdown key={i} text={c.source} /> : (
+        <div key={i} className="space-y-2">
+          <div className="overflow-x-auto rounded-lg bg-chrome py-2"><CodeView text={c.source} ext={c.type === "code" ? "py" : ""} /></div>
+          {c.outputs.map((o, j) => o.kind === "image"
+            ? <img key={j} src={o.src} alt={`Output of cell ${i + 1}`} className="max-w-full rounded-lg bg-white" />
+            : <pre key={j} className={cn("max-h-80 overflow-auto whitespace-pre-wrap break-words px-3 font-mono text-xs leading-[18px]", o.kind === "error" ? "text-danger" : "text-fg-muted")}>{o.text}</pre>)}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /** A small CSV/TSV preview: the first 200 rows, quoted fields handled. */
 function CsvView({ text, sep }: { text: string; sep: string }) {
@@ -353,13 +404,32 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
   const [raw, setRaw] = useState(false);
   const [busy, setBusy] = useState(false);
   const url = useBlobUrl(preview);
+  const spot = useApp((s) => s.fileSpot);
+  // The text as it was when the file was opened; the agent's edits are shown against it.
+  const [base, setBase] = useState<string | null>(null);
+  const [showChanges, setShowChanges] = useState(false);
+  const seen = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const here = path.replace(/\\/g, "/").toLowerCase();
+    const un = events.onChatUpdate((m) => {
+      for (const p of m.parts) {
+        if (p.type !== "tool" || p.status !== "done" || !isEdit(p.name) || seen.current.has(p.id)) continue;
+        seen.current.add(p.id);
+        let target = "";
+        try { const o = JSON.parse(p.input) as Record<string, unknown>; target = String(o.path ?? o.file_path ?? o.filePath ?? ""); } catch { /* not a file edit */ }
+        target = target.replace(/\\/g, "/").toLowerCase();
+        if (target === here || target.endsWith(`/${here}`)) { setShowChanges(true); setNonce((n) => n + 1); }
+      }
+    });
+    return () => { un.then((f) => f()).catch(() => { /* already gone */ }); };
+  }, [path]);
   useEffect(() => {
     let alive = true;
     // Keyed by path, so this starts from the skeleton; a refresh keeps the file on screen while it reloads.
     setError(null);
     setBusy(true);
     api.readProjectFile(project.id, path)
-      .then((p) => { if (alive) setPreview(p); })
+      .then((p) => { if (alive) { setPreview(p); setBase((b) => b ?? p.text ?? null); } })
       .catch((e) => { if (alive) { setPreview(null); setError(errText(e)); } })
       .finally(() => { if (alive) setBusy(false); });
     return () => { alive = false; };
@@ -367,6 +437,9 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   const isMd = ext === "md" || ext === "markdown";
   const isCsv = ext === "csv" || ext === "tsv";
+  const cells = useMemo(() => (ext === "ipynb" && preview?.text ? parseNotebook(preview.text) : null), [ext, preview]);
+  const changes = useMemo(() => (base != null && preview?.text != null && preview.text !== base ? diffLines(base, preview.text) : null), [base, preview]);
+  const counts = changes && { add: changes.filter((r) => r.kind === "add").length, del: changes.filter((r) => r.kind === "del").length };
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   const full = `${project.path.replace(/[\\/]+$/, "")}\\${path.replace(/\//g, "\\")}`;
   return (
@@ -378,7 +451,18 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
           <span className="min-w-0 max-w-full shrink-0 truncate text-fg">{path.slice(slash + 1)}</span>
         </span>
         {preview && <span className="tabular shrink-0 px-1 text-[11px] text-fg-subtle">{fmtSize(preview.size)}</span>}
-        {(isMd || isCsv) && preview?.kind === "text" && (
+        {counts && counts.add + counts.del > 0 && (
+          <button
+            type="button"
+            aria-pressed={showChanges}
+            onClick={() => setShowChanges((v) => !v)}
+            title={showChanges ? "Show the file" : "Show what changed since you opened it"}
+            className={cn("tabular h-7 shrink-0 rounded-lg px-2 font-mono text-[11px] hover:bg-surface-2", showChanges && "bg-surface-2", FOCUS_RING)}
+          >
+            <span className="text-good">+{counts.add}</span> <span className="text-danger">−{counts.del}</span>
+          </button>
+        )}
+        {(isMd || isCsv || cells) && preview?.kind === "text" && !(showChanges && changes) && (
           <IconButton
             label="Show source"
             tipSide="bottom"
@@ -406,15 +490,17 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
         )}
         {preview?.kind === "text" && (
           <div key={raw ? "raw" : "view"} className="flex shrink-0 grow animate-lf-fade flex-col">
-            {isMd && !raw ? <div className="px-4 pb-6 pt-1"><Markdown text={preview.text ?? ""} /></div>
+            {showChanges && changes ? <ChangesView rows={changes} />
+              : cells && !raw ? <NotebookView cells={cells} />
+              : isMd && !raw && !spot?.from ? <div className="px-4 pb-6 pt-1"><Markdown text={preview.text ?? ""} /></div>
               : isCsv && !raw ? <CsvView text={preview.text ?? ""} sep={ext === "tsv" ? "\t" : ","} />
-              : <div className="pb-4"><CodeView text={preview.text ?? ""} ext={ext} /></div>}
+              : <div className="pb-4"><CodeView text={preview.text ?? ""} ext={ext} spot={spot} /></div>}
           </div>
         )}
         {preview?.kind === "image" && url && (
           <div className="flex justify-center px-4 pb-4 pt-1"><img src={url} alt={path} className="max-w-full animate-lf-fade rounded-lg bg-surface-2 shadow-sheet" /></div>
         )}
-        {preview?.kind === "pdf" && url && <iframe title={path} src={url} className="min-h-0 w-full flex-1 border-0 bg-surface" />}
+        {preview?.kind === "pdf" && url && <iframe title={path} src={spot?.page ? `${url}#page=${spot.page}` : url} key={spot?.page ?? 0} className="min-h-0 w-full flex-1 border-0 bg-surface" />}
         {(preview?.kind === "binary" || preview?.kind === "too_large") && (
           <PanelEmpty>
             <EmptyState
