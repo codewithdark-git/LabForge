@@ -7,6 +7,8 @@ export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "
 export type PanelTab = "files" | "terminal" | "tasks";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
+export interface FileSpot { from?: number; to?: number; page?: number }
+
 interface AppStore {
   view: View;
   settingsTab: SettingsTab;
@@ -25,7 +27,9 @@ interface AppStore {
   togglePanel: (tab: PanelTab) => void;
   setPanelWidth: (w: number) => void;
   /** Open a project file in the right panel's viewer. */
-  openFile: (path: string | null) => void;
+  openFile: (path: string | null, at?: FileSpot | null) => void;
+  /** Where in `filePath` to look: the lines or the PDF page the agent read. */
+  fileSpot: FileSpot | null;
   setView: (v: View) => void;
   openSettings: (tab?: SettingsTab) => void;
   selectProject: (id: string | null) => void;
@@ -50,7 +54,7 @@ export const useApp = create<AppStore>((set, get) => ({
   railRun: null,
   panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" ? v : null; } catch { return null; } })(),
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
-  filePath: null,
+  filePath: null, fileSpot: null,
   pendingDraft: null,
   setPendingDraft: (pendingDraft) => set({ pendingDraft }),
   togglePanel: (tab) => {
@@ -63,9 +67,9 @@ export const useApp = create<AppStore>((set, get) => ({
     try { localStorage.setItem("lf.panel.width", String(panelWidth)); } catch { /* ignore */ }
     set({ panelWidth });
   },
-  openFile: (filePath) => {
+  openFile: (filePath, at) => {
     try { localStorage.setItem("lf.panel", "files"); } catch { /* ignore */ }
-    set({ filePath, panel: "files" });
+    set({ filePath, fileSpot: at ?? null, panel: "files" });
   },
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
