@@ -14,8 +14,12 @@ import { Button, Dot, IconButton, Kbd, Status, Tooltip, cn, FOCUS_RING } from ".
 import ApprovalBar, { type ToolPart } from "./ApprovalBar";
 import ModelPicker from "./ModelPicker";
 import { fmtMetric } from "./MetricChart";
+import AgentPicker from "./AgentPicker";
+import { MentionChip, SlashMenu, useSlashMenu } from "./SlashMenu";
 import PermissionPicker, { normalizePermission } from "./PermissionPicker";
 import { useApp } from "../lib/store";
+import { withMentions, type Mention } from "../lib/mentions";
+import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { agentLabel, backendLabel } from "../lib/labels";
 
 /** Attachments are listed at the end of the message so the agent (and the transcript) see them. */
@@ -122,7 +126,10 @@ export default function Composer({
   const [attachments, setAttachments] = useState<string[]>([]);
   const [attaching, setAttaching] = useState(false);
   const [dragging, setDragging] = useState(false);
-  useEffect(() => { setAttachments([]); }, [chat.id]);
+  const [picked, setPicked] = useState<Mention[]>([]);
+  useEffect(() => { setAttachments([]); setPicked([]); }, [chat.id]);
+  const slash = useSlashMenu({ projectId: chat.projectId, draft, setDraft, box: ta, picked, setPicked, enabled: !running, agents: builtin });
+  const compose = (t: string) => withAttachments(withMentions(t, picked), attachments);
 
   const addPaths = async (paths: string[]) => {
     if (!paths.length) return;
@@ -197,12 +204,12 @@ export default function Composer({
   useEffect(() => { if (!running) setStopping(false); }, [running]);
 
   const send = async () => {
-    const t = draft.trim() || (attachments.length ? "Please look at the attached files." : "");
+    const t = draft.trim() || (attachments.length ? "Please look at the attached files." : picked.length ? "Do what this is for in this project." : "");
     if (!t || running || sending || attaching) return;
     setSending(true);
-    const ok = await onSend(withAttachments(t, attachments));
+    const ok = await onSend(compose(t));
     setSending(false);
-    if (ok) { setDraft(""); setAttachments([]); }
+    if (ok) { setDraft(""); setAttachments([]); setPicked([]); }
     ta.current?.focus();
   };
 
@@ -211,14 +218,16 @@ export default function Composer({
     if (running || sending || attaching) return;
     const t = draft.trim() || "Start AutoResearch: establish the baseline if needed, then keep improving the goal metric.";
     setSending(true);
-    const ok = await onSend(withAttachments(t, attachments));
+    const ok = await onSend(compose(t));
     setSending(false);
-    if (ok) { setDraft(""); setAttachments([]); }
+    if (ok) { setDraft(""); setAttachments([]); setPicked([]); }
   };
 
   const stop = () => { setStopping(true); onStop(); };
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slash.onKey(e)) return;
+    if (e.key === "Backspace" && !draft && picked.length) { setPicked((p) => p.slice(0, -1)); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       // With an approval pending and nothing typed, let Enter reach the approval bar.
       if (approvalPending && !draft.trim()) return;
@@ -230,7 +239,7 @@ export default function Composer({
     }
   };
 
-  const save = async (patch: { providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort; autoresearch?: boolean }) => {
+  const save = async (patch: { agent?: Chat["agent"]; providerId?: string | null; model?: string | null; permissionMode?: string; effort?: Effort; autoresearch?: boolean }) => {
     setSaving(true);
     onError(null);
     try {
@@ -261,11 +270,11 @@ export default function Composer({
   };
 
   const busyState = !!status && status.state !== "idle";
-  const canSend = (!!draft.trim() || attachments.length > 0) && !attaching;
+  const canSend = (!!draft.trim() || attachments.length > 0 || picked.length > 0) && !attaching;
   const placeholder = approvalPending ? "Allow or deny the request above"
     : running ? "The agent is working. Press Esc to stop."
       : planMode ? "Describe the goal. The agent explores and proposes a plan without changing anything."
-        : centered ? `Ask about ${project?.name ?? "this project"}, launch a run, or explain a result`
+        : centered ? `Ask about ${project?.name ?? "this project"}, or type / for skills and agents`
           : "Reply to the agent";
 
   return (
@@ -330,8 +339,10 @@ export default function Composer({
               <Paperclip className="size-4 text-fg-subtle" /> Drop files to attach to <span className="font-mono text-xs">inputs/</span>
             </div>
           )}
-          {attachments.length > 0 && (
+          <SlashMenu menu={slash} />
+          {(attachments.length > 0 || picked.length > 0) && (
             <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+              {picked.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} onRemove={() => setPicked((p) => p.filter((x) => x !== m))} />)}
               {attachments.map((p) => <AttachmentChip key={p} path={p} onRemove={() => setAttachments((a) => a.filter((x) => x !== p))} />)}
             </div>
           )}
@@ -339,8 +350,13 @@ export default function Composer({
             ref={ta}
             rows={1}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => { setDraft(e.target.value); slash.track(); }}
+            onSelect={slash.track}
             onKeyDown={onKey}
+            aria-autocomplete="list"
+            aria-expanded={slash.open}
+            aria-controls={slash.open ? "lf-slash" : undefined}
+            aria-activedescendant={slash.open && slash.shown.length ? `lf-slash-${slash.index}` : undefined}
             onPaste={onPaste}
             placeholder={placeholder}
             aria-label="Message"
@@ -359,6 +375,14 @@ export default function Composer({
             >
               {attaching ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
             </IconButton>
+            {centered && LOCAL_AGENTS_ENABLED && (
+              <AgentPicker
+                value={chat.agent}
+                disabled={running || saving}
+                // Models belong to an agent: the new one starts with its own default.
+                onChange={(agent) => void save({ agent, providerId: null, model: null })}
+              />
+            )}
             {builtin ? (
               <ModelPicker
                 providers={providers}
@@ -369,7 +393,7 @@ export default function Composer({
                 disabled={running || saving}
                 onChange={(providerId, model) => save({ providerId, model })}
               />
-            ) : (
+            ) : !centered && (
               <Tooltip content="This chat uses a local agent with its own model settings" className="min-w-0">
                 <span className="inline-flex h-7 min-w-0 items-center gap-1.5 px-2 text-xs text-fg-muted">
                   <Bot className="size-3.5 shrink-0" /> <span className="truncate">{agentLabel(chat.agent)}</span>
