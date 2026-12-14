@@ -1,7 +1,7 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { TriangleAlert, ArrowDown, Plus } from "lucide-react";
+import { TriangleAlert, ArrowDown, Pause, Plus } from "lucide-react";
 import {
   api, errText, events, isBuiltinAgent, type AgentId, type Chat, type Message, type Provider,
 } from "../lib/api";
@@ -414,6 +414,16 @@ export default function ChatPage() {
                 <div className="flex h-6 animate-lf-fade items-center text-fg-subtle" role="status" aria-label="The agent is thinking"><Dots /></div>
               )}
               {turnNote}
+              {status?.state === "paused" && !isRunning && messages && (
+                <Notice
+                  tone="neutral"
+                  role="status"
+                  icon={<Pause />}
+                  action={<Button size="sm" variant="secondary" onClick={() => void send("Continue from where you stopped.")}>Continue</Button>}
+                >
+                  <span className="text-fg">Paused.</span> {status.message ? `${status.message}. ` : ""}Nothing runs until you continue.
+                </Notice>
+              )}
               <ErrorNote error={actionError} />
             </div>
           )}
