@@ -8,6 +8,7 @@ pub mod compute;
 pub mod datasets;
 pub mod db;
 pub mod files;
+pub mod failure;
 pub mod hf;
 pub mod lifecycle;
 mod kaggle_auth;
@@ -140,6 +141,7 @@ pub fn run() {
             papers::save_project_paper,
             papers::delete_project_paper,
             // datasets
+            failure::run_failure,
             datasets::list_datasets,
             datasets::delete_dataset,
             datasets::datasets_dir,
