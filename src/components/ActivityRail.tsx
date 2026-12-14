@@ -6,6 +6,7 @@ import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useId, useMemo, type ReactNode } from "react";
 import { FlaskConical, GraduationCap } from "lucide-react";
 import StatusBadge from "./StatusBadge";
+import { RunProgressLine, useRunProgress } from "./RunProgress";
 import type { GpuSample, Run, RunStatus } from "../lib/api";
 import {
   acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
@@ -80,6 +81,7 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   const status = RUN_STATUS_TEXT[run.status] ?? run.status;
   const kt = kaggleTiming(run, now);
   const queued = kt?.waiting && kt.queueMs != null ? ` ${shortDuration(kt.queueMs)}` : "";
+  const progress = useRunProgress(run);
   const flaky = kt && kt.failures > 0 ? ` · ${kt.failures} failed check${kt.failures === 1 ? "" : "s"}` : "";
   return (
     <li>
@@ -91,6 +93,8 @@ function RunRow({ run, now }: { run: Run; now: number }) {
             <span className="tabular shrink-0 text-[11px] text-fg-subtle" title="Elapsed"><span className="sr-only">Elapsed </span>{formatClock(now - started)}</span>
           </span>
           <span className={cn("block truncate text-xs", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status}{queued} · {where}{flaky}</span>
+          {progress?.reason && <span className="block truncate text-[11px] text-fg-subtle" title={progress.reason}>{progress.reason}</span>}
+          <RunProgressLine p={progress} className="pt-1" />
           {run.status === "running" && <LiveMeter run={run} />}
         </span>
       </button>
