@@ -268,9 +268,13 @@ export interface ResearchOverview {
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
-export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean }
+export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean;
+  /** Installed agent CLI it runs on; null = LabForge. */
+  runsOn?: ExternalAgentId | null; providerId?: string | null; model?: string | null }
+/** The user's choices for one sub-agent; null = as defined. */
+export interface RoleConfig { runsOn: ExternalAgentId | null; providerId: string | null; model: string | null; tools: string[] | null }
 /** Tools a custom sub-agent may use. */
-export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "get_paper", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
+export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell"];
 
 export const api = {
   // settings
@@ -308,6 +312,11 @@ export const api = {
   detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
   saveAgentConfig: (id: ExternalAgentId, config: AgentConfigInput) =>
     invoke<AgentInfo>("save_agent_config", { id, config }),
+  /** Ask the installed agent one short question, read-only, in an empty folder. */
+  testAgent: (id: ExternalAgentId) => invoke<{ ok: boolean; message: string; ms: number }>("test_agent", { id }),
+  webSearchStatus: () => invoke<{ provider: "brave" | "tavily"; configured: boolean }>("web_search_status"),
+  /** key: null keeps the saved one, "" removes it. A new key is tried before it is saved. */
+  saveWebSearch: (provider: "brave" | "tavily", key: string | null) => invoke<{ provider: "brave" | "tavily"; configured: boolean }>("save_web_search", { provider, key }),
   openAgentTerminal: (id: ExternalAgentId, projectId: string) =>
     invoke<void>("open_agent_terminal", { id, projectId }),
 
@@ -392,6 +401,7 @@ export const api = {
   setSkillEnabled: (name: string, enabled: boolean) => invoke<void>("set_skill_enabled", { name, enabled }),
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
   saveAgentDef: (d: { name: string; description: string; tools: string[]; prompt: string }) => invoke<AgentDef>("save_agent_def", d),
+  saveAgentRole: (name: string, config: RoleConfig) => invoke<AgentDef>("save_agent_role", { name, config }),
   deleteAgentDef: (name: string) => invoke<void>("delete_agent_def", { name }),
 
   // project files (right panel) and attachments
