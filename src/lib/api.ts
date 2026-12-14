@@ -166,7 +166,8 @@ export interface KaggleStatus { configured: boolean; username?: string | null; c
 
 export interface Paper {
   id: string; title: string; authors: string[]; summary: string; published: string;
-  url: string; pdfUrl?: string | null; source: "arxiv";
+  url: string; pdfUrl?: string | null; source: string;
+  doi?: string | null; venue?: string | null; citations?: number | null;
 }
 
 /** The project map the agent gets at the start of each turn. */
@@ -178,6 +179,8 @@ export interface ContextMap {
 export interface SavedPaper {
   id: string; projectId: string; title: string; authors: string[]; year?: string | null;
   source?: string | null; url?: string | null; note?: string | null; chatId?: string | null;
+  /** The PDF inside the project, when one was saved. */
+  pdfPath?: string | null;
   createdAt: number; updatedAt: number;
 }
 export interface PaperInput {
@@ -267,7 +270,7 @@ export interface ResearchOverview {
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
 export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean }
 /** Tools a custom sub-agent may use. */
-export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
+export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "get_paper", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
 
 export const api = {
   // settings
@@ -353,7 +356,9 @@ export const api = {
   runDirPath: (id: string) => invoke<string>("run_dir_path", { id }),
 
   // literature
-  searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+  searchPapers: (query: string, max = 15) => invoke<{ papers: Paper[]; notes: string[] }>("search_papers", { query, max }),
+  /** Find one paper (DOI, arXiv id, link or title), save its open PDF into the project and list it. */
+  getPaper: (projectId: string, reference: string) => invoke<{ paper: SavedPaper; noPdf?: string | null }>("get_paper", { projectId, reference }),
   projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
