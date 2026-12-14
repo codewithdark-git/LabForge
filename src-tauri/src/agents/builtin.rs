@@ -374,6 +374,12 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     messages.push(json!({"role": "system", "content": system}));
     messages.extend(history_messages(&ctx.history, window.saturating_sub(fixed)));
     push_merged(&mut messages, "user", ctx.user_text.clone());
+    let pictures: Vec<(String, PathBuf)> =
+        crate::vision::attached(&ctx.user_text).into_iter().filter_map(|p| tools.resolve(&p).ok().filter(|f| f.is_file()).map(|f| (p, f))).collect();
+    if let Some(last) = messages.last_mut().filter(|_| !pictures.is_empty()) {
+        let text = last["content"].as_str().unwrap_or("").to_string();
+        last["content"] = crate::vision::content(&text, &pictures, crate::vision::sees(&provider.base_url, &model));
+    }
 
     // Tool-call ids already used in the replayed history must not be reused this turn.
     let mut seen_ids: HashSet<String> = history_call_ids(&messages);
@@ -438,6 +444,12 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                     return Ok(stopped(&mut ctx));
                 }
                 let msg = format!("{e:#}");
+                // Its name promised sight, but the endpoint takes no pictures: go on without them.
+                if crate::vision::any(&messages) && crate::vision::may_be_refusal(&msg) {
+                    crate::vision::mark_blind(&provider.base_url, &model);
+                    crate::vision::strip(&mut messages);
+                    continue;
+                }
                 ctx.sink.error(&msg);
                 ctx.sink.flush(true);
                 return Err(e);
@@ -495,6 +507,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
 
         // A step made only of throttled run_status calls is not counted against MAX_STEPS.
         let mut counted = false;
+        let mut opened: Vec<(String, PathBuf)> = Vec::new();
         for call in &tool_calls {
             if cancel.is_cancelled() {
                 return Ok(stopped(&mut ctx));
@@ -623,6 +636,17 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 Some(for_model) => push_tool_result(&mut messages, &call.id, &call.name, &for_model),
                 None => return Ok(stopped(&mut ctx)),
             }
+            if call.name == "read_file" {
+                if let Some(f) = arg_str(&args, "path").and_then(|p| tools.resolve(p).ok()).filter(|f| f.is_file() && crate::vision::is_image(f)) {
+                    opened.push((tools.rel(&f), f));
+                }
+            }
+        }
+        // Tool results are text only, so opened pictures follow them in a message of their own.
+        if !opened.is_empty() {
+            let content = crate::vision::content("[LabForge] The picture opened with read_file:", &opened, crate::vision::sees(&provider.base_url, &model));
+            messages.push(json!({"role": "user", "content": content}));
+            crate::vision::trim(&mut messages);
         }
 
         if counted {
@@ -1247,6 +1271,10 @@ fn est_tokens(s: &str) -> usize {
 }
 
 fn msg_tokens(m: &Value) -> usize {
+    // A picture's base64 is not text: it costs about the same whatever its size.
+    if let Some(parts) = m["content"].as_array() {
+        return parts.iter().map(|p| p["text"].as_str().map(est_tokens).unwrap_or(crate::vision::IMAGE_TOKENS)).sum::<usize>() + 8;
+    }
     est_tokens(&m.to_string())
 }
 
@@ -1716,7 +1744,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "path": {"type": "string", "description": "Folder relative to the project root (default: root)"},
               "depth": {"type": "integer", "description": "Recursion depth 1-4 (default 2)", "minimum": 1, "maximum": 4}
           }})),
-        f("read_file", "Read a file from the project. Text files return numbered lines; PDFs (papers, reports) return their text page by page.",
+        f("read_file", "Read a file from the project. Text files return numbered lines; PDFs (papers, reports) return their text page by page; a picture is shown to you if you can see images.",
           json!({"type": "object", "properties": {
               "path": {"type": "string", "description": "File path relative to the project root"},
               "pages": {"type": "string", "description": "PDF only: page or range to read, like \"3\" or \"2-6\" (default: the first 8 pages, at most 30 per call)"},
@@ -2243,6 +2271,9 @@ impl Tools {
         }
         if crate::pdf::is_pdf(&path) {
             return self.read_pdf(&path, args);
+        }
+        if crate::vision::is_image(&path) {
+            return Ok(format!("{}: {}.", self.rel(&path), crate::vision::describe(&path)));
         }
         if meta.len() > READ_MAX_BYTES {
             return Err(format!("\"{}\" is {} — too large to read. Use run_shell to inspect parts of it.", self.rel(&path), human_size(meta.len())));
@@ -3058,9 +3089,9 @@ mod tests {
             status: status.into(),
             exit_code: Some(0),
             external_url: None,
-            handle: json!({}),
+            handle: json!({ "label": "baseline" }),
             metrics,
-            note: Some("baseline".into()),
+            note: Some("Running on Kaggle".into()),
             gpu: true,
             created_at: 0,
             started_at: None,
