@@ -250,6 +250,9 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
     if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty() && Some(*n) != run_label(r).as_deref()) {
         payload["message"] = serde_json::json!(n);
     }
+    if let Some(f) = crate::failure::of_run(st, r) {
+        payload["failure"] = serde_json::json!(f.facts());
+    }
     let samples = resources::read_samples(st, &r.id);
     if !samples.is_empty() {
         if let Ok(v) = serde_json::to_value(resources::summarize(&samples)) {
@@ -419,7 +422,7 @@ pub fn log_tail(st: &SharedState, run_id: &str, max: u64) -> String {
 
 // ---------- snapshots ----------
 
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
     ".ipynb_checkpoints", ".labforge", "wandb", ".idea", ".vscode", "target",
 ];
@@ -588,6 +591,11 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     if !data.is_empty() {
         handle["datasets"] = serde_json::json!(data);
     }
+    // What the code looked like, so a failed launch is not repeated unchanged (see failure.rs).
+    let dir = PathBuf::from(&project.path);
+    if let Ok(h) = tokio::task::spawn_blocking(move || crate::failure::code_hash(&dir)).await {
+        handle["code"] = serde_json::json!(h);
+    }
     if backend == "local" {
         let plan = crate::shell::plan(&command, input.shell.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
         handle["shell"] = serde_json::json!(plan.shell.label());
@@ -706,6 +714,9 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
         if let Some(t) = kaggle::timing_line(r, db::now_ms()) {
             s.push_str(&format!("\nkaggle timing: {t}"));
         }
+    }
+    if let Some(f) = crate::failure::of_run(st, r) {
+        s.push_str(&format!("\n--- why it failed (read from the log by LabForge) ---\n{}", f.facts()));
     }
     let tail = log_tail(st, &r.id, 3000);
     if !tail.is_empty() {
