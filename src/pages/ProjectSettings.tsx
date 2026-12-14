@@ -14,6 +14,7 @@ import {
   Button, ErrorNote, Input, Notice, PageHeader, Segmented, Select, SettingGroup, SettingRow, Status, Textarea, Toggle, Tooltip, cn,
 } from "../components/ui";
 import { InlineConfirm, TextButton } from "../components/setup/common";
+import DatasetsSection from "../components/DatasetsSection";
 import { BACKENDS, BACKENDS_LABEL, Modal } from "../components/dialog";
 
 const PERMISSIONS: PermissionMode[] = ["plan", "ask", "auto", "yolo"];
@@ -203,6 +204,7 @@ function ProjectSettingsForm({ project }: { project: Project }) {
                 }
               />
             </SettingGroup>
+            <DatasetsSection projectId={project.id} />
             <RemoveSection project={project} />
           </div>
         </div>
