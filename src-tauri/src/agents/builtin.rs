@@ -54,7 +54,7 @@ const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
-const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset"];
+pub(crate) const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset"];
 
 /// Tool steps per turn for each effort level.
 fn max_steps(effort: &str) -> usize {
@@ -123,7 +123,7 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - wait_for_run parks this chat on a live run: LabForge starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv and OpenAlex (all fields and publishers); get_paper takes a DOI, arXiv id, paper link or exact title,
-  saves the open-access PDF into literature/ and to the Literature page; then read it with read_file. fetch_url reads a web page as plain text.
+  saves the open-access PDF into literature/ and to the Literature page; then read it with read_file. web_search searches the web; fetch_url reads a web page as plain text.
   Read a paper before you rely on its numbers or method; if there is no open copy, say that you only know the abstract.
 - Data: find_dataset (Hugging Face + Kaggle), inspect_dataset (size, columns, rows, licence), then {DATA}
   Private and gated data works through the accounts connected in Settings: never ask for a token, never print one, and
@@ -344,6 +344,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     system.push_str(&map.text);
     system.push_str(&crate::agents::research::prompt_block(&st, &ctx.project));
     system.push_str(&crate::agents::skills::prompt_block(&st, &ctx.project));
+    system.push_str(&crate::agents::skills::agents_block(&st));
+    system.push_str(&crate::agents::skills::mentions(&st, &ctx.project, &ctx.user_text));
     system.push_str(&crate::papers::prompt_block(&st, &ctx.project.id));
     system.push_str(&crate::datasets::prompt_block(&st, &ctx.project.id));
     if start_mode == Perm::Plan {
@@ -375,6 +377,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
 
     // Tool-call ids already used in the replayed history must not be reused this turn.
     let mut seen_ids: HashSet<String> = history_call_ids(&messages);
+    let gate = Gate {
+        app: ctx.app.clone(),
+        st: st.clone(),
+        project: ctx.project.clone(),
+        chat_id: ctx.chat.id.clone(),
+        start_mode,
+        start_ar: ctx.chat.autoresearch,
+    };
     let mut tools_enabled = true;
     let chat_id = ctx.chat.id.clone();
     let app = ctx.app.clone();
@@ -530,13 +540,23 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                         defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
                     )),
                     (Some(def), false) => {
+                        let go = match def.runs_on.as_ref().map(|_| gate.external(def)) {
+                            None | Some(Ok(false)) => Ok(()),
+                            Some(Err(e)) => Err(e),
+                            Some(Ok(true)) if ctx.sink.request_approval(&call.id, &cancel).await => Ok(()),
+                            Some(Ok(true)) => {
+                                if cancel.is_cancelled() {
+                                    return Ok(stopped(&mut ctx));
+                                }
+                                push_tool_result(&mut messages, &call.id, &call.name, "User denied this action");
+                                continue;
+                            }
+                        };
                         chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Sub-agent {agent} working"));
-                        let sink = &mut ctx.sink;
-                        let id = call.id.clone();
-                        crate::agents::sub::run(&tools, &st, &provider, &model, def, &task, &cancel, |log| {
-                            sink.tool_update(&id, "running", Some(log));
-                        })
-                        .await
+                        match go {
+                            Ok(()) => crate::agents::sub::run(&tools, &gate, &provider, &model, def, &task, &cancel, &mut ctx.sink, &call.id).await,
+                            Err(e) => Err(e),
+                        }
                     }
                 };
                 if cancel.is_cancelled() {
@@ -599,86 +619,10 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             counted = true;
 
-            // The mode is re-read at every tool call, so switching Manual / Auto / YOLO in the
-            // composer mid-turn applies to the next call. An approval that is already waiting
-            // keeps waiting: switching to YOLO does not resolve it.
-            let (mode, ar_now) = db::get_chat(&st, &chat_id)
-                .map(|c| (effective_perm(&c.permission_mode, c.autoresearch), c.autoresearch))
-                .unwrap_or((start_mode, ctx.chat.autoresearch));
-            let ar_now = ar_now && mode != Perm::Plan;
-            let path_inside = matches!(call.name.as_str(), "write_file" | "edit_file")
-                && arg_str(&args, "path").is_some_and(|p| tools.resolve(p).is_ok());
-            let violation = (mode == Perm::Plan)
-                .then(|| plan_violation(&call.name, &args))
-                .flatten()
-                .or_else(|| env_violation(&call.name, &args, &ctx.project))
-                .or_else(|| {
-                (ar_now && call.name == "launch_run")
-                    .then(|| autoresearch_violation(&st, &ctx.project, &chat_id, &args))
-                    .flatten()
-            });
-            let violation = match violation {
-                None if call.name == "launch_run" => relaunch_violation(&st, &ctx.project, &chat_id, &args, ar_now).await,
-                v => v,
-            };
-            if let Some(msg) = violation {
-                ctx.sink.tool_update(&call.id, "error", Some(&msg));
-                push_tool_result(&mut messages, &call.id, &call.name, &format!("Error: {msg}"));
-                continue;
+            match guarded(&mut ctx.sink, &tools, &gate, &call.id, &call.name, &args, &cancel).await {
+                Some(for_model) => push_tool_result(&mut messages, &call.id, &call.name, &for_model),
+                None => return Ok(stopped(&mut ctx)),
             }
-            let mut ask = needs_approval(mode, &call.name, &args, &ctx.project, path_inside);
-            // Auto lets the agent edit project files and launch the project's command locally
-            // without asking. Together that would run agent-written code on this PC with no
-            // approval, so a local launch asks again once the agent has changed files (in any
-            // chat of this project) since the last local run that actually ran.
-            if !ask && mode == Perm::Auto && call.name == "launch_run" && effective_backend(&args, &ctx.project) == "local" {
-                ask = agent_edited_since_local_launch(&st, &ctx.project, &ctx.sink.msg.parts);
-            }
-            // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
-            if !ask && mode != Perm::Yolo && call.name == "launch_run" && effective_backend(&args, &ctx.project) == "kaggle" {
-                let data = crate::datasets::normalize(&str_list(&args, "datasets")).unwrap_or_default();
-                crate::datasets::note_public(&st, &data).await;
-                ask = crate::datasets::needs_upload(&st, &data);
-            }
-            if ask {
-                let ok = ctx.sink.request_approval(&call.id, &cancel).await;
-                if !ok {
-                    if cancel.is_cancelled() {
-                        return Ok(stopped(&mut ctx));
-                    }
-                    push_tool_result(&mut messages, &call.id, &call.name, "User denied this action");
-                    continue;
-                }
-            }
-
-            chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Running {}", call.name));
-            let result = {
-                let mut live = tools.live.subscribe();
-                let run = tools.execute(&call.name, &args, &cancel);
-                tokio::pin!(run);
-                loop {
-                    tokio::select! {
-                        r = &mut run => break r,
-                        Ok(()) = live.changed() => {
-                            let text = live.borrow_and_update().clone();
-                            ctx.sink.tool_update(&call.id, "running", Some(&text));
-                        }
-                        _ = cancel.cancelled() => break Err("Cancelled by user".to_string()),
-                    }
-                }
-            };
-            if cancel.is_cancelled() {
-                ctx.sink.tool_update(&call.id, "error", Some("Cancelled by user"));
-                return Ok(stopped(&mut ctx));
-            }
-            let (status, output) = match result {
-                Ok(o) => ("done", o),
-                Err(e) => ("error", e),
-            };
-            let output = if output.trim().is_empty() { "(no output)".to_string() } else { output };
-            ctx.sink.tool_update(&call.id, status, Some(&output));
-            let for_model = if status == "error" { format!("Error: {output}") } else { output };
-            push_tool_result(&mut messages, &call.id, &call.name, &for_model);
         }
 
         if counted {
@@ -707,9 +651,118 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     }
 }
 
+/// Who is asking, for [`guarded`]: the chat a tool call belongs to and the mode it started in.
+pub(crate) struct Gate {
+    app: AppHandle,
+    st: SharedState,
+    project: Project,
+    chat_id: String,
+    start_mode: Perm,
+    start_ar: bool,
+}
+
+impl Gate {
+    /// The chat's mode now: switching Manual / Auto / YOLO in the composer mid-turn applies to the next
+    /// call. An approval that is already waiting keeps waiting: switching to YOLO does not resolve it.
+    fn mode(&self) -> (Perm, bool) {
+        let (mode, ar) = db::get_chat(&self.st, &self.chat_id)
+            .map(|c| (effective_perm(&c.permission_mode, c.autoresearch), c.autoresearch))
+            .unwrap_or((self.start_mode, self.start_ar));
+        (mode, ar && mode != Perm::Plan)
+    }
+
+    /// Handing work to an installed agent CLI: LabForge cannot check its single steps, so an agent that
+    /// writes or runs asks once for the whole task. Returns why it is refused, or whether to ask.
+    fn external(&self, def: &crate::agents::skills::AgentDef) -> Result<bool, String> {
+        use crate::agents::skills::Access;
+        let (mode, _) = self.mode();
+        match def.access() {
+            Access::Read => Ok(false),
+            _ if mode == Perm::Plan => Err(format!("Plan mode is read-only, and the {} agent can change things. Put this step in the plan.", def.name)),
+            Access::Run if remote_env(&self.project).is_some() => {
+                Err(format!("Not allowed: this project runs remotely, and the {} agent would run commands on this PC. Use launch_run.", def.name))
+            }
+            _ => Ok(mode != Perm::Yolo),
+        }
+    }
+}
+
+/// One tool call under the chat's rules: refused, approved, run, with its output shown live in the
+/// transcript. Returns the text for the model, or None when the user stopped the turn.
+pub(crate) async fn guarded(
+    sink: &mut crate::chats::TurnSink,
+    tools: &Tools,
+    g: &Gate,
+    id: &str,
+    name: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let (mode, ar_now) = g.mode();
+    let path_inside = matches!(name, "write_file" | "edit_file") && arg_str(args, "path").is_some_and(|p| tools.resolve(p).is_ok());
+    let violation = (mode == Perm::Plan)
+        .then(|| plan_violation(name, args))
+        .flatten()
+        .or_else(|| env_violation(name, args, &g.project))
+        .or_else(|| (ar_now && name == "launch_run").then(|| autoresearch_violation(&g.st, &g.project, &g.chat_id, args)).flatten());
+    let violation = match violation {
+        None if name == "launch_run" => relaunch_violation(&g.st, &g.project, &g.chat_id, args, ar_now).await,
+        v => v,
+    };
+    if let Some(msg) = violation {
+        sink.tool_update(id, "error", Some(&msg));
+        return Some(format!("Error: {msg}"));
+    }
+    let mut ask = needs_approval(mode, name, args, &g.project, path_inside);
+    // Auto lets the agent edit project files and launch the project's command locally
+    // without asking. Together that would run agent-written code on this PC with no
+    // approval, so a local launch asks again once the agent has changed files (in any
+    // chat of this project) since the last local run that actually ran.
+    if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
+        ask = agent_edited_since_local_launch(&g.st, &g.project, &sink.msg.parts);
+    }
+    // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
+    if !ask && mode != Perm::Yolo && name == "launch_run" && effective_backend(args, &g.project) == "kaggle" {
+        let data = crate::datasets::normalize(&str_list(args, "datasets")).unwrap_or_default();
+        crate::datasets::note_public(&g.st, &data).await;
+        ask = crate::datasets::needs_upload(&g.st, &data);
+    }
+    if ask && !sink.request_approval(id, cancel).await {
+        return (!cancel.is_cancelled()).then(|| "User denied this action".to_string());
+    }
+
+    chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
+    let result = {
+        let mut live = tools.live.subscribe();
+        let run = tools.execute(name, args, cancel);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                r = &mut run => break r,
+                Ok(()) = live.changed() => {
+                    let text = live.borrow_and_update().clone();
+                    sink.tool_update(id, "running", Some(&text));
+                }
+                _ = cancel.cancelled() => break Err("Cancelled by user".to_string()),
+            }
+        }
+    };
+    if cancel.is_cancelled() {
+        sink.tool_update(id, "error", Some("Cancelled by user"));
+        return None;
+    }
+    let (status, output) = match result {
+        Ok(o) => ("done", o),
+        Err(e) => ("error", e),
+    };
+    let output = if output.trim().is_empty() { "(no output)".to_string() } else { output };
+    sink.tool_update(id, status, Some(&output));
+    Some(if status == "error" { format!("Error: {output}") } else { output })
+}
+
 /// Permission mode of a built-in chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Perm {
+pub(crate) enum Perm {
     /// "Manual": every gated tool asks.
     Ask,
     /// Safe actions run without asking (edits inside the project, local or CPU-only Kaggle runs).
@@ -749,7 +802,7 @@ fn effective_perm(mode: &str, autoresearch: bool) -> Perm {
 /// Tools Plan mode allows: reading, searching and planning. run_shell is allowed only for
 /// read-only commands (see [`is_read_only_command`]).
 const PLAN_TOOLS: &[&str] = &[
-    "list_files", "read_file", "search_papers", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
+    "list_files", "read_file", "search_papers", "web_search", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
     "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper", "get_paper",
 ];
 
@@ -1698,6 +1751,11 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "paper": {"type": "string", "description": "DOI, arXiv id, link to the paper, or its exact title"},
               "note": {"type": "string", "description": "One line on why it matters for this project"}
           }, "required": ["paper"]})),
+        f("web_search", "Search the web. Returns titles, addresses and short extracts; open a page with fetch_url.",
+          json!({"type": "object", "properties": {
+              "query": {"type": "string"},
+              "max": {"type": "integer", "minimum": 1, "maximum": 15, "description": "Default 8"}
+          }, "required": ["query"]})),
         f("save_paper", "Save a paper to this project's Literature page so the user (and later chats) can find it. Use it for papers you rely on or recommend; one call per paper.",
           json!({"type": "object", "properties": {
               "title": {"type": "string"},
@@ -1727,9 +1785,9 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                   "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
               }, "required": ["content", "status"]}}
           }, "required": ["items"]})),
-        f("delegate", "Hand a self-contained task to a sub-agent with its own context and read-only tools; you get its final answer. Built-in: researcher (papers + Hugging Face Hub), explorer (reads the project code), reviewer (reviews training code before a launch). The user may have added more.",
+        f("delegate", "Hand a self-contained task to a sub-agent with its own context, tools and model; you get its final answer. The agents are listed in the system prompt.",
           json!({"type": "object", "properties": {
-              "agent": {"type": "string", "description": "Sub-agent name, e.g. researcher, explorer, reviewer"},
+              "agent": {"type": "string", "description": "Sub-agent name from the list, e.g. researcher, explorer, reviewer"},
               "task": {"type": "string", "description": "Complete task description: what to find or check, and what to return"}
           }, "required": ["agent", "task"]})),
         f("use_skill", "Load a skill's full instructions (or one of its files). Call it when a task matches a skill listed in the system prompt.",
@@ -1968,6 +2026,15 @@ pub(crate) async fn public_client(url: &url::Url, allow_local: bool) -> Result<r
 }
 
 impl Tools {
+    pub(crate) fn app(&self) -> &AppHandle {
+        &self.app
+    }
+    pub(crate) fn state(&self) -> &SharedState {
+        &self.st
+    }
+    pub(crate) fn project(&self) -> &Project {
+        &self.project
+    }
     pub(crate) fn project_name(&self) -> &str {
         &self.project.name
     }
@@ -2069,6 +2136,7 @@ impl Tools {
             "get_paper" => crate::scholar::tool_get(&self.st, &self.project, &self.chat_id, require(args, "paper")?, arg_str(args, "note").map(str::to_string))
                 .await
                 .map_err(|e| format!("{e:#}")),
+            "web_search" => crate::websearch::tool(&self.st, require(args, "query")?, arg_u64(args, "max").unwrap_or(8) as usize).await.map_err(|e| format!("{e:#}")),
             "fetch_url" => self.fetch_url(args).await,
             "launch_run" => self.launch_run(args).await,
             "run_status" => self.run_status(args),
