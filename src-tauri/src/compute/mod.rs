@@ -67,12 +67,12 @@ impl Run {
     }
 }
 
-/// The name the user (or agent) gave a run at launch, falling back to the current note.
+/// The name the user (or agent) gave a run at launch. The note is not a name: backends write their
+/// status there ("Queued on Kaggle").
 pub fn run_label(r: &Run) -> Option<String> {
     r.handle
         .get("label")
         .and_then(|v| v.as_str())
-        .or(r.note.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -633,6 +633,32 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         })?;
     }
     get_run(&st, &run.id)
+}
+
+/// Launch a run's command again somewhere else (`accelerator` None = a Kaggle CPU). The old run
+/// is stopped first, so the two never spend quota together.
+pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Option<String>) -> Result<Run> {
+    let run = get_run(&st, id)?;
+    if run.backend != "kaggle" {
+        bail!("only Kaggle runs can be moved to another accelerator");
+    }
+    let accelerator = accelerator.map(|a| validate_accelerator(&a)).transpose().map_err(|e| anyhow::anyhow!(e))?;
+    if cancel_run(app.clone(), st.clone(), id).await?.status == "succeeded" {
+        bail!("this run has already finished");
+    }
+    let datasets = run.handle.get("datasets").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
+    launch_run(app, st, LaunchInput {
+        project_id: run.project_id.clone(),
+        backend: Some("kaggle".into()),
+        command: Some(run.command.clone()),
+        chat_id: run.chat_id.clone(),
+        gpu: Some(accelerator.is_some()),
+        accelerator,
+        note: run_label(&run),
+        shell: None,
+        datasets,
+    })
+    .await
 }
 
 pub async fn cancel_run(app: AppHandle, st: SharedState, id: &str) -> Result<Run> {
