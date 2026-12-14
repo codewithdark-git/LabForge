@@ -710,6 +710,9 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
     if let Some(u) = &r.external_url {
         s.push_str(&format!("\nurl: {u}"));
     }
+    if !r.is_terminal() {
+        s.push_str(&format!("\nprogress: {}", crate::progress::line(&crate::progress::of_run(st, r))));
+    }
     if r.backend == "kaggle" {
         if let Some(t) = kaggle::timing_line(r, db::now_ms()) {
             s.push_str(&format!("\nkaggle timing: {t}"));
