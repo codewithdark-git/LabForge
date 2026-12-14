@@ -23,7 +23,7 @@ import StatusBadge from "../components/StatusBadge";
 import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
 import ResourceChart, { RESOURCE_CHART_H, isGpuSample } from "../components/ResourceChart";
 import FailureDetails from "../components/FailureDetails";
-import { RunProgressLine, useRunProgress } from "../components/RunProgress";
+import { QueueHelp, RunProgressLine, useRunProgress } from "../components/RunProgress";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
 
@@ -330,6 +330,7 @@ function Timeline({ run, now }: { run: Run; now: number }) {
         })}
       </ol>
       {p?.reason && !terminal && <p className="mt-3 text-xs text-fg-muted">{p.reason}</p>}
+      <QueueHelp run={run} className="mt-3" />
       <RunProgressLine p={p} className="mt-3 max-w-md" />
       {kt && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
