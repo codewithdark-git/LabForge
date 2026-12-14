@@ -92,6 +92,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
 
     let mut child = cmd.spawn().context("could not start cmd.exe for this run")?;
     let pid = child.id().unwrap_or(0);
+    proc::tie_to_app(Some(pid));
     let started_at = db::now_ms();
     let token = compute::watcher_token(&st, &run.id);
     // The process is live from here on: problems below are logged, never returned,
@@ -444,13 +445,89 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
             });
         }
         None => {
-            compute::append_log(&app, &st, &run.id, "\n[labforge] LabForge was closed while this run was active\n");
+            let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).unwrap_or(0);
+            if let Some(start) = run.started_at.filter(|s| still_alive(pid, *s)) {
+                follow_leftover(app, st, run, pid, start);
+                return;
+            }
+            compute::append_log(&app, &st, &run.id, &format!("\n[labforge] {STOPPED_BY_CLOSE}\n"));
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
-                status: Some("lost".into()),
-                note: Some("LabForge was closed while this run was active".into()),
+                status: Some("cancelled".into()),
+                note: Some(STOPPED_BY_CLOSE.into()),
                 ..Default::default()
             });
         }
+    }
+}
+
+const STOPPED_BY_CLOSE: &str = "Stopped because LabForge or the PC was closed while this run was active";
+
+/// Whether `pid` is the process this run started: alive, and created when the run was
+/// (a reused pid has another creation time).
+fn still_alive(pid: u32, started_at_ms: i64) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pid == 0 {
+        return false;
+    }
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[target]), true, ProcessRefreshKind::new());
+    sys.process(target).map(|p| same_start(p.start_time(), started_at_ms)).unwrap_or(false)
+}
+
+fn same_start(process_start_s: u64, started_at_ms: i64) -> bool {
+    (process_start_s as i64 - started_at_ms / 1000).abs() <= 5
+}
+
+/// A process of an earlier LabForge session that is still running (it was started before
+/// LabForge tied runs to itself). Its output is gone, so it is only watched: it can be
+/// stopped from the app, and it ends as "lost" because its result is unknown.
+fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_at: i64) {
+    let token = compute::watcher_token(&st, &run.id);
+    compute::append_log(&app, &st, &run.id, "\n[labforge] still running from before LabForge was reopened; its output is no longer captured\n");
+    let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+        note: Some("Still running from before LabForge was reopened. Its output is no longer captured; you can stop it.".into()),
+        ..Default::default()
+    });
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = token.cancelled() => {
+                    let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
+                    return;
+                }
+            }
+            if !tokio::task::spawn_blocking(move || still_alive(pid, started_at)).await.unwrap_or(false) {
+                break;
+            }
+        }
+        CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        st.run_watchers.lock().unwrap().remove(&run.id);
+        // A user cancel has already recorded the run as cancelled.
+        if compute::get_run(&st, &run.id).map(|r| !r.is_terminal()).unwrap_or(false) {
+            let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+                status: Some("lost".into()),
+                note: Some("Ended after LabForge was reopened; its result was not captured".into()),
+                ..Default::default()
+            });
+        }
+    });
+}
+
+/// Stop a run because the app is quitting (blocking).
+pub fn stop_for_quit(app: &AppHandle, st: &SharedState, run: &Run) {
+    CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
+    compute::append_log(app, st, &run.id, "\n[labforge] stopped: LabForge was closed\n");
+    let _ = compute::update_run(app, st, &run.id, RunPatch {
+        status: Some("cancelled".into()),
+        note: Some("Stopped because you closed LabForge".into()),
+        ..Default::default()
+    });
+    let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).filter(|p| *p != 0);
+    let watched = st.run_watchers.lock().unwrap().contains_key(&run.id);
+    if let Some(pid) = pid.filter(|_| watched) {
+        proc::kill_tree(pid);
     }
 }
 
@@ -610,6 +687,14 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_pid_is_not_the_run() {
+        assert!(same_start(1_700_000_000, 1_700_000_002_500));
+        assert!(!same_start(1_700_000_100, 1_700_000_002_500));
+        assert!(!still_alive(0, 0));
+        assert!(!still_alive(std::process::id(), 1_000), "alive, but not started then");
+    }
 
     #[test]
     fn utf8_split_is_kept() {
