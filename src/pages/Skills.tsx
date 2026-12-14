@@ -3,14 +3,15 @@
 // selected its project-scoped skills are listed too and new skills can be saved to it.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Download, Eye, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
-import { api, errText, SUB_AGENT_TOOLS, type AgentDef, type Skill } from "../lib/api";
+import { api, errText, SUB_AGENT_TOOLS, type AgentDef, type AgentInfo, type ExternalAgentId, type Provider, type Skill } from "../lib/api";
+import { agentLabel } from "../lib/labels";
 import { useApp } from "../lib/store";
 import {
   Button, EmptyState, ErrorNote, Field, IconButton, Input, Kbd, Notice, PageHeader, SectionHeader, Select, Skeleton, Textarea, Toggle,
   UnderlineTabs, cn, underlineTabPanelProps, FOCUS_RING, REVEAL,
 } from "../components/ui";
 import { Modal } from "../components/dialog";
-import { InlineConfirm, RowsSkeleton } from "../components/setup/common";
+import { InlineConfirm, RowsSkeleton, agentsCache } from "../components/setup/common";
 
 type Tab = "skills" | "agents";
 type Scope = Skill["scope"];
@@ -62,12 +63,31 @@ export default function SkillsPage() {
       </div>
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
         <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] animate-lf-fade space-y-4 px-8 pb-16 pt-5 focus:outline-none">
+          <RenamedNotice />
           {tab === "skills"
             ? <SkillsTab newSignal={newSignal} installSignal={installSignal} />
             : <AgentsTab newSignal={newSignal} />}
         </div>
       </div>
     </div>
+  );
+}
+
+/** An update gave a skill or agent a new name because both share the / menu. Shown until dismissed. */
+function RenamedNotice() {
+  const [notes, setNotes] = useState<string[]>([]);
+  useEffect(() => {
+    api.getSettings().then((s) => { const v = s["names.renamed"]; if (Array.isArray(v)) setNotes(v.map(String)); }, () => { /* only a note */ });
+  }, []);
+  if (!notes.length) return null;
+  return (
+    <Notice
+      tone="neutral"
+      role="status"
+      action={<Button size="sm" variant="secondary" onClick={() => { setNotes([]); void api.setSetting("names.renamed", []).catch(() => { /* shown again next time */ }); }}>OK</Button>}
+    >
+      Skills and agents now share one / menu, so each name is used once. {notes.join(" ")}
+    </Notice>
   );
 }
 
@@ -436,7 +456,7 @@ function AgentsTab({ newSignal }: { newSignal: number }) {
   return (
     <>
       <p className="max-w-[760px] text-xs leading-relaxed text-fg-muted">
-        Helpers the agent hands a self-contained task to with <code className="font-mono text-fg">delegate</code>.
+        Helpers with their own tools and model. The agent hands them work on its own; you can pick one with / in a message. Each can run in LabForge or on an installed agent such as Pi.
       </p>
 
       <ErrorNote error={error} />
@@ -512,14 +532,19 @@ function AgentRow({ def, onEdit, onChanged }: { def: AgentDef; onEdit: () => voi
           />
         ) : (
           <div className="flex shrink-0 items-center gap-3">
+            {(def.runsOn || def.model) && (
+              <span className="max-w-[220px] truncate text-xs text-fg-muted" title={[def.runsOn ? `Runs on ${agentLabel(def.runsOn)}` : null, def.model].filter(Boolean).join(", ")}>
+                {[def.runsOn ? agentLabel(def.runsOn) : null, def.model?.split("/").pop()].filter(Boolean).join(" · ")}
+              </span>
+            )}
             {def.tools.length > 0 && (
               <span className="max-w-[260px] truncate font-mono text-[11px] text-fg-subtle" title={`Tools: ${tools}`}>
                 <span className="sr-only">Tools: </span>{tools}
               </span>
             )}
             <div className={cn("flex items-center gap-0.5 transition-opacity duration-150", REVEAL)}>
-              <IconButton label={`${def.builtin ? "View" : "Edit"} sub-agent ${def.name}`} tip={def.builtin ? "View" : "Edit"} onClick={onEdit} tabIndex={-1}>
-                {def.builtin ? <Eye className="size-4" /> : <Pencil className="size-4" />}
+              <IconButton label={`Set up sub-agent ${def.name}`} tip="Set up" onClick={onEdit} tabIndex={-1}>
+                <Pencil className="size-4" />
               </IconButton>
               {!def.builtin && (
                 <IconButton ref={deleteRef} label={`Delete sub-agent ${def.name}`} tip="Delete" tone="danger" onClick={() => setConfirm(true)}>
@@ -539,7 +564,17 @@ function AgentEditorModal({
   editor, existing, onClose, onSaved,
 }: { editor: AgentEditor; existing: string[]; onClose: () => void; onSaved: () => void }) {
   const def = editor.mode === "edit" ? editor.def : null;
+  // A built-in agent keeps its name and instructions; where it runs, its model and its tools are the user's.
   const readOnly = !!def?.builtin;
+  const [runsOn, setRunsOn] = useState<ExternalAgentId | "">(def?.runsOn ?? "");
+  const [providerId, setProviderId] = useState(def?.providerId ?? "");
+  const [model, setModel] = useState(def?.model ?? "");
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [clis, setClis] = useState<AgentInfo[] | null>(null);
+  useEffect(() => {
+    api.listProviders().then(setProviders, () => { /* the list stays empty; the saved choice still shows */ });
+    agentsCache.get().then((a) => setClis(a.filter((x) => x.installed)), () => setClis([]));
+  }, []);
   const [name, setName] = useState(def?.name ?? "");
   const [description, setDescription] = useState(def?.description ?? "");
   const [tools, setTools] = useState<string[]>(def?.tools ?? ["list_files", "read_file"]);
@@ -558,7 +593,7 @@ function AgentEditorModal({
       : !def && existing.includes(n)
         ? "A sub-agent with this name already exists."
         : null;
-  const problem = nameError ?? (!description.trim() ? "Describe when the agent should delegate to it." : !prompt.trim() ? "Write its instructions." : null);
+  const problem = !tools.length ? "Leave it at least one tool." : nameError ?? (!description.trim() ? "Describe when the agent should delegate to it." : !prompt.trim() ? "Write its instructions." : null);
   // Custom tools from an older definition stay selectable even if they are no longer in the list.
   const toolOptions = useMemo(() => [...new Set([...SUB_AGENT_TOOLS, ...tools])], [tools]);
 
@@ -567,11 +602,13 @@ function AgentEditorModal({
   const save = async (e?: FormEvent) => {
     e?.preventDefault();
     setTried(true);
-    if (problem || saving || readOnly) return;
+    if (problem || saving) return;
     setSaving(true);
     setError(null);
     try {
-      await api.saveAgentDef({ name: n, description: description.trim(), tools: toolOptions.filter((t) => tools.includes(t)), prompt: prompt.trim() });
+      const chosen = toolOptions.filter((t) => tools.includes(t));
+      if (!readOnly) await api.saveAgentDef({ name: n, description: description.trim(), tools: chosen, prompt: prompt.trim() });
+      await api.saveAgentRole(n, { runsOn: runsOn || null, providerId: providerId || null, model: model.trim() || null, tools: readOnly ? chosen : null });
       onSaved();
     } catch (err) {
       setError(errText(err));
@@ -581,22 +618,20 @@ function AgentEditorModal({
 
   return (
     <Modal
-      title={readOnly ? `Sub-agent: ${def?.name}` : def ? `Edit ${def.name}` : "New sub-agent"}
+      title={def ? `Edit ${def.name}` : "New sub-agent"}
       onClose={onClose}
       size="wide"
       footer={
         <>
-          {readOnly ? (
-            <span className="min-w-0 flex-1 text-xs text-fg-subtle">Built into LabForge, read-only.</span>
+          {readOnly && !problem ? (
+            <span className="min-w-0 flex-1 text-xs text-fg-subtle">Built into LabForge: its name and instructions are fixed.</span>
           ) : (
             <span role={tried && problem ? "alert" : undefined} className={cn("min-w-0 flex-1 text-xs", tried ? "text-danger" : "text-fg-subtle")}>
               {tried || n || description || prompt ? problem : null}
             </span>
           )}
-          <Button variant="ghost" onClick={onClose} disabled={saving}>{readOnly ? "Close" : "Cancel"}</Button>
-          {!readOnly && (
-            <Button variant="primary" type="submit" form={`${ids}-form`} loading={saving}>Save sub-agent</Button>
-          )}
+          <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button variant="primary" type="submit" form={`${ids}-form`} loading={saving}>Save sub-agent</Button>
         </>
       }
     >
@@ -616,6 +651,35 @@ function AgentEditorModal({
         <Field label="Description" hint="When the main agent should delegate to it.">
           <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Audits data loading code for leakage and shuffling bugs." autoFocus={!!def && !readOnly} readOnly={readOnly}  />
         </Field>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Runs on">
+            <Select value={runsOn} onChange={(e) => { setRunsOn(e.target.value as ExternalAgentId | ""); setProviderId(""); setModel(""); }}>
+              <option value="">LabForge</option>
+              {clis === null && <option disabled>Looking for installed agents…</option>}
+              {(clis ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {runsOn && !clis?.some((a) => a.id === runsOn) && <option value={runsOn}>{agentLabel(runsOn)}</option>}
+            </Select>
+          </Field>
+          <Field label="Provider">
+            <Select value={providerId} disabled={runsOn === "claude"} onChange={(e) => { setProviderId(e.target.value); setModel(""); }}>
+              <option value="">{runsOn ? "Its own sign-in" : "Same as the chat"}</option>
+              {providers.filter((p) => p.enabled || p.id === providerId).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </Select>
+          </Field>
+          <Field label="Model">
+            <Input
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              list={`${ids}-models`}
+              placeholder={providerId ? providers.find((p) => p.id === providerId)?.defaultModel ?? "Model id" : runsOn ? "Its default" : "Same as the chat"}
+              className="font-mono text-xs"
+              spellCheck={false}
+            />
+            <datalist id={`${ids}-models`}>
+              {(providers.find((p) => p.id === providerId)?.models ?? []).map((m) => <option key={m} value={m} />)}
+            </datalist>
+          </Field>
+        </div>
         <fieldset className="space-y-1.5">
           <legend className="text-xs font-medium text-fg-muted">Tools</legend>
           <div className="-mx-2 grid gap-x-2 sm:grid-cols-3">
@@ -627,16 +691,20 @@ function AgentEditorModal({
                   className={cn(
                     "lf-row flex h-7 items-center gap-2 rounded-lg px-2 font-mono text-xs hover:bg-surface-2 focus-within:ring-2 focus-within:ring-accent/45",
                     on ? "text-fg" : "text-fg-muted",
-                    readOnly ? "cursor-default" : "cursor-pointer",
+                    "cursor-pointer",
                   )}
                 >
-                  <input type="checkbox" checked={on} disabled={readOnly} onChange={(e) => toggleTool(t, e.target.checked)} className="size-3.5 accent-[var(--lf-accent)] focus:outline-none" />
+                  <input type="checkbox" checked={on} onChange={(e) => toggleTool(t, e.target.checked)} className="size-3.5 accent-[var(--lf-accent)] focus:outline-none" />
                   {t}
                 </label>
               );
             })}
           </div>
-          <p className="text-xs text-fg-subtle">Sub-agents only get read-only tools: they cannot edit files or launch runs.</p>
+          <p className="text-xs text-fg-subtle">
+            {runsOn
+              ? `${agentLabel(runsOn)} uses its own tools. Checking write_file, edit_file or run_shell here lets it edit or run; LabForge then asks you once before each task.`
+              : "Writing files and running commands follow the chat's permission mode, like the main agent."}
+          </p>
         </fieldset>
         <Field label="Instructions">
           <Textarea
