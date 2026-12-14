@@ -54,7 +54,7 @@ const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
-const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run"];
+const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset"];
 
 /// Tool steps per turn for each effort level.
 fn max_steps(effort: &str) -> usize {
@@ -78,7 +78,7 @@ researcher sub-agent for papers and Hub models/datasets. Before launching a trai
 sub-agent and fix what it finds. Smoke-test before long or GPU runs. Verify every claim with a tool result.\n",
         "ultra" => "\n## Effort: Ultra\nUse every capability LabForge has, like a senior ML engineer with an intern team:\n\
 - Plan with update_plan and keep it current.\n\
-- Research first: delegate to the researcher sub-agent (papers, Hub models and datasets); inspect datasets with hf_dataset_info.\n\
+- Research first: delegate to the researcher sub-agent (papers, Hub models and datasets); inspect datasets with inspect_dataset.\n\
 - Use matching skills (use_skill) and follow them.\n\
 - Work in the research memory: make sure a research goal is set (set_research_goal), record every run with \
 record_experiment, build on the best branch, distill lessons with add_lesson. Each idea must beat the archive.\n\
@@ -97,7 +97,7 @@ validates it, trains it on LabForge compute and ships the result to the Hub. Wor
 1. Understand the task, then write a plan with update_plan (one item in_progress at a time).
 2. Research before coding: hf_search (papers, models, datasets) and the researcher sub-agent. Prefer a working
    reference implementation or official example over writing from scratch. Cite what you used.
-3. Inspect every dataset with hf_dataset_info before using it: real split and column names, a few rows.
+3. Inspect every dataset with inspect_dataset before using it: real split and column names, a few rows.
 4. Write the script to fail fast: print package versions, assert the columns exist, no placeholder names, save
    checkpoints and the final model under $LF_OUT, print metrics as ::lf:: JSON lines.
 5. Smoke-test (1-2 steps, tiny subset) before any long or GPU run, then launch exactly the tested file.
@@ -123,6 +123,9 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - wait_for_run parks this chat on a live run: LabForge starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv; fetch_url reads a web page as plain text.
+- Data: find_dataset (Hugging Face + Kaggle), inspect_dataset (size, columns, rows, licence), then {DATA}
+  Private and gated data works through the accounts connected in Settings: never ask for a token, never print one, and
+  never write one into code. Check the real columns before writing code. If access is refused, say exactly what the user must do.
 - save_paper saves a paper that matters for this project to its Literature page (title, url, a one-line note on why). Save the papers you rely on.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
 run id, then end your turn with one line saying you will report back. run_status is throttled to once per 45 s per run.
@@ -175,7 +178,20 @@ fn tool_guidance(project: &Project) -> String {
         Some(b) => shell_remote(&b),
         None => SHELL_LOCAL.to_string(),
     };
-    TOOL_GUIDANCE_TEMPLATE.replace("{SHELL}", &shell)
+    let data = match remote_env(project).as_deref() {
+        Some("kaggle") => {
+            "pass it in launch_run's datasets. Kaggle data and
+  competitions appear in subfolders of /kaggle/input (find the files with os.walk, do not guess the path). A public Hub
+  dataset is loaded in the script with load_dataset; a private one is attached as a private Kaggle copy."
+        }
+        Some(_) => "load it in the script.",
+        None => {
+            "get_dataset, which downloads it to a
+  shared folder on this PC and returns the path to use in scripts. load_dataset and kagglehub also work in scripts; the
+  accounts are already in the environment. For a Kaggle run, pass the dataset in launch_run's datasets instead."
+        }
+    };
+    TOOL_GUIDANCE_TEMPLATE.replace("{SHELL}", &shell).replace("{DATA}", data)
 }
 
 /// The end of a running command's output, for the live view. A progress bar that rewrites its
@@ -202,6 +218,9 @@ fn env_violation(name: &str, args: &Value, project: &Project) -> Option<String> 
             let b = effective_backend(args, project);
             (b != env).then(|| format!("Not allowed: this project's environment is {label}; launch_run can only use backend \"{env}\"."))
         }
+        "get_dataset" => Some(format!(
+            "Not needed: this project runs on {label}, so data on this PC is out of its reach. Pass the dataset in launch_run's datasets instead."
+        )),
         _ => None,
     }
 }
@@ -312,6 +331,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     system.push_str(&crate::agents::research::prompt_block(&st, &ctx.project));
     system.push_str(&crate::agents::skills::prompt_block(&st, &ctx.project));
     system.push_str(&crate::papers::prompt_block(&st, &ctx.project.id));
+    system.push_str(&crate::datasets::prompt_block(&st, &ctx.project.id));
     if start_mode == Perm::Plan {
         system.push_str(PLAN_GUIDANCE);
     }
@@ -596,6 +616,12 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             if !ask && mode == Perm::Auto && call.name == "launch_run" && effective_backend(&args, &ctx.project) == "local" {
                 ask = agent_edited_since_local_launch(&st, &ctx.project, &ctx.sink.msg.parts);
             }
+            // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
+            if !ask && mode != Perm::Yolo && call.name == "launch_run" && effective_backend(&args, &ctx.project) == "kaggle" {
+                let data = crate::datasets::normalize(&str_list(&args, "datasets")).unwrap_or_default();
+                crate::datasets::note_public(&st, &data).await;
+                ask = crate::datasets::needs_upload(&st, &data);
+            }
             if ask {
                 let ok = ctx.sink.request_approval(&call.id, &cancel).await;
                 if !ok {
@@ -706,7 +732,7 @@ fn effective_perm(mode: &str, autoresearch: bool) -> Perm {
 /// read-only commands (see [`is_read_only_command`]).
 const PLAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_papers", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
-    "hf_dataset_info", "research_state", "run_status", "propose_plan", "save_paper",
+    "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper",
 ];
 
 /// Why Plan mode refuses this call, if it does.
@@ -889,12 +915,22 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         accelerator: arg_str(args, "accelerator").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
+        datasets: str_list(args, "datasets"),
     };
     let backend = effective_backend(args, project);
     if backend == "kaggle" {
         input.gpu = Some(compute::effective_gpu(&input, project, &backend));
     }
     input
+}
+
+/// A list argument; one plain string counts as a list of one.
+fn str_list(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
 }
 
 /// Whether a local launch runs the project's own run command (no command given, or the same
@@ -941,6 +977,10 @@ fn is_plain_script_run(command: &str) -> bool {
 fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_inside: bool) -> bool {
     if !GATED.contains(&tool) {
         return false;
+    }
+    // Small downloads into LabForge's own data folder are fine on their own; big ones are not.
+    if tool == "get_dataset" && matches!(mode, Perm::Auto | Perm::AutoResearch) {
+        return arg_bool(args, "allow_large") == Some(true);
     }
     match mode {
         Perm::Yolo => false,
@@ -1624,6 +1664,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "note": {"type": "string", "description": "Short description of what this run tests"},
               "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
               "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
+              "datasets": {"type": "array", "items": {"type": "string"}, "description": "Datasets the run uses: kaggle:owner/name, competition:name or hf:owner/name. On Kaggle they are attached under /kaggle/input."},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
           }})),
         f("update_plan", "Write or update your task plan (a short checklist shown to the user). Send the whole list each time; exactly one item in_progress while working.",
@@ -1650,11 +1691,23 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "task": {"type": "string", "description": "Optional task filter for models and datasets, e.g. text-classification, image-classification, automatic-speech-recognition"},
               "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Default 10"}
           }, "required": ["kind", "query"]})),
-        f("hf_dataset_info", "Inspect a Hub dataset before using it: configs, splits, features (column names and types), row count and the first rows.",
+        f("find_dataset", "Search for datasets on the Hugging Face Hub and Kaggle at once. Use 1-3 short keywords.",
           json!({"type": "object", "properties": {
-              "dataset": {"type": "string", "description": "Repo id, e.g. imdb or stanfordnlp/sst2"},
-              "config": {"type": "string"},
-              "split": {"type": "string"}
+              "query": {"type": "string"},
+              "source": {"type": "string", "enum": ["all", "hf", "kaggle"], "description": "Default all"},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Per source, default 8"}
+          }, "required": ["query"]})),
+        f("inspect_dataset", "Look at a dataset before using it: access, licence, files and sizes; for Hub data also configs, splits, columns, row counts and first rows.",
+          json!({"type": "object", "properties": {
+              "dataset": {"type": "string", "description": "hf:owner/name, kaggle:owner/name, competition:name, or a link. A bare owner/name is the Hub."},
+              "config": {"type": "string", "description": "Hub only"},
+              "split": {"type": "string", "description": "Hub only"}
+          }, "required": ["dataset"]})),
+        f("get_dataset", "Download a dataset to the shared data folder on this PC (reused if it is already there) and return its path, files and first lines.",
+          json!({"type": "object", "properties": {
+              "dataset": {"type": "string", "description": "hf:owner/name, kaggle:owner/name, competition:name, or an https link to a data file or .zip"},
+              "include": {"type": "array", "items": {"type": "string"}, "description": "Only files matching these patterns, e.g. data/train-*.parquet (default: everything)"},
+              "allow_large": {"type": "boolean", "description": "Needed above 5 GB; the user is asked first"}
           }, "required": ["dataset"]})),
         f("hub_push", "Push a finished run to the project's Hugging Face repo under runs/<run_id>/: code snapshot, run card, metrics, log and the files the run saved to $LF_OUT (checkpoints).",
           json!({"type": "object", "properties": {
@@ -1809,6 +1862,58 @@ fn update_plan_text(args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+/// Validate one fetch target and build a no-redirect client pinned to the checked
+/// addresses (so DNS cannot change between the check and the connect).
+pub(crate) async fn public_client(url: &url::Url, allow_local: bool) -> Result<reqwest::Client, String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// URLs can be fetched.".into());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let blocked = || {
+        format!(
+            "Refusing to fetch {url}: it points to this computer or a private network. \
+             Only public web pages are reachable (local addresses are allowed only with a local LLM provider)."
+        )
+    };
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+    match url.host() {
+        None => return Err(format!("URL {url} has no host.")),
+        Some(url::Host::Ipv4(ip)) => {
+            if !allow_local && !is_public_ip(std::net::IpAddr::V4(ip)) {
+                return Err(blocked());
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !allow_local && !is_public_ip(std::net::IpAddr::V6(ip)) {
+                return Err(blocked());
+            }
+        }
+        Some(url::Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            if !allow_local && (lower == "localhost" || lower.ends_with(".localhost")) {
+                return Err(blocked());
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((d, port))
+                .await
+                .map_err(|e| format!("Could not resolve {d}: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("Could not resolve {d}."));
+            }
+            if !allow_local {
+                if addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                    return Err(blocked());
+                }
+                builder = builder.resolve_to_addrs(d, &addrs);
+            }
+        }
+    }
+    builder.build().map_err(|e| format!("Could not create an HTTP client: {e}"))
+}
+
 impl Tools {
     pub(crate) fn project_name(&self) -> &str {
         &self.project.name
@@ -1921,9 +2026,15 @@ impl Tools {
                 let q = require(args, "query")?;
                 crate::hf::search(&self.st, kind, q, arg_str(args, "task"), arg_u64(args, "limit").unwrap_or(10) as usize).await.map_err(|e| format!("{e:#}"))
             }
-            "hf_dataset_info" => crate::hf::dataset_info(&self.st, require(args, "dataset")?, arg_str(args, "config"), arg_str(args, "split"))
+            "find_dataset" => crate::datasets::find(&self.st, require(args, "query")?, arg_str(args, "source"), arg_u64(args, "limit").unwrap_or(8) as usize)
                 .await
                 .map_err(|e| format!("{e:#}")),
+            // The second name is the tool's old one: installed skills and saved sub-agents may still use it.
+            "inspect_dataset" | "hf_dataset_info" => {
+                let r = crate::datasets::DatasetRef::parse(require(args, "dataset")?).map_err(|e| format!("{e:#}"))?;
+                crate::datasets::inspect(&self.st, &r, arg_str(args, "config"), arg_str(args, "split")).await.map_err(|e| format!("{e:#}"))
+            }
+            "get_dataset" => self.get_dataset(args).await,
             "hub_push" => {
                 let id = require(args, "run_id")?.trim();
                 let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found."))?;
@@ -2175,7 +2286,7 @@ impl Tools {
             tokio::select! {
                 _ = tick.tick() => if buf.len() > shown {
                     shown = buf.len();
-                    let _ = self.live.send(live_tail(&buf));
+                    let _ = self.live.send(crate::secrets::mask(&live_tail(&buf)).into_owned());
                 },
                 chunk = rx.recv(), if rx_open => match chunk {
                     Some((_, b)) => push(&mut buf, &b),
@@ -2196,7 +2307,7 @@ impl Tools {
             while let Ok((_, b)) = rx.try_recv() {
                 push(&mut buf, &b);
             }
-            let so_far = String::from_utf8_lossy(&buf).trim_end().to_string();
+            let so_far = crate::secrets::mask(String::from_utf8_lossy(&buf).trim_end()).into_owned();
             let body = if so_far.is_empty() { "(no output yet)".to_string() } else { cap_output(&so_far) };
             return match compute::local::adopt_background(
                 &self.app, &self.st, &self.project, &self.chat_id, &command, child, rx, readers, started_at, &so_far,
@@ -2229,7 +2340,7 @@ impl Tools {
         for r in &readers {
             r.abort();
         }
-        let output = String::from_utf8_lossy(&buf).trim_end().to_string();
+        let output = crate::secrets::mask(String::from_utf8_lossy(&buf).trim_end()).into_owned();
         let output = cap_output(&output);
         let body = if output.is_empty() { "(no output)".to_string() } else { output };
         let body = match (&end, crate::shell::hint(plan.shell, &body)) {
@@ -2288,7 +2399,7 @@ impl Tools {
         // redirect us into 127.0.0.1 or the LAN).
         let mut hops = 0;
         let resp = loop {
-            let client = self.fetch_client(&url).await?;
+            let client = public_client(&url, self.allow_local_fetch).await?;
             let resp = client
                 .get(url.clone())
                 .timeout(Duration::from_secs(30))
@@ -2355,56 +2466,19 @@ impl Tools {
         Ok(format!("URL: {final_url}\n\n{text}"))
     }
 
-    /// Validate one fetch target and build a no-redirect client pinned to the checked
-    /// addresses (so DNS cannot change between the check and the connect).
-    async fn fetch_client(&self, url: &url::Url) -> Result<reqwest::Client, String> {
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("Only http:// and https:// URLs can be fetched.".into());
-        }
-        let port = url.port_or_known_default().unwrap_or(80);
-        let blocked = || {
-            format!(
-                "Refusing to fetch {url}: it points to this computer or a private network. \
-                 fetch_url only reaches public web pages (local addresses are allowed only with a local LLM provider)."
-            )
+    async fn get_dataset(&self, args: &Value) -> Result<String, String> {
+        let r = crate::datasets::DatasetRef::parse(require(args, "dataset")?).map_err(|e| format!("{e:#}"))?;
+        let opts = crate::datasets::GetOptions {
+            project_id: &self.project.id,
+            chat_id: Some(&self.chat_id),
+            include: str_list(args, "include"),
+            allow_large: arg_bool(args, "allow_large") == Some(true),
+            allow_local_hosts: self.allow_local_fetch,
         };
-        let mut builder = reqwest::Client::builder()
-            .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none());
-        match url.host() {
-            None => return Err(format!("URL {url} has no host.")),
-            Some(url::Host::Ipv4(ip)) => {
-                if !self.allow_local_fetch && !is_public_ip(std::net::IpAddr::V4(ip)) {
-                    return Err(blocked());
-                }
-            }
-            Some(url::Host::Ipv6(ip)) => {
-                if !self.allow_local_fetch && !is_public_ip(std::net::IpAddr::V6(ip)) {
-                    return Err(blocked());
-                }
-            }
-            Some(url::Host::Domain(d)) => {
-                let lower = d.trim_end_matches('.').to_ascii_lowercase();
-                if !self.allow_local_fetch && (lower == "localhost" || lower.ends_with(".localhost")) {
-                    return Err(blocked());
-                }
-                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((d, port))
-                    .await
-                    .map_err(|e| format!("Could not resolve {d}: {e}"))?
-                    .collect();
-                if addrs.is_empty() {
-                    return Err(format!("Could not resolve {d}."));
-                }
-                if !self.allow_local_fetch {
-                    if addrs.iter().any(|a| !is_public_ip(a.ip())) {
-                        return Err(blocked());
-                    }
-                    builder = builder.resolve_to_addrs(d, &addrs);
-                }
-            }
-        }
-        builder.build().map_err(|e| format!("Could not create an HTTP client: {e}"))
+        let live = |s: String| {
+            let _ = self.live.send(s);
+        };
+        crate::datasets::get(&self.st, &r, &opts, &live).await.map(|(_, text)| text).map_err(|e| format!("{e:#}"))
     }
 
     async fn launch_run(&self, args: &Value) -> Result<String, String> {
@@ -3106,7 +3180,7 @@ mod tests {
 
     #[test]
     fn plan_mode_is_read_only() {
-        for t in ["list_files", "read_file", "search_papers", "delegate", "hf_dataset_info", "propose_plan", "save_paper"] {
+        for t in ["list_files", "read_file", "search_papers", "delegate", "inspect_dataset", "find_dataset", "propose_plan", "save_paper"] {
             assert!(plan_violation(t, &json!({})).is_none(), "{t}");
         }
         for t in ["write_file", "edit_file", "launch_run", "hub_push", "restore_code", "stop_run", "record_experiment", "wait_for_run"] {
