@@ -234,7 +234,7 @@ fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> 
     Ok(stage)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_tree(src: &Path, dst: &Path) -> anyhow::Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
         for e in std::fs::read_dir(src)?.flatten() {
@@ -354,7 +354,8 @@ pub async fn hf_push_run(app: AppHandle, state: State<'_, SharedState>, run_id: 
 
 async fn get_json(st: &SharedState, url: &str) -> anyhow::Result<Value> {
     let mut req = st.http.get(url).timeout(Duration::from_secs(25));
-    if url.starts_with(HUB) {
+    // The dataset viewer is a second Hugging Face host; private and gated data needs the token there too.
+    if url.starts_with("https://huggingface.co/") || url.starts_with("https://datasets-server.huggingface.co/") {
         if let Some(t) = token() {
             req = req.bearer_auth(t);
         }
@@ -481,7 +482,7 @@ pub async fn search(st: &SharedState, kind: &str, query: &str, task: Option<&str
     Ok(out)
 }
 
-/// hf_dataset_info tool: splits, features and a few rows from the dataset viewer.
+/// Part of inspect_dataset: splits, features and a few rows from the dataset viewer.
 pub async fn dataset_info(st: &SharedState, dataset: &str, config: Option<&str>, split: Option<&str>) -> anyhow::Result<String> {
     let d = enc(dataset.trim());
     let base = "https://datasets-server.huggingface.co";
