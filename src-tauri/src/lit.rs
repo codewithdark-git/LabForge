@@ -1,12 +1,9 @@
-//! Literature search (arXiv Atom API).
+//! arXiv search (Atom API). Other indexes and paper downloads are in [`crate::scholar`].
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use once_cell::sync::Lazy;
 use serde::Serialize;
-use tauri::State;
-
-use crate::commands::CmdResult;
 use crate::state::SharedState;
 
 #[derive(Serialize, Clone, Debug)]
@@ -14,6 +11,7 @@ use crate::state::SharedState;
 pub struct Paper {
     pub id: String, pub title: String, pub authors: Vec<String>, pub summary: String,
     pub published: String, pub url: String, pub pdf_url: Option<String>, pub source: String,
+    pub doi: Option<String>, pub venue: Option<String>, pub citations: Option<i64>,
 }
 
 const API: &str = "https://export.arxiv.org/api/query";
@@ -27,15 +25,6 @@ static LAST_REQUEST: Lazy<tokio::sync::Mutex<Option<Instant>>> = Lazy::new(|| to
 static ARXIV_ID: Lazy<regex::Regex> = Lazy::new(|| {
     regex::Regex::new(r"(?i)^(?:\d{4}\.\d{4,5}|[a-z][a-z.\-]*/\d{7})(?:v\d+)?$").unwrap()
 });
-
-#[tauri::command]
-pub async fn search_papers(state: State<'_, SharedState>, query: String, max: Option<u32>) -> CmdResult<Vec<Paper>> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Err("Type a search query (keywords, or an arXiv id like 1706.03762).".into());
-    }
-    search_arxiv(state.inner(), q, max.unwrap_or(15)).await.map_err(|e| format!("{e:#}"))
-}
 
 pub async fn search_arxiv(st: &SharedState, query: &str, max: u32) -> anyhow::Result<Vec<Paper>> {
     let max = max.clamp(1, 50);
@@ -117,7 +106,7 @@ fn tokenize(q: &str) -> Vec<String> {
 }
 
 /// arXiv ids if the whole query is one or more ids (optionally "arxiv:"-prefixed or abs/pdf URLs).
-fn as_id_list(q: &str) -> Option<Vec<String>> {
+pub(crate) fn as_id_list(q: &str) -> Option<Vec<String>> {
     let parts: Vec<&str> = q.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return None;
@@ -231,6 +220,9 @@ pub fn parse_feed(xml: &str) -> anyhow::Result<Vec<Paper>> {
             url,
             pdf_url,
             source: "arxiv".into(),
+            doi: None,
+            venue: None,
+            citations: None,
         });
     }
     Ok(papers)
