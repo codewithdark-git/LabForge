@@ -3,7 +3,7 @@
 // of the full input (a diff for edits), and Allow / Deny. Enter allows (when the message box is
 // empty), Esc denies.
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { FilePen, FilePlus, FlaskConical, SquareTerminal, Wrench } from "lucide-react";
+import { FilePen, FilePlus, FlaskConical, SquareTerminal, Users, Wrench } from "lucide-react";
 import { KAGGLE_ACCELERATORS, api, errText, type Part, type Project } from "../lib/api";
 import { backendLabel } from "../lib/labels";
 import { Button, Collapse, ErrorNote, Kbd, cn, useDisclosure } from "./ui";
@@ -100,6 +100,14 @@ export function describeTool(part: ToolPart, project: Project | null): Described
     const known = backendLabel(backend);
     const label = known !== backend ? known : backend.charAt(0).toUpperCase() + backend.slice(1);
     return { icon: FlaskConical, plain: `Run ${cmd} on ${label}`, title: `Launch a run on ${label}`, detail: cmd };
+  }
+  if (name === "delegate") {
+    const who = str(o, "agent") || "a sub-agent";
+    return {
+      icon: Users, risky: true, plain: `Hand this task to ${who}: ${oneLine(str(o, "task"), 160)}`,
+      title: `Hand this task to ${who}`, detail: str(o, "task"),
+      meta: <span className="text-warn">Runs on an installed agent, which can edit files and run commands without asking again</span>,
+    };
   }
   if (/shell|bash|exec|command|powershell/.test(name)) {
     const cmd = str(o, "command", "cmd") || (typeof v === "string" ? v : "");
