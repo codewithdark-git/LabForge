@@ -184,6 +184,16 @@ export interface PaperInput {
   title: string; authors: string[]; year?: string | null; source?: string | null; url?: string | null; note?: string | null;
 }
 
+/** A dataset a project used: found or downloaded by the agent, or attached to a run. */
+export interface SavedDataset {
+  projectId: string; key: string; source: "hf" | "kaggle" | "competition" | "web";
+  path?: string | null; bytes: number; files: number; license?: string | null; url: string;
+  chatId?: string | null; createdAt: number;
+  /** The download is complete and still on this PC. */
+  present: boolean;
+  runs: string[];
+}
+
 export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
@@ -243,7 +253,7 @@ export interface ResearchOverview {
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
 export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean }
 /** Tools a custom sub-agent may use. */
-export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "hf_dataset_info", "use_skill", "run_status", "research_state"];
+export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state"];
 
 export const api = {
   // settings
@@ -332,6 +342,11 @@ export const api = {
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
   deleteProjectPaper: (id: string) => invoke<void>("delete_project_paper", { id }),
+
+  // datasets
+  listDatasets: (projectId: string) => invoke<SavedDataset[]>("list_datasets", { projectId }),
+  deleteDataset: (projectId: string, key: string, files: boolean) => invoke<void>("delete_dataset", { projectId, key, files }),
+  datasetsDir: () => invoke<{ path: string; free: number | null }>("datasets_dir"),
 
   // hugging face
   hfStatus: () => invoke<HfStatus>("hf_status"),
