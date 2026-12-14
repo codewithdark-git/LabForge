@@ -13,7 +13,6 @@ import { useChats } from "../lib/chats";
 import { COMPUTE_HINT, COMPUTE_LABEL, projectCompute, useLive } from "../lib/status";
 import { Dot, ErrorNote, IconButton, Input, RelTime, SectionHeader, Skeleton, Tooltip, cn, useNow, FOCUS_RING } from "./ui";
 import StatusBadge from "./StatusBadge";
-import { MenuItem, MenuLabel, Popover } from "./PermissionPicker";
 import ChatMenu from "./ChatMenu";
 import Brand from "./Brand";
 import { AppVersion } from "./SupportDialog";
@@ -196,44 +195,6 @@ const PROJECT_PAGES: { view: View; label: string; icon: typeof MessagesSquare }[
   { view: "skills", label: "Skills", icon: Sparkles },
   { view: "project-settings", label: "Settings", icon: SlidersHorizontal },
 ];
-
-export function NewChatMenu({
-  children, triggerClass, align = "end", full,
-}: { children: ReactNode; triggerClass?: string; align?: "start" | "end"; full?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const creating = useChats((s) => s.creating);
-  const create = (agent: "builtin" | "mlintern") => { setOpen(false); void useChats.getState().create(agent); };
-  return (
-    <Tooltip content="New chat" suppress={open} className={cn("min-w-0", full && "flex w-full")}>
-    <Popover
-      open={open}
-      onOpenChange={setOpen}
-      side="bottom"
-      align={align}
-      disabled={creating}
-      triggerLabel="New chat"
-      triggerClass={triggerClass}
-      full={full}
-      trigger={children}
-      panelClass="w-72"
-    >
-      <MenuLabel>New chat with</MenuLabel>
-      <MenuItem
-        icon={<Bot />}
-        label="Agent"
-        hint="Reads and edits your code, runs experiments on this PC or Kaggle, and reports results."
-        onSelect={() => create("builtin")}
-      />
-      <MenuItem
-        icon={<GraduationCap />}
-        label="ML Intern"
-        hint="An ML engineer for the Hugging Face ecosystem: finds papers, models and datasets, trains and pushes to the Hub."
-        onSelect={() => create("mlintern")}
-      />
-    </Popover>
-    </Tooltip>
-  );
-}
 
 /** Small glyph after a chat title for chats that are not the plain Agent. */
 function ChatKind({ c }: { c: Chat }) {
@@ -443,6 +404,8 @@ function ChatList() {
 function ProjectNav({ project }: { project: Project }) {
   const { view, setView, closeProject } = useApp();
   const signal = useProjectSignals()[project.id];
+  // Which agent it talks to is chosen in the new chat itself.
+  const creating = useChats((s) => s.creating);
   return (
     <nav className="flex min-h-0 flex-1 animate-lf-fade flex-col" aria-label={`Project ${project.name}`}>
       <div className="space-y-px px-2">
@@ -464,14 +427,10 @@ function ProjectNav({ project }: { project: Project }) {
         </Tooltip>
 
         <div className="pt-1">
-          <NewChatMenu
-            align="start"
-            full
-            triggerClass={cn("h-8 justify-start gap-3 px-2 text-[13px] text-fg", CHROME_ICON)}
-          >
+          <button type="button" disabled={creating} onClick={() => void useChats.getState().create("builtin")} className={cn(ROW, ROW_IDLE, "text-fg")}>
             <SquarePen className="size-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate text-left">New chat</span>
-          </NewChatMenu>
+          </button>
         </div>
 
         {PROJECT_PAGES.map((pg) => (
