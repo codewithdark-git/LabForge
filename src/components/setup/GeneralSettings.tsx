@@ -5,7 +5,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
 import { Button, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle } from "../ui";
-import DataSettings from "./DataSettings";
+import DataSettings, { WebSearchSettings } from "./DataSettings";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
@@ -248,6 +248,7 @@ export default function GeneralSettings() {
       </SettingGroup>
 
       <DataSettings settings={settings} />
+      <WebSearchSettings />
 
       <SettingGroup title="Setup">
         <SettingRow

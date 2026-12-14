@@ -1,9 +1,9 @@
-// Settings → General → Data for runs: where datasets are kept and whether local commands get the saved accounts.
+// Settings → General → Data for runs (datasets folder, accounts in local runs) and Web search (the agents' search API).
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errText } from "../../lib/api";
-import { Button, ErrorNote, SettingGroup, SettingRow, Toggle, formatMb } from "../ui";
-import { TextButton } from "./common";
+import { Button, ErrorNote, SecretInput, Select, SettingGroup, SettingRow, Status, Toggle, formatMb } from "../ui";
+import { ExtLink, TextButton } from "./common";
 
 export default function DataSettings({ settings }: { settings: Record<string, unknown> }) {
   const [dir, setDir] = useState<{ path: string; free: number | null } | null>(null);
@@ -73,6 +73,61 @@ export default function DataSettings({ settings }: { settings: Record<string, un
         below={passError && <ErrorNote error={passError} />}
       >
         <Toggle checked={pass} onChange={(v) => void changePass(v)} label="Use my accounts in local runs" />
+      </SettingRow>
+    </SettingGroup>
+  );
+}
+
+type SearchApi = "brave" | "tavily";
+const KEY_PAGE: Record<SearchApi, string> = { brave: "https://api-dashboard.search.brave.com/app/keys", tavily: "https://app.tavily.com/home" };
+
+/** Agents search the web through an API the user has a key for. */
+export function WebSearchSettings() {
+  const [api_, setApi] = useState<SearchApi>("brave");
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api.webSearchStatus().then((s) => { setApi(s.provider); setConfigured(s.configured); }, (e) => setError(`Could not read the web search setting: ${errText(e)}`));
+  }, []);
+  const save = async (provider: SearchApi, k: string | null) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const s = await api.saveWebSearch(provider, k);
+      setApi(s.provider);
+      setConfigured(s.configured);
+      setKey("");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SettingGroup title="Web search">
+      <SettingRow
+        label="Search with"
+        description={<>Lets the agents search the web. Both have a free plan: <ExtLink href={KEY_PAGE[api_]}>get a key</ExtLink>. Papers, the Hub and web pages work without one.</>}
+      >
+        <Select value={api_} disabled={busy} onChange={(e) => void save(e.target.value as SearchApi, null)} aria-label="Search API" className="w-40">
+          <option value="brave">Brave Search</option>
+          <option value="tavily">Tavily</option>
+        </Select>
+      </SettingRow>
+      <SettingRow label="API key" description="Kept in Windows Credential Manager." below={error && <ErrorNote error={error} />}>
+        {configured ? (
+          <div className="flex items-center gap-3">
+            <Status tone="good">Saved</Status>
+            <Button type="button" size="sm" loading={busy} onClick={() => void save(api_, "")}>Remove</Button>
+          </div>
+        ) : (
+          <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (key.trim()) void save(api_, key.trim()); }}>
+            <SecretInput value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste the key" autoComplete="off" spellCheck={false} aria-label="Web search API key" />
+            <Button type="submit" size="sm" loading={busy} disabled={!key.trim()}>Save</Button>
+          </form>
+        )}
       </SettingRow>
     </SettingGroup>
   );
