@@ -14,6 +14,8 @@ import type { Message, Part, ToolStatus } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
 import { AttachmentChip, splitAttachments } from "./Composer";
+import { MentionChip } from "./SlashMenu";
+import { splitMentions } from "../lib/mentions";
 import { isNothingNew } from "../lib/notify";
 import { failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
 import { Dots } from "./StatusBadge";
@@ -729,10 +731,16 @@ function MessageViewImpl({
 }: { message: Message; chatId: string; live?: boolean; noticeRunIds?: string[]; last?: boolean }) {
   if (message.hidden) return <NoticeMessage message={message} />;
   if (message.role === "user") {
-    const { text, paths } = splitAttachments(message.parts.map((p) => ("text" in p ? p.text : "")).join("\n"));
+    const { text: body, paths } = splitAttachments(message.parts.map((p) => ("text" in p ? p.text : "")).join("\n"));
+    const { text, mentions } = splitMentions(body);
     return (
       <div className="flex animate-lf-rise flex-col items-end gap-1.5">
-        {paths.length > 0 && <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">{paths.map((p) => <AttachmentChip key={p} path={p} />)}</div>}
+        {(paths.length > 0 || mentions.length > 0) && (
+          <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+            {mentions.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} />)}
+            {paths.map((p) => <AttachmentChip key={p} path={p} />)}
+          </div>
+        )}
         {text.trim() && (
           <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
             {text}
