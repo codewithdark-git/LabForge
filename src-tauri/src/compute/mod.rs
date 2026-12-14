@@ -140,6 +140,16 @@ pub fn list_runs(st: &SharedState, project_id: Option<&str>) -> Result<Vec<Run>>
     Ok(v)
 }
 
+/// Every run that has not ended, in all projects (no limit: none may be missed at start or quit).
+pub fn list_active_runs(st: &SharedState) -> Result<Vec<Run>> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE status NOT IN ('succeeded','failed','cancelled','lost') ORDER BY created_at DESC"
+    ))?;
+    let v = stmt.query_map([], row_run)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
 fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
@@ -236,6 +246,10 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
         "externalUrl": r.external_url,
         "logTail": log_tail(st, &r.id, 2000),
     });
+    // Why it ended ("Stopped because you closed LabForge"), when that is not just the label.
+    if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty() && Some(*n) != run_label(r).as_deref()) {
+        payload["message"] = serde_json::json!(n);
+    }
     let samples = resources::read_samples(st, &r.id);
     if !samples.is_empty() {
         if let Ok(v) = serde_json::to_value(resources::summarize(&samples)) {
@@ -529,6 +543,9 @@ pub fn run_accelerator(r: &Run) -> Option<String> {
 }
 
 pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> Result<Run> {
+    if crate::lifecycle::quitting() {
+        bail!("LabForge is closing");
+    }
     let project = db::get_project(&st, &input.project_id)?;
     let backend = input.backend.clone().unwrap_or_else(|| project.default_backend.clone());
     if backend == "colab" && !COLAB_ENABLED {
@@ -614,10 +631,11 @@ pub fn abandon_run(app: &AppHandle, st: &SharedState, id: &str) -> Result<Run> {
     update_run(app, st, id, RunPatch { status: Some("lost".into()), note: Some("abandoned by user".into()), ..Default::default() })
 }
 
-/// At startup: resume pollers for remote runs, mark orphaned local runs lost.
+/// At startup: keep tracking remote runs and settle local runs of the last session.
+/// Only observes; it never launches anything.
 pub fn resume_all(app: &AppHandle, st: &SharedState) {
-    let Ok(runs) = list_runs(st, None) else { return };
-    for r in runs.into_iter().filter(|r| !r.is_terminal()) {
+    let Ok(runs) = list_active_runs(st) else { return };
+    for r in runs {
         match r.backend.as_str() {
             "local" => local::watch(app.clone(), st.clone(), r),
             "kaggle" => kaggle::watch(app.clone(), st.clone(), r),
