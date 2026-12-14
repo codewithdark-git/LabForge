@@ -132,7 +132,12 @@ Be concise. When you finish, summarize what you did and the results. Never end w
 on something only the user can decide or provide.
 "#;
 
-const SHELL_LOCAL: &str = "- run_shell runs a Windows cmd.exe command in the project folder (use it for quick checks, pip installs, short scripts).
+const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the project folder (quick checks, pip installs, short scripts).
+  The shell is picked from the syntax: cmd.exe for plain program calls, Windows PowerShell 5.1 for PowerShell syntax,
+  python -c '...' and multi-line commands; pass shell to force one. There is no bash: use python, findstr, Select-String,
+  Get-Content -Tail. For more than a few lines of Python, write a .py file and run it. Commands and runs use the same
+  Python, so a package installed with python -m pip install is there for launch_run.
+  Nothing runs as administrator. If a command truly needs that, give the user the exact command and the reason.
   Long training jobs belong in launch_run, not run_shell. A command that outlives its timeout is not killed: it keeps
   running in the background as a tracked local run, and you are notified when it ends.
 ";
@@ -171,6 +176,17 @@ fn tool_guidance(project: &Project) -> String {
         None => SHELL_LOCAL.to_string(),
     };
     TOOL_GUIDANCE_TEMPLATE.replace("{SHELL}", &shell)
+}
+
+/// The end of a running command's output, for the live view. A progress bar that rewrites its
+/// line with carriage returns shows only its latest state.
+fn live_tail(buf: &[u8]) -> String {
+    const MAX: usize = 4000;
+    let text = String::from_utf8_lossy(&buf[buf.len().saturating_sub(MAX * 2)..]).into_owned();
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r').rsplit('\r').next().unwrap_or("")).collect();
+    let s = lines.join("\n");
+    let n = s.chars().count();
+    s.chars().skip(n.saturating_sub(MAX)).collect::<String>().trim_end().to_string()
 }
 
 /// Rejects calls that would run something on this PC in a remote-environment project. Checked
@@ -592,9 +608,20 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
 
             chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Running {}", call.name));
-            let result = tokio::select! {
-                r = tools.execute(&call.name, &args, &cancel) => r,
-                _ = cancel.cancelled() => Err("Cancelled by user".to_string()),
+            let result = {
+                let mut live = tools.live.subscribe();
+                let run = tools.execute(&call.name, &args, &cancel);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        r = &mut run => break r,
+                        Ok(()) = live.changed() => {
+                            let text = live.borrow_and_update().clone();
+                            ctx.sink.tool_update(&call.id, "running", Some(&text));
+                        }
+                        _ = cancel.cancelled() => break Err("Cancelled by user".to_string()),
+                    }
+                }
             };
             if cancel.is_cancelled() {
                 ctx.sink.tool_update(&call.id, "error", Some("Cancelled by user"));
@@ -691,7 +718,7 @@ fn plan_violation(tool: &str, args: &Value) -> Option<String> {
         let cmd = arg_str(args, "command").unwrap_or_default();
         return (!is_read_only_command(cmd)).then(|| {
             format!(
-                "Plan mode only runs read-only commands (dir, type, git status/log/diff, pip show/list, python --version, nvidia-smi …), and \"{}\" is not one. Note it in the plan instead.",
+                "Plan mode only runs read-only commands (dir, type, Get-ChildItem, Get-Content, git status/log/diff, pip show/list, python --version, nvidia-smi …), and \"{}\" is not one. Note it in the plan instead.",
                 cmd.trim()
             )
         });
@@ -704,7 +731,8 @@ fn plan_violation(tool: &str, args: &Value) -> Option<String> {
 /// A shell command that only reads: one allowlisted program, no chaining or redirection.
 fn is_read_only_command(cmd: &str) -> bool {
     // cmd.exe metacharacters: redirection, chaining, grouping, quoting, escapes and variable expansion.
-    const META: &[char] = &['>', '<', '&', '|', ';', '`', '\n', '\r', '%', '^', '"', '\'', '(', ')', '!', '$', '@', '*', '?'];
+    // The same list keeps PowerShell to one plain command: no pipeline, script block, variable or subexpression.
+    const META: &[char] = &['>', '<', '&', '|', ';', '`', '\n', '\r', '%', '^', '"', '\'', '(', ')', '{', '}', '!', '$', '@', '*', '?'];
     let c = cmd.trim();
     if c.is_empty() || c.contains(META) {
         return false;
@@ -738,6 +766,10 @@ fn is_read_only_command(cmd: &str) -> bool {
         "dir" => only(args, &["/s", "/b", "/a", "/a-d", "/ad", "/o", "/on", "/od", "/w", "/q"], false),
         "ls" => only(args, &["-l", "-a", "-la", "-al", "-r", "-lr", "-1"], false),
         "tree" => only(args, &["/f", "/a"], false),
+        "get-childitem" => only(args, &["-recurse", "-name", "-file", "-directory", "-force", "-depth"], false),
+        "get-content" => !args.is_empty() && only(args, &["-tail", "-totalcount", "-head", "-encoding"], false),
+        "test-path" => !args.is_empty() && only(args, &[], false),
+        "get-location" | "pwd" => args.is_empty(),
         "type" | "cat" | "more" => !args.is_empty() && only(args, &[], false),
         // findstr <flags> <pattern> <files…>: the pattern is free text, the files are project paths.
         "findstr" => {
@@ -856,6 +888,7 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         gpu: arg_bool(args, "gpu"),
         accelerator: arg_str(args, "accelerator").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
+        shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
     };
     let backend = effective_backend(args, project);
     if backend == "kaggle" {
@@ -1562,9 +1595,10 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "old_text": {"type": "string", "description": "Exact text to replace (must be unique in the file)"},
               "new_text": {"type": "string", "description": "Replacement text"}
           }, "required": ["path", "old_text", "new_text"]})),
-        f("run_shell", "Run a Windows cmd.exe command in the project folder and return its combined stdout/stderr and exit code.",
+        f("run_shell", "Run a Windows command (cmd.exe or PowerShell) in the project folder and return its combined stdout/stderr and exit code.",
           json!({"type": "object", "properties": {
-              "command": {"type": "string", "description": "Command line for cmd.exe"},
+              "command": {"type": "string", "description": "Command line; several lines run in order and stop at the first failure in cmd"},
+              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "Force a shell (default: picked from the command's syntax)"},
               "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 120, max 1800)", "minimum": 1, "maximum": 1800}
           }, "required": ["command"]})),
         f("search_papers", "Search arXiv for papers. Accepts keywords or arXiv ids.",
@@ -1588,7 +1622,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "backend": {"type": "string", "enum": crate::compute::enabled_backends(), "description": "Compute backend (default: the project's default)"},
               "command": {"type": "string", "description": "Command to run (default: the project's run command)"},
               "note": {"type": "string", "description": "Short description of what this run tests"},
-              "gpu": {"type": "boolean", "description": "Kaggle only: request a GPU (default: the project setting). GPU time uses the user's weekly Kaggle quota."},
+              "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
+              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
           }})),
         f("update_plan", "Write or update your task plan (a short checklist shown to the user). Send the whole list each time; exactly one item in_progress while working.",
@@ -1675,6 +1710,8 @@ pub(crate) struct Tools {
     root_plain: PathBuf,
     /// fetch_url may reach loopback/private hosts only when the LLM itself is local.
     allow_local_fetch: bool,
+    /// Output of the command that is running, for the step in the transcript.
+    live: tokio::sync::watch::Sender<String>,
 }
 
 /// Strip a `\\?\` verbatim prefix when the path is an ordinary drive or UNC path.
@@ -1789,7 +1826,7 @@ impl Tools {
             )
         })?;
         let root_plain = plain_path(&root);
-        Ok(Self { app, st, project, chat_id, root, root_plain, allow_local_fetch })
+        Ok(Self { app, st, project, chat_id, root, root_plain, allow_local_fetch, live: tokio::sync::watch::channel(String::new()).0 })
     }
 
     /// Resolve a user/model path to an absolute path inside the project folder.
@@ -2093,25 +2130,13 @@ impl Tools {
         }
         let timeout = arg_u64(args, "timeout_sec").unwrap_or(SHELL_DEFAULT_TIMEOUT).clamp(1, SHELL_MAX_TIMEOUT);
 
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = crate::proc::command("cmd.exe");
-            c.args(["/d", "/s", "/c"]);
-            c.raw_arg(format!("\"{command}\""));
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = crate::proc::command("sh");
-            c.args(["-c", &command]);
-            c
-        };
+        let plan = crate::shell::plan(&command, arg_str(args, "shell"))?;
+        let mut cmd = crate::shell::command(&plan, &crate::shell::temp_script(&self.st))?;
+        crate::shell::set_env(&mut cmd, &self.st, &self.root_plain).await;
         cmd.current_dir(&self.root_plain)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONIOENCODING", "utf-8")
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("Failed to start the shell: {e}"))?;
         let started_at = db::now_ms();
@@ -2144,8 +2169,14 @@ impl Tools {
         let deadline = tokio::time::sleep(Duration::from_secs(timeout));
         tokio::pin!(deadline);
         let mut rx_open = true;
+        let mut shown = 0usize;
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
         let end = loop {
             tokio::select! {
+                _ = tick.tick() => if buf.len() > shown {
+                    shown = buf.len();
+                    let _ = self.live.send(live_tail(&buf));
+                },
                 chunk = rx.recv(), if rx_open => match chunk {
                     Some((_, b)) => push(&mut buf, &b),
                     None => rx_open = false,
@@ -2201,6 +2232,10 @@ impl Tools {
         let output = String::from_utf8_lossy(&buf).trim_end().to_string();
         let output = cap_output(&output);
         let body = if output.is_empty() { "(no output)".to_string() } else { output };
+        let body = match (&end, crate::shell::hint(plan.shell, &body)) {
+            (End::Exited(c), Some(h)) if *c != Some(0) => format!("{body}\n[hint: {h}]"),
+            _ => body,
+        };
         match end {
             End::Exited(Some(0)) => Ok(format!("{body}\n[exit code 0]")),
             End::Exited(Some(code)) => Err(format!("{body}\n[exit code {code}]")),
@@ -3099,7 +3134,11 @@ mod tests {
         ] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
         }
-        for c in ["git log --oneline -n5", "git diff --stat", "git branch", "git branch -v", "git remote -v", "git show HEAD",
+        for c in ["Get-ChildItem -Recurse C:/x", "Get-Content ..\\x", "Get-ChildItem {calc}", "Get-Content $env:X", "Get-ChildItem | Remove-Item",
+                  "Remove-Item x", "Get-Content HKLM:x", "Test-Path"] {
+            assert!(plan_violation("run_shell", &json!({"command": c, "shell": "powershell"})).is_some(), "{c:?}");
+        }
+        for c in ["Get-ChildItem -Recurse src", "Get-Content train.py -Tail 20", "Test-Path data", "git log --oneline -n5", "git diff --stat", "git branch", "git branch -v", "git remote -v", "git show HEAD",
                   "git log head~3..head", "findstr /s /i lr src\\train.py", "nvidia-smi --query-gpu=name,memory.used --format=csv",
                   "nvidia-smi -q -d memory", "type src\\train.py", "pip list --outdated", "conda list"] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_none(), "{c}");
@@ -3109,6 +3148,12 @@ mod tests {
                   "git ls-files /etc", "git show ~/x", "git show head:c:/x", "git diff head:a:b"] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn live_output_keeps_the_latest_state() {
+        assert_eq!(live_tail(b"a\r\nb 1%\rb 50%\rb 99%\n"), "a\nb 99%");
+        assert_eq!(live_tail("é".repeat(9000).as_bytes()).chars().count(), 4000);
     }
 
     #[test]
