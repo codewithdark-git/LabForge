@@ -17,6 +17,7 @@ pub mod llm;
 pub mod llm_guard;
 pub mod outbox;
 pub mod papers;
+pub mod scholar;
 mod pdf;
 pub mod proc;
 pub mod progress;
@@ -136,7 +137,8 @@ pub fn run() {
             agents::external::save_agent_config,
             agents::external::open_agent_terminal,
             // literature
-            lit::search_papers,
+            scholar::search_papers,
+            scholar::get_paper,
             context_map::project_context,
             papers::list_project_papers,
             papers::save_project_paper,
