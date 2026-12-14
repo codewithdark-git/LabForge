@@ -21,6 +21,40 @@ pub fn has(key: &str) -> bool {
     get(key).map(|s| !s.is_empty()).unwrap_or(false)
 }
 
+static HIDDEN: std::sync::LazyLock<std::sync::RwLock<Vec<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Never show this value again: `mask` replaces it. Call before a token is handed to a child process.
+pub fn hide(value: &str) {
+    let v = value.trim();
+    if v.len() >= 12 && !HIDDEN.read().unwrap().iter().any(|h| h == v) {
+        HIDDEN.write().unwrap().push(v.to_string());
+    }
+}
+
+/// Text from a child process (logs, command output) without the tokens it was given.
+pub fn mask(text: &str) -> std::borrow::Cow<'_, str> {
+    let hidden = HIDDEN.read().unwrap();
+    if !hidden.iter().any(|h| text.contains(h.as_str())) {
+        return text.into();
+    }
+    let mut out = text.to_string();
+    for h in hidden.iter() {
+        out = out.replace(h.as_str(), "[hidden token]");
+    }
+    out.into()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tokens_are_masked() {
+        super::hide("hf_0123456789abcdef");
+        super::hide("short");
+        assert_eq!(super::mask("token=hf_0123456789abcdef;"), "token=[hidden token];");
+        assert_eq!(super::mask("short text"), "short text");
+    }
+}
+
 pub fn delete(key: &str) {
     if let Ok(e) = entry(key) {
         let _ = e.delete_credential();
