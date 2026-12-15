@@ -619,20 +619,64 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     };
     insert_run(&st, &run)?;
     let _ = app.emit("run://update", &run);
-    let res = match backend.as_str() {
-        "local" => local::launch(app.clone(), st.clone(), run.clone(), project).await,
-        "kaggle" => kaggle::launch(app.clone(), st.clone(), run.clone(), project).await,
-        _ => colab::launch(app.clone(), st.clone(), run.clone(), project).await,
-    };
+    // The launch runs on its own task: a caller that goes away (the chat's Stop) must not cut
+    // it off halfway. The guard stops the run instead, before anything is sent.
+    let guard = StopIfDropped { app: app.clone(), st: st.clone(), id: run.id.clone(), armed: true };
+    let (a, s, r) = (app.clone(), st.clone(), run.clone());
+    let res = tauri::async_runtime::spawn(async move {
+        match r.backend.as_str() {
+            "local" => local::launch(a, s, r, project).await,
+            "kaggle" => kaggle::launch(a, s, r, project).await,
+            _ => colab::launch(a, s, r, project).await,
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the launch task failed: {e}"))
+    .and_then(|r| r);
+    let mut guard = guard;
+    guard.armed = false;
     if let Err(e) = res {
-        append_log(&app, &st, &run.id, &format!("\n[labforge] launch failed: {e:#}\n"));
-        update_run(&app, &st, &run.id, RunPatch {
-            status: Some("failed".into()),
-            note: Some(format!("launch failed: {e}")),
-            ..Default::default()
-        })?;
+        if get_run(&st, &run.id).is_ok_and(|r| !r.is_terminal()) {
+            append_log(&app, &st, &run.id, &format!("\n[labforge] launch failed: {e:#}\n"));
+            update_run(&app, &st, &run.id, RunPatch {
+                status: Some("failed".into()),
+                note: Some(format!("launch failed: {e}")),
+                ..Default::default()
+            })?;
+        }
     }
     get_run(&st, &run.id)
+}
+
+/// Stops a run whose launch was abandoned by its caller before it finished.
+struct StopIfDropped {
+    app: AppHandle,
+    st: SharedState,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for StopIfDropped {
+    fn drop(&mut self) {
+        if !self.armed || !get_run(&self.st, &self.id).is_ok_and(|r| !r.is_terminal()) {
+            return;
+        }
+        append_log(&self.app, &self.st, &self.id, "\n[labforge] the chat was stopped while this run was being launched\n");
+        let _ = update_run(&self.app, &self.st, &self.id, RunPatch {
+            status: Some("cancelled".into()),
+            note: Some("stopped with the chat before it started".into()),
+            ..Default::default()
+        });
+        // A local process that already started ends with its supervisor.
+        if let Some(tok) = self.st.run_watchers.lock().unwrap().remove(&self.id) {
+            tok.cancel();
+        }
+    }
+}
+
+/// The run still exists and has not ended (not stopped, given up on or deleted).
+pub fn is_live(st: &SharedState, id: &str) -> bool {
+    get_run(st, id).is_ok_and(|r| !r.is_terminal())
 }
 
 /// Launch a run's command again somewhere else (`accelerator` None = a Kaggle CPU). The old run
@@ -666,11 +710,17 @@ pub async fn cancel_run(app: AppHandle, st: SharedState, id: &str) -> Result<Run
     if run.is_terminal() {
         return Ok(run);
     }
-    match run.backend.as_str() {
-        "local" => local::cancel(app.clone(), st.clone(), run).await?,
-        "kaggle" => kaggle::cancel(app.clone(), st.clone(), run).await?,
-        _ => colab::cancel(app.clone(), st.clone(), run).await?,
-    }
+    // Its own task, so a caller that goes away does not leave a stop half done.
+    let (a, s) = (app.clone(), st.clone());
+    tauri::async_runtime::spawn(async move {
+        match run.backend.as_str() {
+            "local" => local::cancel(a, s, run).await,
+            "kaggle" => kaggle::cancel(a, s, run).await,
+            _ => colab::cancel(a, s, run).await,
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the stop task failed: {e}"))??;
     get_run(&st, id)
 }
 
