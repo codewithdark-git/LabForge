@@ -176,6 +176,11 @@ fn long_queued(run: &Run, now: i64) -> bool {
             .is_some_and(|p| now - p >= LONG_QUEUE.as_millis() as i64)
 }
 
+/// Sent to Kaggle: it keeps going there when LabForge closes.
+pub fn sent(run: &Run) -> bool {
+    handle_ref(run).is_some()
+}
+
 /// Waiting inside LabForge: nothing of this run is on Kaggle yet.
 fn is_waiting(run: &Run) -> bool {
     run.handle.get("waiting").and_then(|v| v.as_bool()) == Some(true)
@@ -317,6 +322,11 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
             }
         ),
     );
+    // Stopped, given up on or deleted while it was being packed or uploaded: send nothing.
+    if !compute::is_live(&st, &run.id) {
+        let _ = std::fs::remove_dir_all(&push_dir);
+        return Ok(());
+    }
     let push_arg = push_dir.display().to_string();
     let mut args = vec!["kernels", "push", "-p", push_arg.as_str()];
     if let Some(a) = &accelerator {
@@ -329,11 +339,12 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
         out = run_cli(&cli, &["kernels", "push", "-p", &push_arg], &env, PUSH_TIMEOUT).await?;
     }
     let text = out.text.trim().to_string();
-    if !text.is_empty() {
-        compute::append_log(&app, &st, &run.id, &format!("{text}\n"));
-    }
+    // Not logged: the waiting note says it, and the text would be read as a used-up quota later.
     if sessions_full(&text) {
         return Err(SessionsFull.into());
+    }
+    if !text.is_empty() {
+        compute::append_log(&app, &st, &run.id, &format!("{text}\n"));
     }
     let lower = text.to_lowercase();
     if !out.ok || (lower.contains("error") && !lower.contains("successfully")) {
@@ -352,16 +363,30 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
     // The script is a large duplicate of snapshot.zip; it is no longer needed.
     let _ = std::fs::remove_file(push_dir.join(&code_file));
 
+    let handle = merge_handle(&run.handle, serde_json::json!({
+        "user": user, "slug": slug, "accelerator": accelerator,
+        "timing": { "pushedAt": crate::db::now_ms() },
+    }));
     let updated = compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("queued".into()),
         external_url: Some(format!("https://www.kaggle.com/code/{user}/{slug}")),
-        handle: Some(merge_handle(&run.handle, serde_json::json!({
-            "user": user, "slug": slug, "accelerator": accelerator,
-            "timing": { "pushedAt": crate::db::now_ms() },
-        }))),
+        handle: Some(handle.clone()),
         note: Some(QUEUED_NOTE.into()),
         ..Default::default()
-    })?;
+    });
+    let updated = match updated {
+        Ok(r) => r,
+        Err(e) => {
+            // Deleted while it was being sent: end the notebook too, and leave nothing here.
+            if compute::get_run(&st, &run.id).is_err() {
+                let gone = Run { handle, ..run.clone() };
+                let _ = cancel(app.clone(), st.clone(), gone).await;
+                let _ = std::fs::remove_dir_all(st.run_dir(&run.id));
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
     if updated.is_terminal() {
         // Stopped or given up on while it was being sent: end it on Kaggle too.
         return cancel(app, st, updated).await;
@@ -386,7 +411,13 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
         return Ok(());
     }
     let Some((user, slug)) = handle_ref(&run) else {
-        bail!("this run is still being pushed to Kaggle; wait until it shows as queued, then stop it");
+        // Still being packed or sent: the push checks the run before and after, and ends it there.
+        compute::update_run(&app, &st, &run.id, RunPatch {
+            status: Some("cancelled".into()),
+            note: Some("stopped while it was being sent to Kaggle".into()),
+            ..Default::default()
+        })?;
+        return Ok(());
     };
     let (_, key) = kaggle_auth::credentials(&st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Compute"))?;
     let cli = kaggle_auth::kaggle_cli_async(&st)
@@ -625,6 +656,8 @@ fn outage_payload(run: &Run, kind: &str, outage_n: u64, error: Option<&str>, fai
 }
 
 fn report_attention(app: &AppHandle, st: &SharedState, run: &Run, error: &str, failures: u32) {
+    // Re-read: the failed check and the live log changed the handle since `run` was loaded.
+    let run = &compute::get_run(st, &run.id).unwrap_or_else(|_| run.clone());
     let prev = outage_state(run);
     // After a restart mid-outage the open outage is reused rather than counted again.
     let o = if prev.open { prev } else { OutageState { outages: prev.outages + 1, open: true } };
@@ -1717,7 +1750,10 @@ pub(crate) async fn upload_data(
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let _ = std::fs::remove_dir_all(&to);
         std::fs::create_dir_all(&to)?;
-        for e in std::fs::read_dir(&from)?.flatten().filter(|e| e.file_name().to_string_lossy() != skip.as_str()) {
+        // The data's own dataset-metadata.json stays out: ours is written under that name, and through
+        // a hard link it would overwrite the downloaded file.
+        let keep = |n: &str| n != skip && !n.eq_ignore_ascii_case("dataset-metadata.json");
+        for e in std::fs::read_dir(&from)?.flatten().filter(|e| keep(&e.file_name().to_string_lossy())) {
             crate::hf::copy_tree(&e.path(), &to.join(e.file_name()))?;
         }
         Ok(())
