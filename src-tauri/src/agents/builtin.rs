@@ -867,7 +867,8 @@ fn is_read_only_command(cmd: &str) -> bool {
     let inside = |a: &str| {
         !a.is_empty()
             && !a.starts_with(['/', '\\', '~'])
-            && !a.contains(':')
+            // `,` and `=` separate arguments in cmd, and `,` makes a list in PowerShell: one word could name two files.
+            && !a.contains([':', ',', '='])
             && !a.split(['/', '\\']).any(|seg| seg == "..")
     };
     // Every flag must be in `flags`; every other word must be a project path (or, with
@@ -897,7 +898,7 @@ fn is_read_only_command(cmd: &str) -> bool {
             let flags = ["/i", "/s", "/n", "/r", "/c", "/m", "/l", "/b", "/e", "/v", "/x"];
             let mut rest = args.iter().skip_while(|a| is_flag(a));
             let flags_ok = args.iter().take_while(|a| is_flag(a)).all(|a| flags.contains(&a.as_str()));
-            flags_ok && rest.next().is_some() && rest.all(|a| !is_flag(a) && inside(a))
+            flags_ok && rest.next().is_some_and(|p| !p.contains([',', '='])) && rest.all(|a| !is_flag(a) && inside(a))
         }
         "where" => !args.is_empty() && args.iter().all(|a| !is_flag(a) && inside(a)),
         "ver" | "hostname" | "whoami" => args.is_empty(),
@@ -1173,22 +1174,33 @@ fn agent_edited_since_local_launch(st: &crate::state::AppState, project: &Projec
         seq.push((now, i, p));
     }
     seq.sort_by_key(|(t, i, _)| (*t, *i));
-    edits_after_last_local_launch(seq.into_iter().map(|(_, _, p)| p), project)
+    let writers: Vec<String> = super::skills::agent_defs(st).into_iter()
+        .filter(|a| a.runs_on.is_some() && a.access() != super::skills::Access::Read)
+        .map(|a| a.name)
+        .collect();
+    edits_after_last_local_launch(seq.into_iter().map(|(_, _, p)| p), project, &writers)
 }
 
-/// Pure core of [`agent_edited_since_local_launch`]: parts in time order.
-fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, project: &Project) -> bool {
+/// Pure core of [`agent_edited_since_local_launch`]: parts in time order. `writers` are the
+/// sub-agents on installed agents that can change files; their edits are not steps of this chat.
+fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, project: &Project, writers: &[String]) -> bool {
     let mut dirty = false;
     for p in parts {
         if let Part::Tool { name, input, status, .. } = p {
+            let args = || serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
+            // A delegated task may have changed files even when it ended with an error.
+            if name == "delegate" && matches!(status.as_str(), "done" | "error")
+                && arg_str(&args(), "agent").is_some_and(|a| writers.iter().any(|w| w.eq_ignore_ascii_case(a.trim())))
+            {
+                dirty = true;
+            }
             if status != "done" {
                 continue;
             }
             match name.as_str() {
                 "write_file" | "edit_file" => dirty = true,
                 "launch_run" => {
-                    let args: Value = serde_json::from_str(input).unwrap_or(Value::Null);
-                    if effective_backend(&args, project) == "local" {
+                    if effective_backend(&args(), project) == "local" {
                         dirty = false;
                     }
                 }
@@ -2003,6 +2015,12 @@ fn update_plan_text(args: &Value) -> Result<String, String> {
 
 /// Validate one fetch target and build a no-redirect client pinned to the checked
 /// addresses (so DNS cannot change between the check and the connect).
+/// A local address the user allows applies to a request that starts there. A public page that
+/// redirects to one is still refused.
+pub(crate) async fn is_local(url: &url::Url) -> bool {
+    public_client(url, false).await.is_err()
+}
+
 pub(crate) async fn public_client(url: &url::Url, allow_local: bool) -> Result<reqwest::Client, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Only http:// and https:// URLs can be fetched.".into());
@@ -2535,9 +2553,10 @@ impl Tools {
         let mut url = url::Url::parse(raw).map_err(|e| format!("Invalid URL \"{raw}\": {e}"))?;
         // Follow redirects by hand so every hop is re-checked (a public page must not
         // redirect us into 127.0.0.1 or the LAN).
+        let local = self.allow_local_fetch && is_local(&url).await;
         let mut hops = 0;
         let resp = loop {
-            let client = public_client(&url, self.allow_local_fetch).await?;
+            let client = public_client(&url, local).await?;
             let resp = client
                 .get(url.clone())
                 .timeout(Duration::from_secs(30))
@@ -2885,16 +2904,20 @@ mod tests {
         let launch_local = tool("launch_run", r#"{"backend":"local"}"#, "done");
         let launch_kaggle = tool("launch_run", r#"{"backend":"kaggle"}"#, "done");
         let denied_edit = tool("write_file", r#"{"path":"a.py"}"#, "denied");
-        assert!(!edits_after_last_local_launch([].iter(), &p));
-        assert!(edits_after_last_local_launch([edit.clone()].iter(), &p));
-        assert!(!edits_after_last_local_launch([edit.clone(), launch_local.clone()].iter(), &p));
-        assert!(edits_after_last_local_launch([launch_local.clone(), edit.clone()].iter(), &p));
+        assert!(!edits_after_last_local_launch([].iter(), &p, &[]));
+        assert!(edits_after_last_local_launch([edit.clone()].iter(), &p, &[]));
+        assert!(!edits_after_last_local_launch([edit.clone(), launch_local.clone()].iter(), &p, &[]));
+        assert!(edits_after_last_local_launch([launch_local.clone(), edit.clone()].iter(), &p, &[]));
         // a Kaggle run does not run the edited code on this PC, so it doesn't clear
-        assert!(edits_after_last_local_launch([edit.clone(), launch_kaggle.clone()].iter(), &p));
-        assert!(!edits_after_last_local_launch([denied_edit].iter(), &p));
+        assert!(edits_after_last_local_launch([edit.clone(), launch_kaggle.clone()].iter(), &p, &[]));
+        assert!(!edits_after_last_local_launch([denied_edit].iter(), &p, &[]));
         // project default backend applies when the call names none
         let bare = tool("launch_run", "{}", "done");
-        assert!(!edits_after_last_local_launch([edit, bare].iter(), &p));
+        assert!(!edits_after_last_local_launch([edit, bare].iter(), &p, &[]));
+        // A helper on an installed agent that can write counts as an edit; a reading one does not.
+        let helper = tool("delegate", r#"{"agent":"fixer","task":"x"}"#, "done");
+        assert!(edits_after_last_local_launch([launch_local.clone(), helper.clone()].iter(), &p, &["fixer".to_string()]));
+        assert!(!edits_after_last_local_launch([launch_local, helper].iter(), &p, &["other".to_string()]));
     }
 
     use super::*;
@@ -3321,6 +3344,11 @@ mod tests {
         for t in ["list_files", "read_file", "search_papers", "delegate", "inspect_dataset", "find_dataset", "propose_plan", "save_paper"] {
             assert!(plan_violation(t, &json!({})).is_none(), "{t}");
         }
+        // One word must not smuggle in a second path.
+        for c in [r"type readme.md,\Users\me\.ssh\id_rsa", r"type a,\\host\share\x", r"cat a=\x", r"findstr a,\Users\x b.txt", r"dir a,\"] {
+            assert!(!is_read_only_command(c), "{c}");
+        }
+        assert!(is_read_only_command("nvidia-smi --query-gpu=name,memory.used --format=csv"));
         for t in ["write_file", "edit_file", "launch_run", "hub_push", "restore_code", "stop_run", "record_experiment", "wait_for_run"] {
             assert!(plan_violation(t, &json!({})).is_some(), "{t}");
         }
