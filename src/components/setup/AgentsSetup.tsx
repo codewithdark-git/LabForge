@@ -327,7 +327,7 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
                   <div className="flex h-8 items-center text-xs text-fg-subtle">Uses the agent’s own sign-in</div>
                 )}
               </Field>
-              <Field label="Extra arguments" hint="Added to every headless launch. Quote values with spaces.">
+              <Field label="Extra arguments" hint="Added to its chats, not to sub-agents. Quote values with spaces.">
                 <Input value={d.extraArgs} onChange={(e) => set({ extraArgs: e.target.value })} placeholder="--flag value" className="font-mono text-xs" spellCheck={false} />
               </Field>
             </div>

@@ -1104,7 +1104,9 @@ pub async fn run_task(
         },
         session: None,
         text: task.to_string(),
-        extra: cfg.extra_args.as_deref().map(split_args).transpose().map_err(|e| format!("{} extra arguments: {e}", def.name))?.unwrap_or_default(),
+        // The user's extra arguments are for their own chats: one like `--permission-mode` would
+        // lift the limits of a sub-agent.
+        extra: vec![],
         provider,
         once: Some(Once { access: agent.access(), web: has("web_search") || has("fetch_url") }),
     };
