@@ -235,6 +235,25 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
         return None;
     }
     let log = log.replace("\r\n", "\n").replace('\r', "\n");
+    // A run that never started: its message is the cause, not older lines of the log.
+    if let Some(at) = log.rfind("[labforge] launch failed: ") {
+        let msg = &log[at + "[labforge] launch failed: ".len()..];
+        let first = msg.lines().next().unwrap_or_default();
+        if !first.contains("rejected the stored credentials") {
+            if let Some(f) = apply(msg) {
+                return Some(f);
+            }
+        }
+        return Some(Failure {
+            kind: "launch",
+            title: "The run did not start".into(),
+            evidence: Some(clip(first)),
+            cause: "LabForge could not hand it to the machine that should run it.".into(),
+            next: "Fix what the message names, then launch it again.".into(),
+            user: "Check the account and the project's environment in Settings.".into(),
+            attempt: 1,
+        });
+    }
     let exc = re!(r"(?m)^(?:[A-Za-z_][\w]*\.)*([A-Z]\w*(?:Error|Exception|Interrupt|Failure))(?::[^\n]*)?$");
     // A launcher that only passes on the failure of its child says nothing about the cause.
     let wrapper = re!(r"CalledProcessError|ChildFailedError|ProcessRaisedException");
@@ -418,6 +437,15 @@ mod tests {
     }
 
     const TB: &str = "Traceback (most recent call last):\n  File \"train.py\", line 3, in <module>\n";
+
+    #[test]
+    fn launch_failures_are_read_from_their_message() {
+        let creds = "[labforge] pushing u/x\n401 Client Error: Unauthorized for url\n[labforge] launch failed: Kaggle rejected the stored credentials — create a new API token\n401 Client Error";
+        assert_eq!(kind(creds), "launch");
+        // An old "sessions full" line does not decide a later failure without a traceback.
+        let later = "Maximum batch GPU session count of 2 reached.\n[labforge] launch failed: the project snapshot is 900.0 MB compressed";
+        assert_eq!(kind(later), "launch");
+    }
 
     #[test]
     fn explains_common_failures() {
