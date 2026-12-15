@@ -150,13 +150,28 @@ fn for_cmd(command: &str) -> Result<String, String> {
         .map(|l| l.strip_prefix('@').unwrap_or(l))
         .filter(|l| !l.eq_ignore_ascii_case("echo off"))
         .collect();
+    // cmd expands %NAME% when it reads the whole line, before an earlier `set` in the chain has run,
+    // so the values set here are put in by hand. `&&` follows a set without a space, which would
+    // otherwise end up in the value.
+    let mut vars: Vec<(String, String)> = Vec::new();
     let mut out = String::new();
+    let mut after_set = false;
     for l in lines {
+        let mut l = l.to_string();
+        for (name, value) in &vars {
+            l = re_ci_var(name).replace_all(&l, regex::NoExpand(value)).into_owned();
+        }
         let ends_open = out.trim_end().ends_with(['&', '|', '(']);
         if !out.is_empty() {
-            out.push_str(if ends_open || l.starts_with(['&', '|', ')']) { " " } else { " && " });
+            out.push_str(if ends_open || l.starts_with(['&', '|', ')']) { " " } else if after_set { "&& " } else { " && " });
         }
-        out.push_str(l);
+        after_set = false;
+        if let Some((name, value)) = set_line(&l) {
+            vars.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+            vars.push((name, value));
+            after_set = true;
+        }
+        out.push_str(&l);
     }
     if out.is_empty() {
         return Err("command is empty".into());
@@ -164,11 +179,34 @@ fn for_cmd(command: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// `set NAME=value` or `set "NAME=value"` on a line of its own: the name and the value.
+fn set_line(line: &str) -> Option<(String, String)> {
+    let c = re!(r#"(?i)^set\s+(?:"([A-Za-z_][\w.-]*)=([^"&|<>]*)"|([A-Za-z_][\w.-]*)=([^"&|<>]*))\s*$"#).captures(line)?;
+    let (name, value) = match (c.get(1), c.get(2), c.get(3), c.get(4)) {
+        (Some(n), Some(v), _, _) | (_, _, Some(n), Some(v)) => (n.as_str(), v.as_str()),
+        _ => return None,
+    };
+    Some((name.to_string(), value.to_string()))
+}
+
+fn re_ci_var(name: &str) -> regex::Regex {
+    regex::Regex::new(&format!("(?i)%{}%", regex::escape(name))).expect("valid pattern")
+}
+
 /// Repairs for Windows PowerShell 5.1: `a && b`, a trailing `2>&1` (both streams are captured
 /// anyway, and the redirection turns every stderr line into an error record), and double
 /// quotes inside `-c '...'`, which 5.1 drops when it calls a program.
 fn for_powershell(command: &str) -> String {
-    let fixed = re!(r"(?s)(-c\s+)'((?:[^']|'')*)'").replace_all(command, |c: &regex::Captures| {
+    // `python -c "…\"…\"…"`: PowerShell does not read \" as a quote inside a string, so the code
+    // would be cut. As a single-quoted string it goes through the repair below.
+    let command = re!(r#"(?s)(\bpy(?:thon\S*)?\s+-c\s+)"((?:[^"\\]|\\.)*)""#).replace_all(command, |c: &regex::Captures| {
+        let body = &c[2];
+        if !body.contains("\\\"") || body.contains('$') || body.contains('`') {
+            return c[0].to_string();
+        }
+        format!("{}'{}'", &c[1], body.replace("\\\"", "\"").replace('\'', "''"))
+    });
+    let fixed = re!(r"(?s)(-c\s+)'((?:[^']|'')*)'").replace_all(&command, |c: &regex::Captures| {
         let body = c[2].replace("\\\"", "\"").replace('"', "\\\"");
         format!("{}'{}'", &c[1], body)
     });
@@ -382,6 +420,21 @@ mod tests {
         assert_eq!(plan("echo a &&\necho b", None).unwrap().text, "echo a && echo b");
         assert!(plan("python -c 'print(1)'", Some("cmd")).is_err());
         assert!(plan("python -c \"a\nb\"", Some("cmd")).is_err());
+        // Values set on earlier lines reach later ones, with no trailing space.
+        assert_eq!(
+            plan("set WANDB_MODE=offline\nset \"DATA=d:\\x y\"\npython a.py --data %data% --m %WANDB_MODE%", Some("cmd")).unwrap().text,
+            "set WANDB_MODE=offline&& set \"DATA=d:\\x y\"&& python a.py --data d:\\x y --m offline"
+        );
+        assert_eq!(plan("set /a N=1+1\necho %N%", Some("cmd")).unwrap().text, "set /a N=1+1 && echo %N%");
+    }
+
+    #[test]
+    fn powershell_python_c_with_escaped_quotes() {
+        let p = for_powershell("python -c \"import os\nprint(\\\"a'b\\\")\"");
+        assert_eq!(p, "python -c 'import os\nprint(\\\"a''b\\\")'");
+        // Left alone: no \" inside, or PowerShell variables meant to expand.
+        assert_eq!(for_powershell("python -c \"print(1)\""), "python -c \"print(1)\"");
+        assert_eq!(for_powershell("python -c \"print(\\\"$env:X\\\")\""), "python -c \"print(\\\"$env:X\\\")\"");
     }
 
     #[test]
