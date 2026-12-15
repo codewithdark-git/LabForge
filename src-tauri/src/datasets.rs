@@ -384,8 +384,11 @@ pub async fn inspect(st: &SharedState, r: &DatasetRef, config: Option<&str>, spl
             }
         }
         Source::Kaggle | Source::Competition => {
-            let files = kaggle_files(st, r).await?;
+            let (files, all) = kaggle_files(st, r).await?;
             out.push_str(&file_list(&files, 25));
+            if !all {
+                out.push_str("That is only the first part of the list: the dataset has more files and is larger than this.\n");
+            }
             if r.source == Source::Kaggle {
                 if let Some(m) = kaggle_metadata(st, &r.id).await {
                     out.push_str(&m);
@@ -448,7 +451,7 @@ fn check_size(total: u64, dir: &Path, allow_large: bool) -> Result<()> {
         );
     }
     if let Some(free) = free_disk(dir) {
-        if total + DISK_RESERVE > free {
+        if total.saturating_add(DISK_RESERVE) > free {
             bail!(
                 "not enough disk space: {} needed, {} free on the disk of {}. Free some space, or choose another datasets folder in Settings.",
                 human(total),
@@ -726,13 +729,25 @@ async fn fetch(
     done: &AtomicU64,
 ) -> Result<()> {
     if let (Ok(m), Some(s)) = (std::fs::metadata(dest), size) {
-        if m.len() == s {
+        // The same length is not the same file: check it when the checksum is known.
+        let same = match sha256 {
+            Some(want) if m.len() == s => {
+                let p = dest.to_path_buf();
+                tokio::task::spawn_blocking(move || file_sha256(&p)).await??.eq_ignore_ascii_case(want)
+            }
+            _ => m.len() == s,
+        };
+        if same {
             done.fetch_add(s, Ordering::Relaxed);
             return Ok(());
         }
     }
     if let Some(p) = dest.parent() {
         std::fs::create_dir_all(p)?;
+    }
+    if size == Some(0) {
+        std::fs::write(dest, b"").with_context(|| format!("could not write {}", dest.display()))?;
+        return Ok(());
     }
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
@@ -861,9 +876,10 @@ const NOT_DATA: &[&str] = &["exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "co
 async fn url_get(r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn Fn(String) + Send + Sync)) -> Result<Marker> {
     // Follow redirects by hand: each hop must be a public address.
     let mut url = url::Url::parse(&r.id)?;
+    let local = o.allow_local_hosts && crate::agents::builtin::is_local(&url).await;
     let mut hops = 0;
     let (client, head) = loop {
-        let client = crate::agents::builtin::public_client(&url, o.allow_local_hosts).await.map_err(|e| anyhow!(e))?;
+        let client = crate::agents::builtin::public_client(&url, local).await.map_err(|e| anyhow!(e))?;
         let res = client.get(url.clone()).send().await.with_context(|| format!("could not reach {url}"))?;
         if res.status().is_redirection() {
             let loc = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("bad redirect from {url}"))?;
@@ -935,7 +951,7 @@ async fn unzip_here(zip: &Path, dir: &Path, allow_large: bool) -> Result<()> {
     let (zip, dir) = (zip.to_path_buf(), dir.to_path_buf());
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut a = zip::ZipArchive::new(std::fs::File::open(&zip)?).context("the downloaded archive cannot be opened")?;
-        let total: u64 = (0..a.len()).filter_map(|i| a.by_index_raw(i).ok().map(|f| f.size())).sum();
+        let total: u64 = (0..a.len()).filter_map(|i| a.by_index_raw(i).ok().map(|f| f.size())).fold(0, u64::saturating_add);
         check_size(total, &dir, allow_large)?;
         for i in 0..a.len() {
             let mut f = a.by_index(i)?;
@@ -951,7 +967,7 @@ async fn unzip_here(zip: &Path, dir: &Path, allow_large: bool) -> Result<()> {
             // The stated size is not trusted: never write more than it says.
             let stated = f.size();
             let mut out = std::fs::File::create(&to)?;
-            let n = std::io::copy(&mut std::io::Read::take(&mut f, stated + 1), &mut out)?;
+            let n = std::io::copy(&mut std::io::Read::take(&mut f, stated.saturating_add(1)), &mut out)?;
             if n > stated {
                 bail!("the archive is damaged: {} is larger than it says", to.display());
             }
@@ -1047,11 +1063,37 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
     rows.split_off(start)
 }
 
-/// (name, bytes) of a Kaggle dataset's or competition's files.
-async fn kaggle_files(st: &SharedState, r: &DatasetRef) -> Result<Vec<(String, u64)>> {
+/// Pages of file names read before giving up on a full list (200 files each).
+const KAGGLE_PAGES: usize = 25;
+
+/// (name, bytes) of a Kaggle dataset's or competition's files, and whether that is all of them.
+async fn kaggle_files(st: &SharedState, r: &DatasetRef) -> Result<(Vec<(String, u64)>, bool)> {
     let group = if r.source == Source::Competition { "competitions" } else { "datasets" };
-    let out = kaggle_cli(st, &[group, "files", &r.id, "--csv", "--page-size", "200"], Duration::from_secs(60)).await?;
-    let rows = parse_csv(&out);
+    let mut files = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..KAGGLE_PAGES {
+        let mut args = vec![group, "files", r.id.as_str(), "--csv", "--page-size", "200"];
+        if let Some(t) = &token {
+            args.extend(["--page-token", t.as_str()]);
+        }
+        let out = kaggle_cli(st, &args, Duration::from_secs(60)).await?;
+        files.extend(kaggle_file_rows(&out)?);
+        let next = next_page(&out);
+        if next.is_none() || next == token {
+            return Ok((files, true));
+        }
+        token = next;
+    }
+    Ok((files, false))
+}
+
+/// The CLI prints "Next Page Token = …" above the table when there is more.
+fn next_page(out: &str) -> Option<String> {
+    out.lines().find_map(|l| l.trim().strip_prefix("Next Page Token = ")).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+fn kaggle_file_rows(out: &str) -> Result<Vec<(String, u64)>> {
+    let rows = parse_csv(out);
     let Some(head) = rows.first() else { return Ok(Vec::new()) };
     let size = head.iter().position(|h| matches!(h.trim().to_ascii_lowercase().as_str(), "total_bytes" | "totalbytes" | "size"));
     Ok(rows
@@ -1097,7 +1139,13 @@ async fn kaggle_metadata(st: &SharedState, id: &str) -> Option<String> {
 }
 
 async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn Fn(String) + Send + Sync)) -> Result<Marker> {
-    let mut files = kaggle_files(st, r).await?;
+    let (mut files, all) = kaggle_files(st, r).await?;
+    if !all && !o.allow_large {
+        bail!(
+            "this dataset has more than {} files, so its full size is not known. Call get_dataset again with allow_large: true, which asks the user first.",
+            files.len()
+        );
+    }
     if !o.include.is_empty() {
         files.retain(|f| o.include.iter().any(|p| matches(p, &f.0)));
         if files.is_empty() {
@@ -1175,10 +1223,11 @@ fn mirror_setting(r: &DatasetRef) -> String {
 }
 
 /// A Kaggle launch with Hub data that is not on Kaggle yet: launching may upload a private
-/// copy, so the user is asked first.
-pub fn needs_upload(st: &AppState, keys: &[String]) -> bool {
+/// copy, so the user is asked first. A copy on another Kaggle account does not count.
+pub fn needs_upload(st: &SharedState, keys: &[String]) -> bool {
+    let mine = format!("{}/", kaggle_auth::credentials(st).map(|c| c.0).unwrap_or_default());
     keys.iter().filter_map(|k| DatasetRef::parse(k).ok()).any(|r| {
-        r.source == Source::Hf && db::get_setting::<Mirror>(st, &mirror_setting(&r)).is_none() && !is_public_cached(&r.key())
+        r.source == Source::Hf && !db::get_setting::<Mirror>(st, &mirror_setting(&r)).is_some_and(|m| m.kaggle.starts_with(&mine)) && !is_public_cached(&r.key())
     })
 }
 
@@ -1228,9 +1277,13 @@ pub async fn for_kaggle(app: &AppHandle, st: &SharedState, run: &compute::Run) -
                 log(&format!("{key} is private or gated: copying it to a private Kaggle dataset (the Hugging Face token stays on this PC)"));
                 let opts = GetOptions { project_id: &run.project_id, chat_id: run.chat_id.as_deref(), include: vec![], allow_large: false, allow_local_hosts: false };
                 let mut dir = get(st, &r, &opts, &|_| {}).await?.0;
-                // A copy of an older revision is fetched again.
+                // A copy of an older revision is fetched again from nothing: files changed or removed
+                // on the Hub since then must not be uploaded.
                 if read_marker(&dir).map(|m| m.revision) != Some(info.sha.clone()) {
-                    let _ = std::fs::remove_file(dir.join(MARKER));
+                    let old = dir.clone();
+                    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&old))
+                        .await?
+                        .with_context(|| format!("could not replace the older copy in {}", dir.display()))?;
                     dir = get(st, &r, &opts, &|_| {}).await?.0;
                 }
                 let slug = mirror_slug(&r.id);
