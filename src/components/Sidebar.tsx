@@ -14,7 +14,6 @@ import { COMPUTE_HINT, COMPUTE_LABEL, projectCompute, useLive } from "../lib/sta
 import { Dot, ErrorNote, IconButton, Input, RelTime, SectionHeader, Skeleton, Tooltip, cn, useNow, FOCUS_RING } from "./ui";
 import StatusBadge from "./StatusBadge";
 import ChatMenu from "./ChatMenu";
-import Brand from "./Brand";
 import { AppVersion } from "./SupportDialog";
 
 // The sidebar sits on the chrome layer: rows use the chrome-hover / chrome-selected tokens.
@@ -110,11 +109,6 @@ function ProjectInitial({ p }: { p: Project }) {
       {(p.name.trim().charAt(0) || "P").toUpperCase()}
     </span>
   );
-}
-
-/** mt-2 + h-11 puts the brand on the same centre line as the top bar inside the inset sheet. */
-function SidebarBrand() {
-  return <Brand dragRegion className="mt-2 h-11 shrink-0 px-4" />;
 }
 
 /** The shared section label, fitted to the sidebar: 28px tall, label on the row-icon column, action on the row-action column. */
@@ -448,11 +442,10 @@ function ProjectNav({ project }: { project: Project }) {
 
 // ---------- sidebar ----------
 
-/** The sidebar's frame while the app starts: the brand and rows shaped like the nav. */
+/** The sidebar's frame while the app starts: rows shaped like the nav. */
 export function SidebarSkeleton() {
   return (
-    <aside className="flex w-60 shrink-0 flex-col bg-chrome" aria-hidden>
-      <SidebarBrand />
+    <aside className="flex w-60 shrink-0 flex-col bg-chrome pt-1.5" aria-hidden>
       <div className="px-2">
         {["w-20", "w-24", "w-16", "w-20"].map((w, i) => (
           <div key={i} className="flex h-8 items-center gap-3 px-2">
@@ -483,8 +476,7 @@ export default function Sidebar({ onNewProject }: { onNewProject: () => void }) 
   const view = useApp((s) => s.view);
   const inProject = projectOpen && !!project;
   return (
-    <aside className="flex w-60 shrink-0 flex-col bg-chrome" aria-label="Main">
-      <SidebarBrand />
+    <aside className="flex w-60 shrink-0 flex-col bg-chrome pt-1.5" aria-label="Main">
       {inProject ? <ProjectNav key={project.id} project={project} /> : <HomeNav onNewProject={onNewProject} />}
       <div className="shrink-0 p-2">
         <div className="flex h-8 items-center gap-1">
