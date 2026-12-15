@@ -226,7 +226,8 @@ function RunResourcesSection({ run, now }: { run: Run; now: number }) {
 
 // ---------- agents at work ----------
 
-/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects. */
+/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects; the
+ *  ones cut off by closing the app come after them, since nothing happens there until you write. */
 function AgentsSection() {
   const byChat = useLive((s) => s.byChat);
   const chats = useLive((s) => s.chats);
@@ -237,11 +238,12 @@ function AgentsSection() {
       .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
     [byChat, chats],
   );
-  if (!items.length) return null;
-  return (
-    <Section title="Agents at work" count={items.length}>
+  const paused = items.filter((st) => st.state === "paused");
+  const working = items.filter((st) => st.state !== "paused");
+  const list = (title: string, shown: typeof items) => !!shown.length && (
+    <Section title={title} count={shown.length}>
       <ul className="space-y-px">
-        {items.map((st) => {
+        {shown.map((st) => {
           const c = chats[st.chatId];
           const project = projects.find((p) => p.id === c.projectId);
           const auto = !!c.autoresearch || c.permissionMode === "autoresearch";
@@ -264,6 +266,7 @@ function AgentsSection() {
       </ul>
     </Section>
   );
+  return <>{list("Agents at work", working)}{list("Paused chats", paused)}</>;
 }
 
 /** The agent's plan and sub-agents in the open chat. */
