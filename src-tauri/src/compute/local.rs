@@ -234,6 +234,11 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         ),
     );
 
+    // Stopped, given up on or deleted during the snapshot or the checks: start nothing.
+    if !compute::is_live(&st, &run.id) {
+        CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        return Ok(());
+    }
     let mut child = cmd.spawn().with_context(|| format!("could not start {} for this run", plan.shell.label()))?;
     let pid = child.id().unwrap_or(0);
     proc::tie_to_app(Some(pid));
@@ -247,7 +252,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
     ) {
         compute::append_log(&app, &st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
     }
-    if let Err(e) = compute::update_run(&app, &st, &run.id, RunPatch {
+    match compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("running".into()),
         handle: Some({
             let mut h = run.handle.clone();
@@ -257,7 +262,11 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         started_at: Some(started_at),
         ..Default::default()
     }) {
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n"));
+        // Stopped in the instant between the check and the start: the supervisor ends the tree.
+        Ok(r) if r.is_terminal() => token.cancel(),
+        Ok(_) => {}
+        Err(_) if compute::get_run(&st, &run.id).is_err() => token.cancel(),
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n")),
     }
 
     // Readers → batcher → append_log.
@@ -429,10 +438,12 @@ fn supervise(
             format!("\n[labforge] exited with code {code}\n")
         };
         compute::append_log(&app, &st, &run_id, &msg);
+        // Given up on or stopped by other means first: that status stays.
+        let ended = compute::get_run(&st, &run_id).is_ok_and(|r| r.is_terminal());
         let _ = compute::update_run(&app, &st, &run_id, RunPatch {
-            status: Some(final_status(code, cancelled).into()),
+            status: (!ended).then(|| final_status(code, cancelled).into()),
             exit_code: Some(code),
-            ended_at: Some(ended_at),
+            ended_at: (!ended).then_some(ended_at),
             ..Default::default()
         });
         st.run_watchers.lock().unwrap().remove(&run_id);
@@ -563,7 +574,8 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     }
     compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("cancelled".into()),
-        note: Some(run.note.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "cancelled by user".into())),
+        // The name stays in the handle; the note says why it ended, not what it was waiting for.
+        note: Some("cancelled by user".into()),
         ..Default::default()
     })?;
     Ok(())
