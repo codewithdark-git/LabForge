@@ -409,6 +409,8 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
   const [base, setBase] = useState<string | null>(null);
   const [showChanges, setShowChanges] = useState(false);
   const seen = useRef<Set<string>>(new Set());
+  // Opened from a step that read some lines: show those, not the changes.
+  useEffect(() => { if (spot) setShowChanges(false); }, [spot]);
   useEffect(() => {
     const here = path.replace(/\\/g, "/").toLowerCase();
     const un = events.onChatUpdate((m) => {
@@ -658,7 +660,7 @@ export default function RightPanel() {
   const needsProject = !!tab?.needsProject && !project;
   return (
     <aside
-      className={cn("relative my-2 mr-2 shrink-0 animate-lf-slide-in", tab ? "flex" : "hidden")}
+      className={cn("relative mb-2 mr-2 mt-px shrink-0 animate-lf-slide-in", tab ? "flex" : "hidden")}
       style={{ width }}
       aria-label={tab?.label ?? "Panel"}
     >
