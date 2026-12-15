@@ -48,6 +48,13 @@ const mdComponents: ComponentProps<typeof ReactMarkdown>["components"] = {
       {children}
     </a>
   ),
+  // A picture from the web would load by itself, which tells its server the text was read. It shows as a link.
+  img: ({ src, alt }) => {
+    const url = typeof src === "string" ? src : "";
+    const label = alt?.trim() || url;
+    if (!/^https?:/i.test(url)) return <span className="text-fg-subtle">{label}</span>;
+    return <a href={url} title={url} onClick={(e) => { e.preventDefault(); safeOpen(url); }}>{label}</a>;
+  },
   pre: ({ node: _node, ...rest }) => <CodeBlock {...rest} />,
 };
 
