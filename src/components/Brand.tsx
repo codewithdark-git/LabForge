@@ -1,4 +1,4 @@
-// The LabForge mark and wordmark, for the sidebar, the startup frame and onboarding.
+// The LabForge mark and wordmark, for the title bar.
 import { cn } from "./ui";
 
 /** Brand mark: a flask outline with a level line, drawn for LabForge, on an ink tile. */
@@ -13,13 +13,10 @@ export function BrandMark({ className }: { className?: string }) {
   );
 }
 
-/**
- * Mark plus the 13px semibold "LabForge" wordmark. `dragRegion` makes it a window drag handle
- * (sidebar, startup frame). `className` sets the row's layout (height, padding).
- */
-export default function Brand({ className, dragRegion }: { className?: string; dragRegion?: boolean }) {
+/** Mark plus the 13px semibold wordmark. `className` sets the row's layout (height, padding). */
+export default function Brand({ className }: { className?: string }) {
   return (
-    <div data-tauri-drag-region={dragRegion || undefined} className={cn("flex select-none items-center gap-2", className)}>
+    <div className={cn("flex select-none items-center gap-2", className)}>
       <BrandMark />
       <span className="pointer-events-none text-[13px] font-semibold text-fg">LabForge</span>
     </div>
