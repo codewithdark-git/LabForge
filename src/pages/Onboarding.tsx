@@ -8,7 +8,6 @@ import {
 } from "../lib/api";
 import { agentLabel } from "../lib/labels";
 import { Button, ErrorNote, Kbd, MissingProviderNotice, Notice, Tooltip, cn, FOCUS_RING } from "../components/ui";
-import Brand from "../components/Brand";
 import SystemCheck from "../components/setup/SystemCheck";
 import GoogleSetup from "../components/setup/GoogleSetup";
 import ComputeSetup from "../components/setup/ComputeSetup";
@@ -99,9 +98,8 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
   };
 
   return (
-    <div className="flex h-full bg-chrome p-2 text-fg">
+    <div className="flex h-full bg-chrome px-2 pb-2 pt-px text-fg">
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
-        <Brand className="h-12 shrink-0 px-5" />
         <div ref={mainRef} className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-[680px] px-8 pb-10 pt-[7vh]">
             <StepDots current={step} status={status} onGo={go} />
