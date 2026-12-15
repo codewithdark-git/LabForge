@@ -35,12 +35,16 @@ fn active_local_runs(st: &SharedState) -> Vec<Run> {
     compute::list_active_runs(st).unwrap_or_default().into_iter().filter(|r| r.backend == "local").collect()
 }
 
-/// What quitting would stop, as a sentence, or None when nothing is active.
-fn close_question(runs: usize, turns: usize, kaggle: usize) -> Option<String> {
+/// What quitting would stop, as a sentence, or None when nothing is active. `unsent` are Kaggle
+/// runs still waiting or being sent from here: they end with the app, the sent ones do not.
+fn close_question(runs: usize, turns: usize, unsent: usize, kaggle: usize) -> Option<String> {
     let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
     let mut what = Vec::new();
     if runs > 0 {
         what.push(count(runs, "run on this PC", "runs on this PC"));
+    }
+    if unsent > 0 {
+        what.push(count(unsent, "Kaggle run that is not sent yet", "Kaggle runs that are not sent yet"));
     }
     if turns > 0 {
         what.push(count(turns, "chat where the agent is working", "chats where the agent is working"));
@@ -50,7 +54,7 @@ fn close_question(runs: usize, turns: usize, kaggle: usize) -> Option<String> {
     }
     let mut s = format!("Quitting now stops {}. Nothing restarts by itself when you open LabForge again.", what.join(" and "));
     if kaggle > 0 {
-        s.push_str(" Runs on Kaggle keep going.");
+        s.push_str(" Runs already on Kaggle keep going.");
     }
     Some(s)
 }
@@ -61,9 +65,10 @@ pub fn on_close_requested(app: &AppHandle) -> bool {
         return false;
     }
     let st = app.state::<SharedState>().inner().clone();
-    let kaggle = compute::list_active_runs(&st).unwrap_or_default().iter().filter(|r| r.backend == "kaggle").count();
+    let (kaggle, unsent): (Vec<Run>, Vec<Run>) = compute::list_active_runs(&st).unwrap_or_default().into_iter()
+        .filter(|r| r.backend == "kaggle").partition(compute::kaggle::sent);
     let turns = st.turns.lock().unwrap().len();
-    let Some(question) = close_question(active_local_runs(&st).len(), turns, kaggle) else { return false };
+    let Some(question) = close_question(active_local_runs(&st).len(), turns, unsent.len(), kaggle.len()) else { return false };
     if ASKING.swap(true, Ordering::SeqCst) {
         return true; // already asking
     }
@@ -194,11 +199,14 @@ mod tests {
 
     #[test]
     fn close_question_names_what_stops() {
-        assert_eq!(close_question(0, 0, 2), None);
-        let q = close_question(1, 0, 0).unwrap();
+        assert_eq!(close_question(0, 0, 0, 2), None);
+        let q = close_question(1, 0, 0, 0).unwrap();
         assert!(q.contains("1 run on this PC") && !q.contains("Kaggle"), "{q}");
-        let q = close_question(2, 1, 1).unwrap();
-        assert!(q.contains("2 runs on this PC and 1 chat") && q.contains("Kaggle keep going"), "{q}");
+        let q = close_question(2, 1, 0, 1).unwrap();
+        assert!(q.contains("2 runs on this PC and 1 chat") && q.contains("already on Kaggle keep going"), "{q}");
+        // Waiting to be sent: they end with the app, so closing asks.
+        let q = close_question(0, 0, 2, 1).unwrap();
+        assert!(q.contains("stops 2 Kaggle runs that are not sent yet") && q.contains("keep going"), "{q}");
     }
 
     #[test]
