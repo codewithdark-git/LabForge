@@ -530,13 +530,26 @@ async fn pdf_bytes(url: &str) -> Result<Vec<u8>> {
 
 /// "2017-vaswani-attention-is-all-you-need.pdf"
 fn file_name(p: &Paper) -> String {
-    let word = |s: &str| norm(s).split(' ').filter(|w| w.is_ascii()).collect::<Vec<_>>().join("-");
+    // Letters that do not fit a plain name are left out, and long titles are cut. Two papers could
+    // then share a name, so such a name gets a mark of its own paper.
+    let lossy = std::cell::Cell::new(false);
+    let word = |s: &str| {
+        let n = norm(s);
+        if !n.is_ascii() {
+            lossy.set(true);
+        }
+        n.split(' ').filter(|w| w.is_ascii()).collect::<Vec<_>>().join("-")
+    };
     let year: String = p.published.chars().take(4).filter(char::is_ascii_digit).collect();
     let last = p.authors.first().and_then(|a| a.split_whitespace().last()).map(word).unwrap_or_default();
-    let title: String = word(&p.title).chars().take(60).collect();
+    let full = word(&p.title);
+    let title: String = full.chars().take(60).collect();
+    let mark = format!("{:08x}", p.url.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32));
     let name = [year, last, title.trim_matches('-').to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
     if name.is_empty() {
-        format!("paper-{:08x}.pdf", p.url.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32))
+        format!("paper-{mark}.pdf")
+    } else if lossy.get() || title.len() < full.len() {
+        format!("{name}-{mark}.pdf")
     } else {
         format!("{name}.pdf")
     }
