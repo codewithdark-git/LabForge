@@ -175,6 +175,12 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
     if (backend === "kaggle") {
       rows.push(["Accelerator", gpu ? gpuLabel(accelerator) + " (uses your weekly GPU quota)" : "CPU only"]);
     }
+    const data = Array.isArray(v.datasets) ? v.datasets.filter((d): d is string => typeof d === "string" && !!d.trim()) : [];
+    if (data.length) rows.push(["Data", data.join(", ")]);
+    const hub = backend === "kaggle" ? data.filter((d) => /^(hf:|https?:\/\/huggingface\.co\/)/i.test(d.trim())) : [];
+    if (hub.length) {
+      rows.push(["Upload", `If ${hub.length === 1 ? `${hub[0]} is` : `any of ${hub.join(", ")} is`} private on Hugging Face, a private copy is uploaded to your Kaggle account`]);
+    }
     if (str(v, "note")) rows.push(["Note", str(v, "note")]);
     return (
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-chrome px-3 py-2 text-xs leading-relaxed">
