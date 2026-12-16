@@ -1,19 +1,19 @@
-# LabForge
+# Labmoss
 
-**A research lab on your desktop.** LabForge is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
+**A research lab on your desktop.** Labmoss is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
 
-![LabForge: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
+![Labmoss: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
 
-**[Download LabForge →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
+**[Download Labmoss →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
 
-## Why LabForge
+## Why Labmoss
 
 - **Your projects stay folders on your disk.** Every run starts from a snapshot of the folder, so your files are never changed behind your back.
 - **Free compute.** Run on this PC, or on Kaggle's free GPUs (about 30 GPU hours a week) with your own Kaggle account.
 - **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers.
 - **You choose how much the agent may do.** Plan only reads and proposes a plan, Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, and YOLO never asks. The **AutoResearch** switch lets it run a whole experiment loop on its own within a run budget.
 - **Kaggle projects stay on Kaggle.** When a project's environment is Kaggle, the agent has no local shell at all: every command runs in a Kaggle notebook.
-- **Research that compounds.** Every experiment is archived with its metric; LabForge (not the model) decides keep or discard, and the agent learns from past wins and failures.
+- **Research that compounds.** Every experiment is archived with its metric; Labmoss (not the model) decides keep or discard, and the agent learns from past wins and failures.
 - **Open models.** The built-in agent works with NVIDIA NIM, OpenRouter, Groq, Ollama, LM Studio or any OpenAI-compatible endpoint.
 
 ## Screenshots
@@ -103,8 +103,8 @@ Start the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-por
 
 ## Support
 
-LabForge is free and has no ads. If it helps your research, use **Support us** in the app, or star the repository.
+Labmoss is free and has no ads. If it helps your research, use **Support us** in the app, or star the repository.
 
 ## License
 
-[MIT](LICENSE). LabForge is a clean-room rebuild inspired by [alphaXiv/OpenResearch](https://github.com/alphaXiv/OpenResearch) (MIT).
+[MIT](LICENSE). Labmoss is a clean-room rebuild inspired by [alphaXiv/OpenResearch](https://github.com/alphaXiv/OpenResearch) (MIT).
