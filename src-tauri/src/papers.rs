@@ -39,7 +39,7 @@ pub struct PaperInput {
     pub source: Option<String>,
     pub url: Option<String>,
     pub note: Option<String>,
-    /// Set by LabForge after a download, never by a caller.
+    /// Set by Labmoss after a download, never by a caller.
     #[serde(skip)]
     pub pdf_path: Option<String>,
 }

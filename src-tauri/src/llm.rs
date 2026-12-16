@@ -618,7 +618,7 @@ pub async fn stream_chat(
             req = req.bearer_auth(k);
         }
         if provider.preset == "openrouter" || provider.base_url.contains("openrouter.ai") {
-            req = req.header("X-Title", "LabForge");
+            req = req.header("X-Title", "Labmoss");
         }
         let resp = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),

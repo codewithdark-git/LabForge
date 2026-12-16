@@ -134,7 +134,7 @@ pub async fn capture(program: &Path, args: &[&str]) -> Option<String> {
     if out.status.success() || !e.is_empty() { Some(e) } else { None }
 }
 
-/// If LabForge was itself started from inside a Claude Code session (a terminal in
+/// If Labmoss was itself started from inside a Claude Code session (a terminal in
 /// Claude Code, or an agent launching it), that session's variables leak into every
 /// child and make a nested `claude` act as a sub-session of it (wrong auth, wrong
 /// base URL). Strip them so agent CLIs see the user's own configuration.
@@ -155,8 +155,8 @@ pub fn scrub_host_agent_env(c: &mut tokio::process::Command) {
     }
 }
 
-/// Tie a child to LabForge: it and everything it starts end when LabForge does, however
-/// LabForge ends (quit, crash, Windows shutdown). Call right after spawning. A failure is
+/// Tie a child to Labmoss: it and everything it starts end when Labmoss does, however
+/// Labmoss ends (quit, crash, Windows shutdown). Call right after spawning. A failure is
 /// not fatal: the child then only has the normal stop on quit.
 pub fn tie_to_app(pid: Option<u32>) {
     let Some(pid) = pid.filter(|p| *p != 0) else { return };

@@ -369,14 +369,14 @@ pub fn find_kaggle_cli(python: Option<&Path>) -> Option<(proc::Launch, String)> 
 /// `kaggle --version` → "2.2.5".
 pub async fn kaggle_cli_version(l: &proc::Launch) -> Option<String> {
     // Kaggle CLI 1.x authenticates on import and exits before printing the
-    // version when no kaggle.json exists (LabForge never writes one). Placeholder
+    // version when no kaggle.json exists (Labmoss never writes one). Placeholder
     // credentials and a throwaway config dir let the probe run offline without
     // reading or creating ~/.kaggle.
-    let probe_cfg = std::env::temp_dir().join("labforge-kaggle-probe");
+    let probe_cfg = std::env::temp_dir().join("labmoss-kaggle-probe");
     let _ = std::fs::create_dir_all(&probe_cfg);
     let mut c = proc::command_for(l);
     c.arg("--version")
-        .env("KAGGLE_USERNAME", "labforge-probe")
+        .env("KAGGLE_USERNAME", "labmoss-probe")
         .env("KAGGLE_KEY", "0")
         .env("KAGGLE_CONFIG_DIR", &probe_cfg)
         .env_remove("KAGGLE_API_TOKEN")

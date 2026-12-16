@@ -83,7 +83,7 @@ pub fn post_notices(
 pub enum TurnOrigin {
     /// The user sent a message.
     User,
-    /// LabForge delivered background notices (run finished, …). The ids are marked
+    /// Labmoss delivered background notices (run finished, …). The ids are marked
     /// delivered with this turn's id before the agent runs, so each is delivered once.
     Notice { notice_ids: Vec<String> },
 }
@@ -302,7 +302,7 @@ pub fn start_turn_with(
         .join("
 ");
     if crate::lifecycle::quitting() {
-        anyhow::bail!("LabForge is closing");
+        anyhow::bail!("Labmoss is closing");
     }
     let mut chat = db::get_chat(&state, chat_id)?;
     let project = db::get_project(&state, &chat.project_id)?;

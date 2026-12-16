@@ -1,7 +1,7 @@
 //! Google sign-in: OAuth 2.0 installed-app flow (loopback redirect + PKCE).
 //!
 //! - Client id: setting `google.client_id`, falling back to the compile-time
-//!   `LABFORGE_GOOGLE_CLIENT_ID`. Desktop clients also have a (non-confidential)
+//!   `LABMOSS_GOOGLE_CLIENT_ID`. Desktop clients also have a (non-confidential)
 //!   client secret, stored in Credential Manager as `google.client_secret`.
 //! - The refresh token lives in Credential Manager (`google.refresh_token`); the
 //!   short-lived access token is cached in memory only.
@@ -34,7 +34,7 @@ pub struct GoogleStatus {
     pub picture: Option<String>,
     pub client_configured: bool,
     pub client_id: Option<String>,
-    /// True when sign-in uses the client built into this LabForge build (no user setup).
+    /// True when sign-in uses the client built into this Labmoss build (no user setup).
     pub built_in: bool,
 }
 
@@ -80,7 +80,7 @@ struct TokenResponse {
 
 /// The OAuth client the maintainer built into this binary (see build.rs).
 fn builtin_client_id() -> Option<String> {
-    option_env!("LABFORGE_GOOGLE_CLIENT_ID").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    option_env!("LABMOSS_GOOGLE_CLIENT_ID").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// A user-configured client (Settings → Google → "Use your own OAuth client").
@@ -98,7 +98,7 @@ fn client_secret(st: &AppState) -> Option<String> {
     if user_client_id(st).is_some() {
         secrets::get(SECRET_CLIENT).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     } else {
-        option_env!("LABFORGE_GOOGLE_CLIENT_SECRET").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        option_env!("LABMOSS_GOOGLE_CLIENT_SECRET").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 }
 
@@ -201,10 +201,10 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 }
 
 fn html_page(ok: bool, message: &str) -> String {
-    let (title, color) = if ok { ("Signed in to LabForge", "#16a34a") } else { ("Sign-in failed", "#dc2626") };
+    let (title, color) = if ok { ("Signed in to Labmoss", "#16a34a") } else { ("Sign-in failed", "#dc2626") };
     let esc = message.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><title>LabForge</title>
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Labmoss</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{{color-scheme:light dark}}
@@ -288,13 +288,13 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> anyh
             continue;
         }
         if state.as_deref() != Some(expected_state) {
-            let msg = "The sign-in response did not match this request (state mismatch). Start sign-in again from LabForge.";
+            let msg = "The sign-in response did not match this request (state mismatch). Start sign-in again from Labmoss.";
             respond(&mut stream, "400 Bad Request", &html_page(false, msg)).await;
             return Ok(Callback::Error("sign-in response did not match the request (state mismatch); please try again".into()));
         }
         if let Some(err) = error {
             let msg = match err.as_str() {
-                "access_denied" => "Access was denied. You can close this tab and try again from LabForge.".to_string(),
+                "access_denied" => "Access was denied. You can close this tab and try again from Labmoss.".to_string(),
                 other => format!("Google returned an error: {other}. You can close this tab."),
             };
             respond(&mut stream, "200 OK", &html_page(false, &msg)).await;
@@ -307,7 +307,7 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> anyh
             };
             return Ok(Callback::Error(user_msg));
         }
-        respond(&mut stream, "200 OK", &html_page(true, "Signed in to LabForge — you can close this tab")).await;
+        respond(&mut stream, "200 OK", &html_page(true, "Signed in to Labmoss — you can close this tab")).await;
         return Ok(Callback::Code(code.unwrap_or_default()));
     }
 }
@@ -369,7 +369,7 @@ async fn sign_in(app: &AppHandle, st: &SharedState) -> anyhow::Result<()> {
     };
     let refresh = match tok.refresh_token.clone() {
         Some(r) if !r.is_empty() => r,
-        _ => bail!("Google did not return a refresh token; remove LabForge from your Google account's third-party access and sign in again"),
+        _ => bail!("Google did not return a refresh token; remove Labmoss from your Google account's third-party access and sign in again"),
     };
     secrets::set(SECRET_REFRESH, &refresh)?;
     cache_token(&access, tok.expires_in);
@@ -380,7 +380,7 @@ async fn sign_in(app: &AppHandle, st: &SharedState) -> anyhow::Result<()> {
             // Signed in regardless; the profile is cosmetic. Drop any profile of a
             // previously signed-in account so the UI never shows the wrong identity.
             let _ = db::set_setting(st, KEY_PROFILE, &serde_json::Value::Null);
-            eprintln!("[labforge] google profile fetch failed: {e:#}");
+            eprintln!("[labmoss] google profile fetch failed: {e:#}");
         }
     }
     Ok(())
@@ -405,7 +405,7 @@ pub async fn google_import_client(state: State<'_, SharedState>, path: String) -
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "That file is not JSON. Pick the client_secret_….json file from Google Cloud Console.".to_string())?;
     if v.get("web").is_some() && v.get("installed").is_none() {
-        return Err("This is a \"Web application\" client. LabForge needs a \"Desktop app\" client: in Google Cloud Console → Credentials, create an OAuth client ID of type Desktop app and download its JSON.".into());
+        return Err("This is a \"Web application\" client. Labmoss needs a \"Desktop app\" client: in Google Cloud Console → Credentials, create an OAuth client ID of type Desktop app and download its JSON.".into());
     }
     let c = v
         .get("installed")

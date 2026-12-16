@@ -1,4 +1,4 @@
-//! The one way LabForge runs a command line on this PC (agent commands and local runs).
+//! The one way Labmoss runs a command line on this PC (agent commands and local runs).
 //!
 //! Two shells: cmd.exe for plain program calls (arguments reach the program unchanged) and
 //! Windows PowerShell for everything written in PowerShell. `plan` picks one from the
@@ -303,7 +303,7 @@ pub fn temp_script(st: &SharedState) -> PathBuf {
 }
 
 /// The Python that commands in `project_dir` use: the project's own virtual environment,
-/// else the one chosen in Settings, else the one LabForge found on this PC. May probe the
+/// else the one chosen in Settings, else the one Labmoss found on this PC. May probe the
 /// disk and start Python once, so call it off the UI thread.
 pub fn project_python(st: &SharedState, project_dir: &Path) -> Option<PathBuf> {
     for venv in [".venv", "venv"] {
@@ -379,7 +379,7 @@ pub fn hint(shell: Shell, output: &str) -> Option<String> {
         return Some("Windows PowerShell 5.1 could not parse this command, so nothing ran. For cmd syntax pass shell: \"cmd\".".into());
     }
     if re!(r"(?i)access is denied|requires elevation|run as administrator|PermissionDenied|WinError 5\b").is_match(&tail) {
-        return Some("Windows refused access. LabForge runs without administrator rights on purpose: use a folder the user owns (the project, or pip install --user). If administrator rights are really needed, tell the user the exact command to run and why.".into());
+        return Some("Windows refused access. Labmoss runs without administrator rights on purpose: use a folder the user owns (the project, or pip install --user). If administrator rights are really needed, tell the user the exact command to run and why.".into());
     }
     None
 }

@@ -1,6 +1,6 @@
 //! Opening and closing the app.
 //!
-//! Closing: work on this PC ends with LabForge. With local runs or agent turns active the
+//! Closing: work on this PC ends with Labmoss. With local runs or agent turns active the
 //! window asks first; quitting stops them and records why. A crash or a Windows shutdown is
 //! covered by the job object in `proc` (the children end with the process) and by `recover`
 //! at the next start.
@@ -26,8 +26,8 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
-pub const INTERRUPTED: &str = "LabForge was closed while the agent was working";
-const STEP_INTERRUPTED: &str = "Interrupted: LabForge was closed before this step finished. Its result is unknown.";
+pub const INTERRUPTED: &str = "Labmoss was closed while the agent was working";
+const STEP_INTERRUPTED: &str = "Interrupted: Labmoss was closed before this step finished. Its result is unknown.";
 
 // ---------- closing ----------
 
@@ -52,7 +52,7 @@ fn close_question(runs: usize, turns: usize, unsent: usize, kaggle: usize) -> Op
     if what.is_empty() {
         return None;
     }
-    let mut s = format!("Quitting now stops {}. Nothing restarts by itself when you open LabForge again.", what.join(" and "));
+    let mut s = format!("Quitting now stops {}. Nothing restarts by itself when you open Labmoss again.", what.join(" and "));
     if kaggle > 0 {
         s.push_str(" Runs already on Kaggle keep going.");
     }
@@ -76,7 +76,7 @@ pub fn on_close_requested(app: &AppHandle) -> bool {
     let mut dialog = app
         .dialog()
         .message(question)
-        .title("Quit LabForge?")
+        .title("Quit Labmoss?")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom("Stop and quit".into(), "Keep open".into()));
     if let Some(w) = app.get_webview_window("main") {
@@ -163,7 +163,7 @@ fn close_open_steps(parts: &mut [Part]) -> bool {
                 }
                 "pending_approval" => {
                     *status = "denied".into();
-                    *output = Some("Not run: LabForge was closed before you answered.".into());
+                    *output = Some("Not run: Labmoss was closed before you answered.".into());
                 }
                 _ => continue,
             }
