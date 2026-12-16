@@ -108,13 +108,29 @@ pub async fn hf_clear(state: State<'_, SharedState>) -> CmdResult<HfStatus> {
     Ok(status(st).await)
 }
 
-/// Repo a project pushes to: its setting, else `<user>/labforge-<project-slug>`.
+/// Repo a project pushes to: its setting, else `<user>/labmoss-<project-slug>`.
 pub fn project_repo(st: &SharedState, project: &Project) -> Option<String> {
     if let Some(r) = project.settings.hf_repo.as_deref().map(str::trim).filter(|r| r.contains('/')) {
         return Some(r.to_string());
     }
     let user = user(st)?;
-    Some(format!("{user}/labforge-{}", slugify(&project.name)))
+    Some(format!("{user}/labmoss-{}", slugify(&project.name)))
+}
+
+/// Projects that pushed to `<user>/labforge-…`, the default name before the rename, go on using
+/// that repo: it is written into their settings.
+pub fn keep_old_repos(st: &SharedState) {
+    for mut p in db::list_projects(st).unwrap_or_default() {
+        if p.settings.hf_repo.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+            continue;
+        }
+        let repo = compute::list_runs(st, Some(&p.id)).unwrap_or_default().iter()
+            .find_map(|r| r.handle["hf"]["repo"].as_str().filter(|r| r.contains("/labforge-")).map(str::to_string));
+        if let Some(r) = repo {
+            p.settings.hf_repo = Some(r);
+            let _ = db::upsert_project(st, &p);
+        }
+    }
 }
 
 pub fn slugify(s: &str) -> String {
@@ -147,7 +163,7 @@ fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
     }
 }
 
-/// Files LabForge itself writes into the outputs folder: not pushed as outputs.
+/// Files Labmoss itself writes into the outputs folder: not pushed as outputs.
 const OWN_FILES: &[&str] = &[
     "run.log", "metrics.jsonl", "snapshot.zip", "started", "exit.json", "heartbeat", "cancel.request", "resources.jsonl",
     "live.json", "kaggle", "remote", "hf", "pid", "resources.json",
@@ -182,10 +198,10 @@ fn run_card(st: &SharedState, run: &Run, project: &Project) -> String {
     let reproduce = if compute::snapshot_path(st, &run.id).is_some() {
         format!("```bash\nunzip code.zip -d code && cd code\n{}\n```", run.command)
     } else {
-        format!("This run was launched before LabForge kept code snapshots, so `code.zip` is missing. Command:\n\n```bash\n{}\n```", run.command)
+        format!("This run was launched before Labmoss kept code snapshots, so `code.zip` is missing. Command:\n\n```bash\n{}\n```", run.command)
     };
     format!(
-        "# {project} · {id}\n\n{label}\n\n| | |\n|---|---|\n| Status | {status} |\n| Backend | {backend} ({acc}) |\n| Command | `{cmd}` |\n| Duration | {dur} |\n| LabForge | v{ver} |\n\n## Metrics (last values)\n\n| metric | value |\n|---|---|\n{metrics}\n\n## Reproduce\n\n{reproduce}\n\n`metrics.jsonl` has every `::lf::` metric line, `run.log` the full log, and `outputs/` the files the run wrote to `$LF_OUT` (checkpoints).\n",
+        "# {project} · {id}\n\n{label}\n\n| | |\n|---|---|\n| Status | {status} |\n| Backend | {backend} ({acc}) |\n| Command | `{cmd}` |\n| Duration | {dur} |\n| Labmoss | v{ver} |\n\n## Metrics (last values)\n\n| metric | value |\n|---|---|\n{metrics}\n\n## Reproduce\n\n{reproduce}\n\n`metrics.jsonl` has every `::lf::` metric line, `run.log` the full log, and `outputs/` the files the run wrote to `$LF_OUT` (checkpoints).\n",
         project = project.name,
         id = run.id,
         status = run.status,
@@ -206,7 +222,7 @@ fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> 
         "run_id": run.id, "project": project.name, "backend": run.backend, "command": run.command,
         "status": run.status, "exit_code": run.exit_code, "gpu": run.gpu, "accelerator": compute::run_accelerator(run),
         "label": compute::run_label(run), "metrics": run.metrics, "created_at": run.created_at,
-        "started_at": run.started_at, "ended_at": run.ended_at, "labforge": env!("CARGO_PKG_VERSION"),
+        "started_at": run.started_at, "ended_at": run.ended_at, "labmoss": env!("CARGO_PKG_VERSION"),
     });
     std::fs::write(stage.join("run.json"), serde_json::to_string_pretty(&meta)?)?;
     if let Some(snap) = compute::snapshot_path(st, &run.id) {
@@ -285,9 +301,9 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
     let staged = tokio::task::spawn_blocking(move || stage(&st3, &run3, &proj3, with_outputs)).await??;
     let size = dir_size(&staged);
     let path_in_repo = format!("runs/{}", run.id);
-    compute::append_log(app, st, &run.id, &format!("[labforge] pushing to huggingface.co/{repo}/{path_in_repo} ({})\n", human_size(size)));
+    compute::append_log(app, st, &run.id, &format!("[labmoss] pushing to huggingface.co/{repo}/{path_in_repo} ({})\n", human_size(size)));
     let private = db::get_setting::<bool>(st, "hf.private").unwrap_or(true);
-    let msg = format!("LabForge run {} ({})", run.id, compute::run_label(&run).unwrap_or_else(|| run.status.clone()));
+    let msg = format!("Labmoss run {} ({})", run.id, compute::run_label(&run).unwrap_or_else(|| run.status.clone()));
     let mut c = proc::command(&py);
     c.args(["-c", UPLOAD_PY, &repo, &staged.display().to_string(), &path_in_repo, if private { "1" } else { "0" }, &msg])
         .env("HF_TOKEN", &token)
@@ -304,7 +320,7 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).replace(&token, "hf_***");
     if !out.status.success() {
         let tail: String = text.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        compute::append_log(app, st, &run.id, &format!("[labforge] Hub upload failed:\n{tail}\n"));
+        compute::append_log(app, st, &run.id, &format!("[labmoss] Hub upload failed:\n{tail}\n"));
         if text.contains("No module named 'huggingface_hub'") {
             bail!("huggingface_hub is not installed in your Python. Install it in Settings → Hugging Face.");
         }
@@ -318,7 +334,7 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
     }
     handle["hf"] = json!({ "repo": repo, "path": path_in_repo, "url": url, "commit": commit, "pushedAt": db::now_ms(), "bytes": size });
     compute::update_run(app, st, &run.id, RunPatch { handle: Some(handle), ..Default::default() })?;
-    compute::append_log(app, st, &run.id, &format!("[labforge] pushed to {url}\n"));
+    compute::append_log(app, st, &run.id, &format!("[labmoss] pushed to {url}\n"));
     Ok(url)
 }
 
@@ -337,7 +353,7 @@ pub fn maybe_auto_push(app: &AppHandle, st: &SharedState, run: &Run) {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let big = compute::get_run(&st, &id).map(|r| dir_size(&outputs_dir(&st, &r)) > AUTO_PUSH_MAX_BYTES).unwrap_or(false);
         if let Err(e) = push_run(&app, &st, &id, !big).await {
-            compute::append_log(&app, &st, &id, &format!("[labforge] automatic Hub push failed: {e:#}\n"));
+            compute::append_log(&app, &st, &id, &format!("[labmoss] automatic Hub push failed: {e:#}\n"));
         }
     });
 }
@@ -538,7 +554,7 @@ mod tests {
     fn slug_and_repo_ids() {
         assert_eq!(slugify("My CIFAR Project!"), "my-cifar-project");
         assert_eq!(slugify("***"), "project");
-        assert!(valid_repo_id("user/labforge-x"));
+        assert!(valid_repo_id("user/labmoss-x"));
         assert!(!valid_repo_id("user"));
         assert!(!valid_repo_id("a/b/c"));
         assert!(!valid_repo_id("u/has space"));
