@@ -1,5 +1,5 @@
 // Settings that apply only to the current project: basics, where runs go, agent defaults,
-// extra instructions for the agent, and removing the project from LabForge.
+// extra instructions for the agent, and removing the project from Labmoss.
 // App-wide settings (theme, model providers, Kaggle account) live in Settings.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -436,7 +436,7 @@ function HubSection({ form, set, projectName, leave }: { form: Form; set: SetFor
   const [hf, setHf] = useState<HfStatus | null>(null);
   useEffect(() => { api.hfStatus().then(setHf, () => setHf(null)); }, []);
   const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "project";
-  const fallback = hf?.user ? `${hf.user}/labforge-${slug}` : "you/labforge-" + slug;
+  const fallback = hf?.user ? `${hf.user}/labmoss-${slug}` : "you/labmoss-" + slug;
   return (
     <SettingGroup title="Hugging Face Hub">
       {hf && !hf.configured && (
@@ -493,7 +493,7 @@ function RemoveSection({ project }: { project: Project }) {
           returnFocus={() => removeRef.current}
         />
       ) : (
-        <SettingRow label="Remove project" description="Deletes its chats and run history from LabForge. The folder and your files stay on disk.">
+        <SettingRow label="Remove project" description="Deletes its chats and run history from Labmoss. The folder and your files stay on disk.">
           <Button ref={removeRef} type="button" variant="secondary" tone="danger" size="sm" onClick={() => setConfirm(true)}>Remove…</Button>
         </SettingRow>
       )}

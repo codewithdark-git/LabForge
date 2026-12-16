@@ -22,7 +22,7 @@ type StepId = "welcome" | "system" | "google" | "compute" | "providers" | "agent
 
 // Subtitles only where they prevent a mistake; titles carry the rest.
 const ALL_STEPS: { id: StepId; label: string; title: string; subtitle?: string; optional?: boolean }[] = [
-  { id: "welcome", label: "Welcome", title: "Set up LabForge", subtitle: "A few minutes. Every step can be skipped and finished later in Settings." },
+  { id: "welcome", label: "Welcome", title: "Set up Labmoss", subtitle: "A few minutes. Every step can be skipped and finished later in Settings." },
   { id: "system", label: "This PC", title: "Check this PC" },
   { id: "google", label: "Google", title: "Google sign-in", subtitle: "Only Colab runs need it.", optional: true },
   { id: "compute", label: "Compute", title: "Choose where runs go" },
@@ -136,7 +136,7 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
                 )}
                 <div className="flex-1" />
                 {isFinish ? (
-                  <Button variant="primary" onClick={() => void finish()} loading={finishing} autoFocus>Open LabForge</Button>
+                  <Button variant="primary" onClick={() => void finish()} loading={finishing} autoFocus>Open Labmoss</Button>
                 ) : (
                   <>
                     {!isWelcome && (
@@ -245,7 +245,7 @@ function Welcome() {
       <p className="flex gap-2.5 text-xs leading-relaxed text-fg-muted">
         <Lock className="mt-0.5 size-3.5 shrink-0 text-fg-subtle" aria-hidden />
         <span>
-          There is no LabForge account, server or telemetry. Projects, chats and runs stay in a local database, and keys go to Windows
+          There is no Labmoss account, server or telemetry. Projects, chats and runs stay in a local database, and keys go to Windows
           Credential Manager. Data leaves this PC only for services you set up, such as your model provider or Kaggle.
         </span>
       </p>
@@ -309,7 +309,7 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
         <Notice tone="warn" role="status" icon={<TriangleAlert />}>
           <div className="font-medium">No agent can chat yet</div>
           <p className="mt-0.5 text-fg-muted">
-            You can open LabForge now, but chats need a model provider for the agent, or an installed and enabled local agent.
+            You can open Labmoss now, but chats need a model provider for the agent, or an installed and enabled local agent.
           </p>
           <div className="mt-2 flex gap-2">
             <Button size="sm" onClick={() => onJump("providers")}>Add provider</Button>

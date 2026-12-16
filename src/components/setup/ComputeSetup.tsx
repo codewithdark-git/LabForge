@@ -179,7 +179,7 @@ export function QuotaMeter({ quota, compact, className }: { quota: KaggleQuota; 
       <ProgressBar value={info.usedH} max={info.totalH} tone={tone} label="Kaggle GPU quota used" />
       <div className="text-xs text-fg-subtle">
         {estimated
-          ? `Estimated from LabForge's own Kaggle runs, so notebooks you ran elsewhere are not counted${quota.detail ? `: ${quota.detail}` : "."}`
+          ? `Estimated from Labmoss's own Kaggle runs, so notebooks you ran elsewhere are not counted${quota.detail ? `: ${quota.detail}` : "."}`
           : quota.detail || `From kaggle quota, checked ${timeAgo(quota.fetchedAt)}.`}
       </div>
     </div>
@@ -426,7 +426,7 @@ function KaggleSection({ onChange, titled }: { onChange?: () => void; titled?: b
                 {busy === "install" && <p className="text-xs text-fg-muted">Running pip install --user kaggle. This can take a minute.</p>}
                 {installOk === false && <p className="text-xs text-danger">Install failed. Check that Python is installed (General → This PC) and try again.</p>}
                 {installOk && !status.cliInstalled && (
-                  <p className="text-xs text-warn">pip finished, but the kaggle command is still not found. Restart LabForge so it picks up the new Scripts folder.</p>
+                  <p className="text-xs text-warn">pip finished, but the kaggle command is still not found. Restart Labmoss so it picks up the new Scripts folder.</p>
                 )}
                 {installLog && <LogBlock>{installLog}</LogBlock>}
               </>
@@ -497,9 +497,9 @@ function ColabSection({ onGoToGoogle }: { onGoToGoogle: () => void }) {
       <div className="space-y-2 py-1 text-xs leading-relaxed text-fg-muted">
         <p>Colab runs go through your Google Drive, because consumer Colab has no job API:</p>
         <ol className="list-decimal space-y-1 pl-5 marker:text-fg-subtle">
-          <li>LabForge uploads a snapshot of your project and a ready-made notebook to <span className="font-mono">Drive/LabForge/runs/</span>.</li>
+          <li>Labmoss uploads a snapshot of your project and a ready-made notebook to <span className="font-mono">Drive/Labmoss/runs/</span>.</li>
           <li>It opens the notebook in Colab. You pick a GPU runtime (Runtime → Change runtime type) and choose <span className="font-medium text-fg">Run all</span>.</li>
-          <li>LabForge reads logs and metrics back from Drive every 15 seconds, and can ask the notebook to stop.</li>
+          <li>Labmoss reads logs and metrics back from Drive every 15 seconds, and can ask the notebook to stop.</li>
         </ol>
         <p className="text-fg-subtle">
           Free-tier limits apply: sessions end after about 12 hours or when idle, GPU availability varies, and the browser tab must stay open.

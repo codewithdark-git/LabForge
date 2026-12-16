@@ -11,7 +11,7 @@ import { CommandLine, ExtLink, RowsSkeleton, agentsCache } from "./common";
 /** Must match the Rust placeholder for saved secret env values (agents::external::MASK). */
 const MASK = "••••••";
 
-/** Agents whose traffic LabForge can route through one of its own providers. */
+/** Agents whose traffic Labmoss can route through one of its own providers. */
 const ROUTABLE: ExternalAgentId[] = ["opencode", "codex", "pi"];
 
 const PERMISSION_MODES = [
@@ -94,7 +94,7 @@ export default function AgentsSetup({ onChange }: { onChange?: (agents: AgentInf
   return (
     <SettingGroup
       title="Installed on this PC"
-      description="Pick one for a new chat, or give it a sub-agent’s work on the Skills page. LabForge never edits their own configuration."
+      description="Pick one for a new chat, or give it a sub-agent’s work on the Skills page. Labmoss never edits their own configuration."
       actions={
         <IconButton label="Refresh agent detection" tip="Refresh" aria-busy={loading} onClick={() => { if (!loading) void load(true); }}>
           <RefreshCw className={cn("size-4", loading && "animate-spin")} />
@@ -106,7 +106,7 @@ export default function AgentsSetup({ onChange }: { onChange?: (agents: AgentInf
         {!agents ? (
           loading && <RowsSkeleton rows={4} variant="list" />
         ) : agents.length === 0 ? (
-          <EmptyState align="start" title="No agent adapters">This build of LabForge has no local agent adapters.</EmptyState>
+          <EmptyState align="start" title="No agent adapters">This build of Labmoss has no local agent adapters.</EmptyState>
         ) : (
           <ul className="-mx-2">
             {agents.map((a) => <AgentCard key={a.id} agent={a} providers={providers} onSaved={replace} />)}
@@ -312,7 +312,7 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
                 </Notice>
               )}
               <Field
-                label="Route through a LabForge provider"
+                label="Route through a Labmoss provider"
                 hint={routable ? (providers.length ? "Sends the agent’s model calls to this provider with its saved key." : "Add one under Model providers to route through it.") : undefined}
               >
                 {routable ? (

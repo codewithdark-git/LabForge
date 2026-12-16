@@ -1,5 +1,5 @@
 // Settings → Hugging Face: token (kept in Windows Credential Manager), the huggingface_hub library used for
-// uploads, and the default visibility of repos LabForge creates.
+// uploads, and the default visibility of repos Labmoss creates.
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Download } from "lucide-react";
 import { api, errText, type HfStatus } from "../../lib/api";
@@ -162,7 +162,7 @@ export default function HuggingFaceSetup() {
           <Toggle checked={isPrivate} onChange={(v) => void setPrivate(v)} label="Create private repos" />
         </SettingRow>
         <p className="pt-1 text-xs leading-relaxed text-fg-subtle">
-          Each project pushes runs to <code className="font-mono">{status.user ?? "you"}/labforge-&lt;project&gt;</code> unless you set a repo in
+          Each project pushes runs to <code className="font-mono">{status.user ?? "you"}/labmoss-&lt;project&gt;</code> unless you set a repo in
           Project settings. Kaggle runs are pushed from this PC, so your token never goes into a notebook.
         </p>
       </SettingGroup>
