@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AgentId = "builtin" | "mlintern" | "claude" | "codex" | "pi" | "opencode";
 export type ExternalAgentId = Exclude<AgentId, "builtin" | "mlintern">;
-/** Agents that run inside LabForge on the user's LLM providers. */
+/** Agents that run inside Labmoss on the user's LLM providers. */
 export const isBuiltinAgent = (a: string) => a === "builtin" || a === "mlintern";
 export type Backend = "local" | "kaggle" | "colab";
 export type RunStatus =
@@ -159,7 +159,7 @@ export interface ProviderTest { ok: boolean; models: string[]; error?: string | 
 export interface GoogleStatus {
   signedIn: boolean; email?: string | null; name?: string | null; picture?: string | null;
   clientConfigured: boolean; clientId?: string | null;
-  /** Sign-in uses the OAuth client built into this LabForge build; no user setup needed. */
+  /** Sign-in uses the OAuth client built into this Labmoss build; no user setup needed. */
   builtIn: boolean;
 }
 export interface KaggleStatus { configured: boolean; username?: string | null; cliInstalled: boolean; cliVersion?: string | null }
@@ -197,7 +197,7 @@ export interface SavedDataset {
   runs: string[];
 }
 
-/** Why a run failed, read from its log by LabForge. */
+/** Why a run failed, read from its log by Labmoss. */
 export interface RunFailure {
   kind: string; title: string; evidence?: string | null; cause: string; next: string; user: string;
   /** Failures of this kind in a row in the chat, this one included. */
@@ -269,7 +269,7 @@ export interface ResearchOverview {
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
 export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean;
-  /** Installed agent CLI it runs on; null = LabForge. */
+  /** Installed agent CLI it runs on; null = Labmoss. */
   runsOn?: ExternalAgentId | null; providerId?: string | null; model?: string | null }
 /** The user's choices for one sub-agent; null = as defined. */
 export interface RoleConfig { runsOn: ExternalAgentId | null; providerId: string | null; model: string | null; tools: string[] | null }
