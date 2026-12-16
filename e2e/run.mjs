@@ -51,6 +51,10 @@ await new Promise((r, j) => {
   ws.addEventListener("open", r);
   ws.addEventListener("error", j);
 });
+ws.addEventListener("close", () => {
+  console.error("FAIL  lost the connection to the app (did it restart, or the PC sleep?). The suites after this point did not run.");
+  process.exit(1);
+});
 let seq = 0;
 function cdp(method, params = {}) {
   return new Promise((res, rej) => {
@@ -376,7 +380,12 @@ if (ONLY.includes("kaggle") && kaggleReady) {
   });
   await check("kaggle", "large new project creates its code dataset and pushes", async () => {
     const r = await launch(pb.id, "kaggle");
-    const log = await runLog(r.id);
+    // It may wait for the small run to leave Kaggle's queue first.
+    let log = "";
+    for (let i = 0; i < 180 && !/code dataset ready|launch failed/.test(log); i++) {
+      if (i) await new Promise((s) => setTimeout(s, 5000));
+      log = await runLog(r.id);
+    }
     assert(/code dataset ready/.test(log), `no dataset upload in the log:\n${log}`);
     launches.push({ name: "large project runs on Kaggle (new dataset)", id: r.id, sha: big.sha });
     return (log.match(/code dataset ready[^\n]*/) ?? [""])[0];
