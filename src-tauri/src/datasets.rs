@@ -33,6 +33,7 @@ pub const LARGE: u64 = 5 * 1024 * 1024 * 1024;
 const DISK_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const MARKER: &str = ".labforge.json";
 const KAGGLE_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+const NO_ANSWER: &str = "Kaggle did not answer in time";
 const STALL: Duration = Duration::from_secs(60);
 const ATTEMPTS: u32 = 5;
 
@@ -327,7 +328,7 @@ pub async fn find(st: &SharedState, query: &str, source: Option<&str>, limit: us
 }
 
 async fn kaggle_search(st: &SharedState, query: &str, limit: usize) -> Result<String> {
-    let out = kaggle_cli(st, &["datasets", "list", "-s", query, "--csv"], Duration::from_secs(60)).await?;
+    let out = kaggle_ask(st, &["datasets", "list", "-s", query, "--csv"]).await?;
     let rows = parse_csv(&out);
     let Some(head) = rows.first() else { return Ok("No results.".into()) };
     let col = |names: &[&str]| head.iter().position(|h| names.contains(&h.trim().to_ascii_lowercase().as_str()));
@@ -1007,7 +1008,7 @@ async fn kaggle_cli(st: &SharedState, args: &[&str], timeout: Duration) -> Resul
     let child = c.spawn().context("could not start the Kaggle CLI")?;
     proc::tie_to_app(child.id());
     let mut guard = KillTree(child.id());
-    let out = tokio::time::timeout(timeout, child.wait_with_output()).await.map_err(|_| anyhow!("Kaggle did not answer in time"))??;
+    let out = tokio::time::timeout(timeout, child.wait_with_output()).await.map_err(|_| anyhow!(NO_ANSWER))??;
     guard.0 = None;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
@@ -1015,6 +1016,15 @@ async fn kaggle_cli(st: &SharedState, args: &[&str], timeout: Duration) -> Resul
     }
     let text = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     bail!(kaggle_denied(args, &text))
+}
+
+/// A question that changes nothing on Kaggle, asked once more when the first try gets no answer.
+async fn kaggle_ask(st: &SharedState, args: &[&str]) -> Result<String> {
+    let limit = Duration::from_secs(60);
+    match kaggle_cli(st, args, limit).await {
+        Err(e) if e.to_string() == NO_ANSWER => kaggle_cli(st, args, limit).await,
+        r => r,
+    }
 }
 
 /// Why Kaggle refused, and what to do about it.
@@ -1076,7 +1086,7 @@ async fn kaggle_files(st: &SharedState, r: &DatasetRef) -> Result<(Vec<(String, 
         if let Some(t) = &token {
             args.extend(["--page-token", t.as_str()]);
         }
-        let out = kaggle_cli(st, &args, Duration::from_secs(60)).await?;
+        let out = kaggle_ask(st, &args).await?;
         files.extend(kaggle_file_rows(&out)?);
         let next = next_page(&out);
         if next.is_none() || next == token {
@@ -1123,7 +1133,7 @@ fn parse_size(s: &str) -> Option<u64> {
 async fn kaggle_metadata(st: &SharedState, id: &str) -> Option<String> {
     let tmp = st.data_dir.join("tmp").join(db::new_id("meta"));
     std::fs::create_dir_all(&tmp).ok()?;
-    let r = kaggle_cli(st, &["datasets", "metadata", id, "-p", &tmp.display().to_string()], Duration::from_secs(60)).await;
+    let r = kaggle_ask(st, &["datasets", "metadata", id, "-p", &tmp.display().to_string()]).await;
     let text = std::fs::read_to_string(tmp.join("dataset-metadata.json")).ok();
     let _ = std::fs::remove_dir_all(&tmp);
     r.ok()?;
