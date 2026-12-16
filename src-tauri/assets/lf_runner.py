@@ -1,4 +1,4 @@
-# LabForge remote runner (MIT). Shared by the Kaggle and Colab backends.
+# Labmoss remote runner (MIT). Shared by the Kaggle and Colab backends.
 #
 # Contract (receipts are the only evidence of a run's state):
 #   <out>/started      created exclusively when the command starts
@@ -7,11 +7,11 @@
 #   <out>/exit.json    {"exit_code", "ended_at", "cancelled"} written atomically at the end
 #   <out>/cancel.request  if it appears, the runner kills the command (cooperative cancel)
 #   <out>/resources.jsonl one resource sample per line (GPU via nvidia-smi every 5 s,
-#                      else CPU/RAM), keys as LabForge's ResourceSample (camelCase)
+#                      else CPU/RAM), keys as Labmoss's ResourceSample (camelCase)
 # Metric lines look like:  ::lf:: {"step": 10, "loss": 1.23}
 # Every ~15 s the latest resource samples are printed to stdout (not run.log) as
 #   ::lf-res:: [{"t": ..., "source": "kaggle", "gpuIndex": 0, ...}]
-# so LabForge can show live usage from the streamed notebook log.
+# so Labmoss can show live usage from the streamed notebook log.
 import json, os, shutil, signal, subprocess, sys, threading, time, zipfile
 
 _LF_SAMPLE_EVERY = 5.0
@@ -237,7 +237,7 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
     os.makedirs(out, exist_ok=True)
     started = os.path.join(out, "started")
     if os.path.exists(started) and os.path.exists(os.path.join(out, "exit.json")):
-        print("[labforge] this run already finished; refusing to start it twice")
+        print("[labmoss] this run already finished; refusing to start it twice")
         return
     workdir = workdir or os.path.join(os.getcwd(), "lf_" + run_id)
     repo = os.path.join(workdir, "repo")
@@ -257,10 +257,10 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
         log.write(text)
         _lf_stdout(text)
 
-    both("[labforge] run %s starting: %s\n" % (run_id, command))
+    both("[labmoss] run %s starting: %s\n" % (run_id, command))
     try:
         import torch  # noqa
-        both("[labforge] torch %s cuda=%s %s\n" % (
+        both("[labmoss] torch %s cuda=%s %s\n" % (
             torch.__version__, torch.cuda.is_available(),
             torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""))
     except Exception:
@@ -289,7 +289,7 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
                 pass
             if os.path.exists(os.path.join(out, "cancel.request")) and not state["cancelled"]:
                 state["cancelled"] = True
-                log.write("\n[labforge] cancel requested; stopping\n")
+                log.write("\n[labmoss] cancel requested; stopping\n")
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 except Exception:
@@ -313,7 +313,7 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
                 sampler.stop()
             except Exception:
                 pass
-    both("\n[labforge] exited with code %s\n" % code)
+    both("\n[labmoss] exited with code %s\n" % code)
     log.flush()
     os.fsync(log.fileno())
     log.close()

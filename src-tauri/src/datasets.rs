@@ -1,7 +1,7 @@
 //! Datasets from the Hugging Face Hub, Kaggle and the web: find, inspect, download.
 //!
 //! Downloads go to one folder shared by all projects (setting "datasets.dir", by default
-//! `<home>\LabForge\datasets`), never into a project, so code snapshots stay small and a
+//! `<home>\Labmoss\datasets`), never into a project, so code snapshots stay small and a
 //! dataset is fetched once. A finished folder carries `.labforge.json`; without it the
 //! download is incomplete and continues where it stopped.
 //!
@@ -157,7 +157,7 @@ pub fn root(st: &AppState) -> PathBuf {
         .filter(|s| Path::new(s).is_absolute())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| st.data_dir.clone()).join("LabForge").join("datasets")
+            std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| st.data_dir.clone()).join("Labmoss").join("datasets")
         })
 }
 
@@ -903,7 +903,7 @@ async fn url_get(r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn
     let name = file_name(&url, &header(reqwest::header::CONTENT_DISPOSITION));
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     if NOT_DATA.contains(&ext.as_str()) {
-        bail!("{name} is a program or script, not data; LabForge does not download it.");
+        bail!("{name} is a program or script, not data; Labmoss does not download it.");
     }
     let size = head.content_length();
     drop(head);
@@ -1253,7 +1253,7 @@ pub async fn note_public(st: &SharedState, keys: &[String]) {
 /// Resolve a run's datasets for Kaggle, uploading private Hub data once per revision.
 pub async fn for_kaggle(app: &AppHandle, st: &SharedState, run: &compute::Run) -> Result<KaggleInputs> {
     let mut out = KaggleInputs::default();
-    let log = |t: &str| compute::append_log(app, st, &run.id, &format!("[labforge] {t}\n"));
+    let log = |t: &str| compute::append_log(app, st, &run.id, &format!("[labmoss] {t}\n"));
     for key in run_datasets(run) {
         let r = DatasetRef::parse(&key)?;
         match r.source {
@@ -1323,7 +1323,7 @@ pub async fn delete_dataset(state: State<'_, SharedState>, project_id: String, k
     let st = state.inner().clone();
     let r = DatasetRef::parse(&key).map_err(|e| format!("{e:#}"))?;
     if files {
-        // The recorded folder counts only if it carries LabForge's marker for this very dataset
+        // The recorded folder counts only if it carries Labmoss's marker for this very dataset
         // (the datasets folder may have changed since); otherwise the folder for this key today.
         let saved: Option<String> = st
             .db

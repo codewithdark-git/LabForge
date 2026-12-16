@@ -27,7 +27,7 @@ pub struct Progress {
     pub elapsed_ms: Option<i64>,
     /// Only when the script reports a total.
     pub left_ms: Option<i64>,
-    /// The last lines of the log, without metric and LabForge lines.
+    /// The last lines of the log, without metric and Labmoss lines.
     pub tail: Vec<String>,
 }
 
@@ -76,7 +76,7 @@ fn tail(log: &str) -> Vec<String> {
         .rsplit('\n')
         // A progress bar redraws one line with carriage returns: only its last state counts.
         .map(|l| l.trim_end().rsplit('\r').next().unwrap_or("").trim_end().to_string())
-        .filter(|l| !l.trim().is_empty() && !l.contains("::lf") && !l.contains("::orx::") && !l.starts_with("[labforge]"))
+        .filter(|l| !l.trim().is_empty() && !l.contains("::lf") && !l.contains("::orx::") && !crate::compute::is_own_line(l))
         .take(TAIL_LINES)
         .map(|l| l.chars().take(240).collect())
         .collect();

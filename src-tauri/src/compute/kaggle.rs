@@ -97,7 +97,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     std::fs::create_dir_all(&kdir).with_context(|| format!("could not create {}", kdir.display()))?;
     let snap = kdir.join("snapshot.zip");
 
-    compute::append_log(&app, &st, &run.id, &format!("[labforge] packing {} for Kaggle\n", project.path));
+    compute::append_log(&app, &st, &run.id, &format!("[labmoss] packing {} for Kaggle\n", project.path));
     let (proj_dir, snap2) = (PathBuf::from(&project.path), snap.clone());
     let (files, _) = tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap2))
         .await
@@ -115,7 +115,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         &app,
         &st,
         &run.id,
-        &format!("[labforge] snapshot: {files} files, {:.1} MB compressed\n", zipped as f64 / 1_048_576.0),
+        &format!("[labmoss] snapshot: {files} files, {:.1} MB compressed\n", zipped as f64 / 1_048_576.0),
     );
     // The code is packed as it is now, so waiting does not change what runs.
     let full = match queued_ahead(&st, &run) {
@@ -169,19 +169,19 @@ fn first_queued<'a>(active: &'a [Run], run: &Run, now: i64) -> Option<&'a Run> {
         .min_by_key(|r| (r.created_at, r.id.clone()))
 }
 
-/// Queued on Kaggle itself (not inside LabForge) for longer than LONG_QUEUE.
+/// Queued on Kaggle itself (not inside Labmoss) for longer than LONG_QUEUE.
 fn long_queued(run: &Run, now: i64) -> bool {
     run.status == "queued"
         && run.handle.get("timing").and_then(|t| t.get("pushedAt")).and_then(|v| v.as_i64())
             .is_some_and(|p| now - p >= LONG_QUEUE.as_millis() as i64)
 }
 
-/// Sent to Kaggle: it keeps going there when LabForge closes.
+/// Sent to Kaggle: it keeps going there when Labmoss closes.
 pub fn sent(run: &Run) -> bool {
     handle_ref(run).is_some()
 }
 
-/// Waiting inside LabForge: nothing of this run is on Kaggle yet.
+/// Waiting inside Labmoss: nothing of this run is on Kaggle yet.
 fn is_waiting(run: &Run) -> bool {
     run.handle.get("waiting").and_then(|v| v.as_bool()) == Some(true)
 }
@@ -213,7 +213,7 @@ async fn wait_and_push(app: AppHandle, st: SharedState, run: Run, project: Proje
         };
         if let Some(why) = why {
             if why != shown {
-                compute::append_log(&app, &st, &id, &format!("[labforge] {why}\n"));
+                compute::append_log(&app, &st, &id, &format!("[labmoss] {why}\n"));
                 let _ = set_waiting(&app, &st, &id, true, &why);
                 shown = why;
             }
@@ -234,7 +234,7 @@ async fn wait_and_push(app: AppHandle, st: SharedState, run: Run, project: Proje
                 }
             }
             Err(e) => {
-                compute::append_log(&app, &st, &id, &format!("\n[labforge] launch failed: {e:#}\n"));
+                compute::append_log(&app, &st, &id, &format!("\n[labmoss] launch failed: {e:#}\n"));
                 let _ = compute::update_run(&app, &st, &id, RunPatch {
                     status: Some("failed".into()),
                     note: Some(format!("launch failed: {e}")),
@@ -315,7 +315,7 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
         &st,
         &run.id,
         &format!(
-            "[labforge] pushing {user}/{slug} to Kaggle ({})\n",
+            "[labmoss] pushing {user}/{slug} to Kaggle ({})\n",
             match &accelerator {
                 Some(a) => format!("GPU {a}"),
                 None => "CPU only".to_string(),
@@ -335,7 +335,7 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
     let mut out = run_cli(&cli, &args, &env, PUSH_TIMEOUT).await?;
     if accelerator.is_some() && !out.ok && rejects_flag(&out.text, "--accelerator") {
         // Older CLI: nothing was pushed; machine_shape in the metadata carries the choice.
-        compute::append_log(&app, &st, &run.id, "[labforge] this Kaggle CLI has no --accelerator flag; using machine_shape\n");
+        compute::append_log(&app, &st, &run.id, "[labmoss] this Kaggle CLI has no --accelerator flag; using machine_shape\n");
         out = run_cli(&cli, &["kernels", "push", "-p", &push_arg], &env, PUSH_TIMEOUT).await?;
     }
     let text = out.text.trim().to_string();
@@ -397,7 +397,7 @@ async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, s
 
 /// Stop a Kaggle run. Kaggle's public API has no "stop session" call, but a notebook runs
 /// one version at a time: pushing a new version replaces the queued or running one, whose
-/// session ends without output. So LabForge pushes a tiny CPU-only stub over the run's notebook.
+/// session ends without output. So Labmoss pushes a tiny CPU-only stub over the run's notebook.
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
     if is_waiting(&run) {
         if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
@@ -427,7 +427,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
         tok.cancel();
     }
-    compute::append_log(&app, &st, &run.id, &format!("\n[labforge] stopping {user}/{slug} on Kaggle\n"));
+    compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] stopping {user}/{slug} on Kaggle\n"));
     let dir = compute::run_dir(&st, &run.id).join("kaggle").join("stop");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
@@ -449,15 +449,15 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
             Ok(o) => o.text.trim().to_string(),
             Err(e) => format!("{e:#}"),
         };
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] stop failed: {text}\n"));
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] stop failed: {text}\n"));
         bail!(
             "Kaggle did not accept the stop request. Stop it from the notebook page instead: https://www.kaggle.com/code/{user}/{slug}\n{text}"
         );
     }
-    compute::append_log(&app, &st, &run.id, "[labforge] stopped: Kaggle replaced the notebook version, so the run ends without output\n");
+    compute::append_log(&app, &st, &run.id, "[labmoss] stopped: Kaggle replaced the notebook version, so the run ends without output\n");
     compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("cancelled".into()),
-        note: Some("stopped from LabForge".into()),
+        note: Some("stopped from Labmoss".into()),
         ..Default::default()
     })?;
     Ok(())
@@ -465,7 +465,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
 
 /// The script pushed over a run's notebook to stop it.
 fn stop_stub(run_id: &str) -> String {
-    format!("print(\"LabForge stopped run {run_id}; this version replaces it.\")\n")
+    format!("print(\"Labmoss stopped run {run_id}; this version replaces it.\")\n")
 }
 
 /// Metadata for the stop stub: same notebook, CPU only, no inputs, no internet.
@@ -494,7 +494,7 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
         // Reopening the app never starts anything by itself.
         let _ = compute::update_run(&app, &st, &run.id, RunPatch {
             status: Some("cancelled".into()),
-            note: Some("It was waiting for its turn when LabForge closed, so it was never sent to Kaggle. Launch it again to run it.".into()),
+            note: Some("It was waiting for its turn when Labmoss closed, so it was never sent to Kaggle. Launch it again to run it.".into()),
             ..Default::default()
         });
         return;
@@ -504,7 +504,7 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
         let _ = compute::update_run(&app, &st, &run.id, RunPatch {
             status: Some("lost".into()),
             note: Some(format!(
-                "LabForge was closed while this run was being pushed to Kaggle. Check kaggle.com/code for a notebook named {}.",
+                "Labmoss was closed while this run was being pushed to Kaggle. Check kaggle.com/code for a notebook named {}.",
                 slug_for(&run.id)
             )),
             ..Default::default()
@@ -635,12 +635,12 @@ fn with_outage(handle: &serde_json::Value, o: OutageState) -> serde_json::Value 
 fn outage_payload(run: &Run, kind: &str, outage_n: u64, error: Option<&str>, failures: u32) -> serde_json::Value {
     let message = if kind == "attention" {
         format!(
-            "LabForge has failed to check this Kaggle run {failures} times in a row and keeps retrying with backoff (up to every {} min). \
+            "Labmoss has failed to check this Kaggle run {failures} times in a row and keeps retrying with backoff (up to every {} min). \
              The notebook itself may still be running on Kaggle.",
             MAX_BACKOFF.as_secs() / 60
         )
     } else {
-        "LabForge can check this Kaggle run again; tracking continues normally.".to_string()
+        "Labmoss can check this Kaggle run again; tracking continues normally.".to_string()
     };
     serde_json::json!({
         "runId": run.id,
@@ -931,7 +931,7 @@ fn stop_live(app: &AppHandle, st: &SharedState, run_id: &str, why: &str) {
     save_live(st, run_id, &p);
     if note {
         let why = redact_secrets(st, why);
-        compute::append_log(app, st, run_id, &format!("[labforge] {why}; the full log arrives when the notebook finishes\n"));
+        compute::append_log(app, st, run_id, &format!("[labmoss] {why}; the full log arrives when the notebook finishes\n"));
     }
 }
 
@@ -1190,7 +1190,7 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
         ("failed", "The notebook finished without an exit receipt; the runner did not complete — see the log".to_string())
     };
     if let Some(e) = &download_err {
-        compute::append_log(app, st, &run.id, &format!("\n[labforge] could not download Kaggle output: {e}\n"));
+        compute::append_log(app, st, &run.id, &format!("\n[labmoss] could not download Kaggle output: {e}\n"));
     }
     // The runner's receipts give the real on-Kaggle start/end (status polling only sees
     // "running" to within a poll interval, if at all); queue time is excluded.
@@ -1438,7 +1438,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
                     .or_else(|| lines.as_ref().map(|l| lines_from(l, 0)))
                     .filter(|t| !t.trim().is_empty());
                 if let Some(text) = full {
-                    compute::append_log(app, st, &run.id, "\n[labforge] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
+                    compute::append_log(app, st, &run.id, "\n[labmoss] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
                     compute::append_log(app, st, &run.id, &text);
                     if !text.ends_with('\n') {
                         compute::append_log(app, st, &run.id, "\n");
@@ -1448,7 +1448,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
         }
         let full = if runner_log_path.is_file() { Some(runner_log_path) } else { kernel_log_path };
         if let Some(p) = full {
-            compute::append_log(app, st, &run.id, &format!("[labforge] full Kaggle log downloaded to {}\n", p.display()));
+            compute::append_log(app, st, &run.id, &format!("[labmoss] full Kaggle log downloaded to {}\n", p.display()));
         }
         let _ = std::fs::write(marker, "");
         return;
@@ -1456,13 +1456,13 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
     let runner_log = std::fs::read(&runner_log_path).ok();
     let kernel_log = kernel_log_path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| strip_res_lines(&parse_kernel_log(&t)));
     if let Some(bytes) = &runner_log {
-        compute::append_log(app, st, &run.id, "\n[labforge] ---- Kaggle run log ----\n");
+        compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle run log ----\n");
         compute::append_log(app, st, &run.id, &String::from_utf8_lossy(bytes));
     }
     // The notebook's own log shows failures that happened before/around the runner.
     if runner_log.is_none() || !has_receipt {
         if let Some(text) = kernel_log.filter(|t| !t.trim().is_empty()) {
-            compute::append_log(app, st, &run.id, "\n[labforge] ---- Kaggle notebook log ----\n");
+            compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle notebook log ----\n");
             compute::append_log(app, st, &run.id, &text);
             if !text.ends_with('\n') {
                 compute::append_log(app, st, &run.id, "\n");
@@ -1710,7 +1710,7 @@ async fn upload_snapshot(
     .map_err(|e| anyhow!("staging task failed: {e}"))??;
     let what = Upload {
         what: "code dataset",
-        title: format!("LabForge code {project_id}"),
+        title: format!("Labmoss code {project_id}"),
         intro: format!("the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}"),
         folders: "skip",
         timeout: PUSH_TIMEOUT,
@@ -1806,10 +1806,10 @@ async fn upload_staged(
         app,
         st,
         run_id,
-        &format!("[labforge] {}\n", up.intro),
+        &format!("[labmoss] {}\n", up.intro),
     );
     let dir_arg = dir.display().to_string();
-    let message = format!("LabForge run {run_id}");
+    let message = format!("Labmoss run {run_id}");
     let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", up.folders, "-q"];
     let mut out = if before.is_some() {
         run_cli(cli, &version_args, env, up.timeout).await?
@@ -1860,8 +1860,8 @@ async fn upload_staged(
                     st,
                     run_id,
                     &match s.version {
-                        Some(v) => format!("[labforge] {} ready (version {v})\n", up.what),
-                        None => format!("[labforge] {} ready\n", up.what),
+                        Some(v) => format!("[labmoss] {} ready (version {v})\n", up.what),
+                        None => format!("[labmoss] {} ready\n", up.what),
                     },
                 );
                 return Ok(());
@@ -1927,7 +1927,7 @@ fn build_script(code: Code<'_>, command: &str, run_id: &str) -> String {
     };
     let mut s = String::with_capacity(b64.len() + b64.len() / 100 + 8 * 1024);
     s.push_str(runner_library());
-    s.push_str("\n\n# ---------------- LabForge Kaggle entry point ----------------\n");
+    s.push_str("\n\n# ---------------- Labmoss Kaggle entry point ----------------\n");
     s.push_str("import base64 as _lf_b64\nimport shutil as _lf_shutil\nimport tempfile as _lf_tempfile\n\n");
     let fetch = match code {
         Code::Inline(_) => {
@@ -1955,7 +1955,7 @@ def _lf_find_snapshot():
 "#
             ));
             "    src = _lf_find_snapshot()\n    if src is None:\n        \
-             raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; \
+             raise SystemExit(\"[labmoss] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; \
              the dataset version with this run's code was not attached. Launch the run again.\")\n    \
              _lf_shutil.copyfile(src, snap)\n"
                 .to_string()
@@ -2108,7 +2108,7 @@ mod tests {
         assert!(s.contains("_LF_SNAPSHOT_FILE = \"lf-run-abc.lfsnap\""));
         assert!(s.contains("os.walk(\"/kaggle/input\")"));
         assert!(s.contains(
-            "    src = _lf_find_snapshot()\n    if src is None:\n        raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; the dataset version"
+            "    src = _lf_find_snapshot()\n    if src is None:\n        raise SystemExit(\"[labmoss] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; the dataset version"
         ));
         assert!(s.contains("    _lf_shutil.copyfile(src, snap)\n    workdir = "));
         assert!(s.len() < 50_000);

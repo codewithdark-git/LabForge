@@ -55,9 +55,9 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             let _ = std::fs::remove_file(dir.join("snapshot.zip"));
-            compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e:#}\n"));
+            compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e:#}\n"));
         }
-        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e}\n")),
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e}\n")),
     }
 
     let Some(ahead) = gpu_run_ahead(&st, &run) else {
@@ -65,7 +65,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     };
     // The GPU is taken: wait for it without holding up the caller.
     let note = |id: &str| format!("Waiting for the GPU: {id} is using it");
-    compute::append_log(&app, &st, &run.id, &format!("[labforge] {} (one GPU run at a time on this PC)\n", note(&ahead)));
+    compute::append_log(&app, &st, &run.id, &format!("[labmoss] {} (one GPU run at a time on this PC)\n", note(&ahead)));
     compute::update_run(&app, &st, &run.id, RunPatch { status: Some("queued".into()), note: Some(note(&ahead)), ..Default::default() })?;
     let token = compute::watcher_token(&st, &run.id);
     tauri::async_runtime::spawn(async move {
@@ -95,7 +95,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
             ..Default::default()
         });
         if let Err(e) = start(app.clone(), st.clone(), run.clone(), project).await {
-            compute::append_log(&app, &st, &run.id, &format!("\n[labforge] launch failed: {e:#}\n"));
+            compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] launch failed: {e:#}\n"));
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
                 status: Some("failed".into()),
                 note: Some(format!("launch failed: {e}")),
@@ -203,7 +203,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
     let cwd = PathBuf::from(&project.path);
     let dir = compute::run_dir(&st, &run.id);
     for w in preflight(&st, &run, &cwd, &dir).await {
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] check: {w}\n"));
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] check: {w}\n"));
     }
     let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
     let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
@@ -225,7 +225,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         &st,
         &run.id,
         &format!(
-            "[labforge] run {} starting: {}\n[labforge] shell: {}, folder: {}{}\n",
+            "[labmoss] run {} starting: {}\n[labmoss] shell: {}, folder: {}{}\n",
             run.id,
             run.command,
             plan.shell.label(),
@@ -250,7 +250,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         &dir.join("started"),
         &serde_json::json!({ "started_at": started_at as f64 / 1000.0, "run_id": run.id, "pid": pid }).to_string(),
     ) {
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] could not write the started receipt: {e:#}\n"));
     }
     match compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("running".into()),
@@ -266,7 +266,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         Ok(r) if r.is_terminal() => token.cancel(),
         Ok(_) => {}
         Err(_) if compute::get_run(&st, &run.id).is_err() => token.cancel(),
-        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n")),
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] could not record the run as running: {e:#}\n")),
     }
 
     // Readers → batcher → append_log.
@@ -337,30 +337,30 @@ pub fn adopt_background(
     let token = compute::watcher_token(st, &run.id);
     let dir = compute::run_dir(st, &run.id);
     let mut header = format!(
-        "[labforge] background command from chat {chat_id} (moved out of run_shell after its timeout): {command}\n[labforge] cwd: {}\n",
+        "[labmoss] background command from chat {chat_id} (moved out of run_shell after its timeout): {command}\n[labmoss] cwd: {}\n",
         project.path
     );
     if !output_so_far.is_empty() {
-        header.push_str("[labforge] --- output before it moved to the background ---\n");
+        header.push_str("[labmoss] --- output before it moved to the background ---\n");
         header.push_str(output_so_far);
         if !output_so_far.ends_with('\n') {
             header.push('\n');
         }
-        header.push_str("[labforge] --- background output ---\n");
+        header.push_str("[labmoss] --- background output ---\n");
     }
     compute::append_log(app, st, &run.id, &header);
     if let Err(e) = write_atomic(
         &dir.join("started"),
         &serde_json::json!({ "started_at": started_at as f64 / 1000.0, "run_id": run.id, "pid": pid }).to_string(),
     ) {
-        compute::append_log(app, st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
+        compute::append_log(app, st, &run.id, &format!("[labmoss] could not write the started receipt: {e:#}\n"));
     }
     if let Err(e) = compute::update_run(app, st, &run.id, RunPatch {
         status: Some("running".into()),
         started_at: Some(started_at),
         ..Default::default()
     }) {
-        compute::append_log(app, st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n"));
+        compute::append_log(app, st, &run.id, &format!("[labmoss] could not record the run as running: {e:#}\n"));
     }
     supervise(app.clone(), st.clone(), run.id.clone(), child, pid, token, rx, readers);
     Ok(compute::get_run(st, &run.id).unwrap_or(run))
@@ -430,12 +430,12 @@ fn supervise(
             "cancelled": cancelled,
         });
         if let Err(e) = write_atomic(&dir.join("exit.json"), &receipt.to_string()) {
-            compute::append_log(&app, &st, &run_id, &format!("[labforge] could not write exit.json: {e:#}\n"));
+            compute::append_log(&app, &st, &run_id, &format!("[labmoss] could not write exit.json: {e:#}\n"));
         }
         let msg = if cancelled {
-            format!("\n[labforge] cancelled (exit code {code})\n")
+            format!("\n[labmoss] cancelled (exit code {code})\n")
         } else {
-            format!("\n[labforge] exited with code {code}\n")
+            format!("\n[labmoss] exited with code {code}\n")
         };
         compute::append_log(&app, &st, &run_id, &msg);
         // Given up on or stopped by other means first: that status stays.
@@ -565,7 +565,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     if has_waiter {
         CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
     }
-    compute::append_log(&app, &st, &run.id, "\n[labforge] cancel requested; stopping the process tree\n");
+    compute::append_log(&app, &st, &run.id, "\n[labmoss] cancel requested; stopping the process tree\n");
     if let Some(pid) = pid {
         // Only kill a pid we are still waiting on: after a restart the pid may be reused.
         if has_waiter {
@@ -610,7 +610,7 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
                 follow_leftover(app, st, run, pid, start);
                 return;
             }
-            compute::append_log(&app, &st, &run.id, &format!("\n[labforge] {STOPPED_BY_CLOSE}\n"));
+            compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] {STOPPED_BY_CLOSE}\n"));
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
                 status: Some("cancelled".into()),
                 note: Some(STOPPED_BY_CLOSE.into()),
@@ -620,7 +620,7 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
     }
 }
 
-const STOPPED_BY_CLOSE: &str = "Stopped because LabForge or the PC was closed while this run was active";
+const STOPPED_BY_CLOSE: &str = "Stopped because Labmoss or the PC was closed while this run was active";
 
 /// Whether `pid` is the process this run started: alive, and created when the run was
 /// (a reused pid has another creation time).
@@ -639,14 +639,14 @@ fn same_start(process_start_s: u64, started_at_ms: i64) -> bool {
     (process_start_s as i64 - started_at_ms / 1000).abs() <= 5
 }
 
-/// A process of an earlier LabForge session that is still running (it was started before
-/// LabForge tied runs to itself). Its output is gone, so it is only watched: it can be
+/// A process of an earlier Labmoss session that is still running (it was started before
+/// Labmoss tied runs to itself). Its output is gone, so it is only watched: it can be
 /// stopped from the app, and it ends as "lost" because its result is unknown.
 fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_at: i64) {
     let token = compute::watcher_token(&st, &run.id);
-    compute::append_log(&app, &st, &run.id, "\n[labforge] still running from before LabForge was reopened; its output is no longer captured\n");
+    compute::append_log(&app, &st, &run.id, "\n[labmoss] still running from before Labmoss was reopened; its output is no longer captured\n");
     let _ = compute::update_run(&app, &st, &run.id, RunPatch {
-        note: Some("Still running from before LabForge was reopened. Its output is no longer captured; you can stop it.".into()),
+        note: Some("Still running from before Labmoss was reopened. Its output is no longer captured; you can stop it.".into()),
         ..Default::default()
     });
     tauri::async_runtime::spawn(async move {
@@ -668,7 +668,7 @@ fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_
         if compute::get_run(&st, &run.id).map(|r| !r.is_terminal()).unwrap_or(false) {
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
                 status: Some("lost".into()),
-                note: Some("Ended after LabForge was reopened; its result was not captured".into()),
+                note: Some("Ended after Labmoss was reopened; its result was not captured".into()),
                 ..Default::default()
             });
         }
@@ -678,10 +678,10 @@ fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_
 /// Stop a run because the app is quitting (blocking).
 pub fn stop_for_quit(app: &AppHandle, st: &SharedState, run: &Run) {
     CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
-    compute::append_log(app, st, &run.id, "\n[labforge] stopped: LabForge was closed\n");
+    compute::append_log(app, st, &run.id, "\n[labmoss] stopped: Labmoss was closed\n");
     let _ = compute::update_run(app, st, &run.id, RunPatch {
         status: Some("cancelled".into()),
-        note: Some("Stopped because you closed LabForge".into()),
+        note: Some("Stopped because you closed Labmoss".into()),
         ..Default::default()
     });
     let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).filter(|p| *p != 0);

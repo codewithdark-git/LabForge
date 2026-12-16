@@ -155,7 +155,7 @@ fn rules() -> Vec<Rule> {
           "Nothing."),
         r("permission", re!(r"PermissionError|WinError (5|32)\b|(?i)access is denied"),
           "A file could not be opened",
-          "Another program has it open, or the folder needs rights LabForge does not have.",
+          "Another program has it open, or the folder needs rights Labmoss does not have.",
           "Write to the project folder instead.",
           "Close programs that use the file, such as Excel or a viewer."),
         r("path", re!(r"FileNotFoundError|NotADirectoryError|(?i)can't open file|No such file or directory|cannot find the (path|file) specified"),
@@ -195,7 +195,7 @@ fn apply(text: &str) -> Option<Failure> {
     for r in rules() {
         // The last match: that is the one the run ended on.
         let Some(c) = r.re.captures_iter(text).last() else { continue };
-        // The title is LabForge's own sentence, also for the model: only a plain name from the log goes into it.
+        // The title is Labmoss's own sentence, also for the model: only a plain name from the log goes into it.
         let first = c.get(1).map(|m| m.as_str()).filter(|n| re!(r"^[\w./\\-]{1,80}$").is_match(n)).unwrap_or("(see the log)");
         return Some(Failure {
             kind: r.kind,
@@ -223,7 +223,7 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
     if status == "lost" {
         return Some(Failure {
             kind: "lost",
-            title: "LabForge lost track of this run".into(),
+            title: "Labmoss lost track of this run".into(),
             evidence: None,
             cause: "Its process or Kaggle session could no longer be reached, so the result is unknown.".into(),
             next: "Look for checkpoints and outputs it left, then resume from them.".into(),
@@ -236,8 +236,8 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
     }
     let log = log.replace("\r\n", "\n").replace('\r', "\n");
     // A run that never started: its message is the cause, not older lines of the log.
-    if let Some(at) = log.rfind("[labforge] launch failed: ") {
-        let msg = &log[at + "[labforge] launch failed: ".len()..];
+    if let Some(m) = re!(r"\[(?:labmoss|labforge)\] launch failed: ").find_iter(&log).last() {
+        let msg = &log[m.end()..];
         let first = msg.lines().next().unwrap_or_default();
         if !first.contains("rejected the stored credentials") {
             if let Some(f) = apply(msg) {
@@ -248,7 +248,7 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
             kind: "launch",
             title: "The run did not start".into(),
             evidence: Some(clip(first)),
-            cause: "LabForge could not hand it to the machine that should run it.".into(),
+            cause: "Labmoss could not hand it to the machine that should run it.".into(),
             next: "Fix what the message names, then launch it again.".into(),
             user: "Check the account and the project's environment in Settings.".into(),
             attempt: 1,
@@ -279,18 +279,7 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
     if let Some(f) = apply(&log) {
         return Some(f);
     }
-    if let Some(m) = re!(r"\[labforge\] launch failed: ([^\n]+)").captures_iter(&log).last() {
-        return Some(Failure {
-            kind: "launch",
-            title: "The run did not start".into(),
-            evidence: Some(clip(&m[1])),
-            cause: "LabForge could not hand it to the machine that should run it.".into(),
-            next: "Fix what the message names, then launch it again.".into(),
-            user: "Check the account and the project's environment in Settings.".into(),
-            attempt: 1,
-        });
-    }
-    let last_line = log.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("[labforge]") && !l.starts_with("::"));
+    let last_line = log.lines().rev().map(str::trim).find(|l| !l.is_empty() && !crate::compute::is_own_line(l) && !l.starts_with("::"));
     Some(Failure {
         kind: "unknown",
         title: match exit {
@@ -440,10 +429,11 @@ mod tests {
 
     #[test]
     fn launch_failures_are_read_from_their_message() {
-        let creds = "[labforge] pushing u/x\n401 Client Error: Unauthorized for url\n[labforge] launch failed: Kaggle rejected the stored credentials — create a new API token\n401 Client Error";
+        let creds = "[labmoss] pushing u/x\n401 Client Error: Unauthorized for url\n[labmoss] launch failed: Kaggle rejected the stored credentials — create a new API token\n401 Client Error";
         assert_eq!(kind(creds), "launch");
+        assert_eq!(kind("[labforge] launch failed: a log from before the rename"), "launch");
         // An old "sessions full" line does not decide a later failure without a traceback.
-        let later = "Maximum batch GPU session count of 2 reached.\n[labforge] launch failed: the project snapshot is 900.0 MB compressed";
+        let later = "Maximum batch GPU session count of 2 reached.\n[labmoss] launch failed: the project snapshot is 900.0 MB compressed";
         assert_eq!(kind(later), "launch");
     }
 
@@ -463,7 +453,7 @@ mod tests {
             ("usage: t.py [-h]\nt.py: error: unrecognized arguments: --lrr 1\n".into(), "arguments"),
             ("'ls' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n".into(), "command"),
             ("step 10 loss: nan\nstopping\n".into(), "nan"),
-            ("[labforge] launch failed: project folder X does not exist\n".into(), "launch"),
+            ("[labmoss] launch failed: project folder X does not exist\n".into(), "launch"),
             ("working\nbye\n".into(), "unknown"),
         ] {
             assert_eq!(kind(&log), want, "{log}");
