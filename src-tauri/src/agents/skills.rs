@@ -170,6 +170,11 @@ pub fn seed(st: &AppState) {
     let mut seeded: Vec<String> = db::get_setting(st, SEEDED).unwrap_or_default();
     let mut changed = false;
     for (name, body) in BUNDLED {
+        // Copies from before the rename: only the app's name changes, the user's edits stay.
+        let md = global_dir(st).join(name).join("SKILL.md");
+        if let Some(text) = std::fs::read_to_string(&md).ok().filter(|t| t.contains("LabForge")) {
+            let _ = std::fs::write(&md, text.replace("LabForge", "Labmoss"));
+        }
         if seeded.iter().any(|s| s == name) {
             continue;
         }
