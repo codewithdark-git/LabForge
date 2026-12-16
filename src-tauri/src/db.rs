@@ -177,7 +177,7 @@ pub struct ProjectSettings {
     pub instructions: String,
     /// Effort for new chats: "low" | "medium" | "high" | "xhigh" | "ultra". None = "medium".
     pub default_effort: Option<String>,
-    /// Hugging Face repo (owner/name) runs are pushed to. None = `<user>/labforge-<project>`.
+    /// Hugging Face repo (owner/name) runs are pushed to. None = `<user>/labmoss-<project>`.
     pub hf_repo: Option<String>,
     /// Push every successful run (code, metrics, log, outputs) to the Hub when it ends.
     pub hf_auto_push: bool,

@@ -15,7 +15,7 @@ pub struct TurnHandle {
 
 pub struct AppState {
     pub db: Mutex<Connection>,
-    /// %APPDATA%\dev.labforge.app
+    /// %APPDATA%\dev.labforge.app (the app's first name; it stays so nobody loses data)
     pub data_dir: PathBuf,
     pub http: reqwest::Client,
     /// chat_id -> running turn

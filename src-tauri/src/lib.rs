@@ -1,4 +1,4 @@
-//! LabForge: an open-source (MIT) Windows workspace for research agents.
+//! Labmoss: an open-source (MIT) Windows workspace for research agents.
 pub mod agents;
 pub mod auth_google;
 pub mod chats;
@@ -52,9 +52,10 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir().expect("no app data dir");
             std::fs::create_dir_all(&data_dir)?;
+            // The app's first name, kept with the data folder and the saved keys.
             let conn = db::open(&data_dir.join("labforge.db"))?;
             let http = reqwest::Client::builder()
-                .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("Labmoss/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(std::time::Duration::from_secs(20))
                 .build()?;
             let st: SharedState = Arc::new(AppState {
@@ -66,6 +67,7 @@ pub fn run() {
                 chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
+            hf::keep_old_repos(&st);
             agents::skills::seed(&st);
             agents::skills::unique_names(&st);
             agents::builtin::HUB_PRIVATE.store(
@@ -189,7 +191,7 @@ pub fn run() {
             term::term_close,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building LabForge")
+        .expect("error while building Labmoss")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 lifecycle::stop_everything(app);

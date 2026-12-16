@@ -3,6 +3,7 @@
 //! "provider.<provider_id>", "agent.<agent_id>.<ENV_NAME>".
 use anyhow::{Context, Result};
 
+/// The app's first name. It stays, so that keys saved before the rename are still found.
 const SERVICE: &str = "LabForge";
 
 fn entry(key: &str) -> Result<keyring::Entry> {
