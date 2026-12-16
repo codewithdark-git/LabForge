@@ -15,7 +15,7 @@ const ALL_SECTIONS: { id: SettingsTab; label: string }[] = [
   { id: "providers", label: "Model providers" },
   { id: "compute", label: "Kaggle" },
   { id: "huggingface", label: "Hugging Face" },
-  { id: "agents", label: "Local agents" },
+  { id: "agents", label: "Agents" },
   { id: "google", label: "Google" },
 ];
 const SECTIONS = ALL_SECTIONS.filter((t) => (LOCAL_AGENTS_ENABLED || t.id !== "agents") && (GOOGLE_ENABLED || t.id !== "google"));

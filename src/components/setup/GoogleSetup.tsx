@@ -122,7 +122,7 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
     <div className="space-y-8">
       <SettingGroup
         title="Account"
-        description={<>Used for Colab runs. LabForge asks only for the <span className="font-mono">drive.file</span> scope, so it sees only the files it creates.</>}
+        description={<>Used for Colab runs. Labmoss asks only for the <span className="font-mono">drive.file</span> scope, so it sees only the files it creates.</>}
       >
         <div>
           <ErrorNote error={error} />
@@ -264,7 +264,7 @@ function Guide({ open, mounted, onToggle }: { open: boolean; mounted: boolean; o
       <Collapse open={open} mounted={mounted}>
           <ol className="list-decimal space-y-2 py-2 pl-9 pr-4 text-xs leading-relaxed text-fg-muted marker:text-fg-subtle">
             <li>
-              Open the <ExtLink href={PROJECT_URL}>Google Cloud Console</ExtLink> and create a project (any name, for example “LabForge”). Make
+              Open the <ExtLink href={PROJECT_URL}>Google Cloud Console</ExtLink> and create a project (any name, for example “Labmoss”). Make
               sure it is selected in the top bar.
             </li>
             <li>

@@ -16,8 +16,8 @@ export const isTerminalRun = (s: RunStatus) => TERMINAL_RUN.includes(s);
 
 /** The agent is actively doing something in this chat (a turn is in flight). */
 export const isBusy = (s?: ChatState | null) => s === "thinking" || s === "running_tools" || s === "waiting_approval";
-/** Worth a dot in the nav: busy, parked on a run, or failed. */
-export const needsEye = (s?: ChatState | null) => isBusy(s) || s === "waiting_run";
+/** Worth a dot in the nav: busy, parked on a run, or paused until the user continues. */
+export const needsEye = (s?: ChatState | null) => isBusy(s) || s === "waiting_run" || s === "paused";
 
 export interface ComputeSample { t: number; cpu: number; ram: number | null; gpus: (number | null)[] }
 
@@ -119,13 +119,13 @@ export const RUN_STATUS_TEXT: Record<RunStatus, string> = {
   succeeded: "Finished", failed: "Failed", cancelled: "Cancelled", lost: "Lost",
 };
 
-/** What a run is called in lists: its note, else its command. */
-/** The label given at launch. Backends reuse `note` for status text, so the label is kept in the handle. */
-export const runLabel = (r: Pick<Run, "note"> & { handle?: Record<string, unknown> }): string | undefined => {
+/** The name given at launch. A run's `note` is status text ("Finished on Kaggle"), never its name. */
+export const runLabel = (r: { handle?: Record<string, unknown> }): string | undefined => {
   const l = r.handle?.label;
-  return (typeof l === "string" && l.trim()) || r.note?.trim() || undefined;
+  return (typeof l === "string" && l.trim()) || undefined;
 };
-export const runName = (r: Pick<Run, "note" | "command" | "id"> & { handle?: Record<string, unknown> }) => runLabel(r) || r.command || "Run";
+/** What a run is called in lists: its name, else its command. */
+export const runName = (r: Pick<Run, "command"> & { handle?: Record<string, unknown> }) => runLabel(r) || r.command || "Run";
 
 /** The most telling metric of a run: validation loss, then loss, then an accuracy-like score, then the first key. */
 export function headlineMetric(m?: Record<string, number> | null): [string, number] | null {

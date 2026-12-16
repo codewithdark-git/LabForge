@@ -1,6 +1,5 @@
-// Feature switches. Local agent CLIs (Claude Code, Codex, Pi, OpenCode) are hidden for now;
-// the backend adapters stay in place. Flip to true to bring them back everywhere in the UI.
-export const LOCAL_AGENTS_ENABLED = false;
+// Feature switches. Installed agent CLIs (Claude Code, Codex, Pi, OpenCode), in chats and as sub-agents.
+export const LOCAL_AGENTS_ENABLED = true;
 
 // Google sign-in (and the Colab backend, which syncs through Google Drive) is hidden for now.
 // The OAuth and Colab code stays in place; flip to true to bring both back.

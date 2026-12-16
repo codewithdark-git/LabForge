@@ -6,6 +6,7 @@ import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useId, useMemo, type ReactNode } from "react";
 import { FlaskConical, GraduationCap } from "lucide-react";
 import StatusBadge from "./StatusBadge";
+import { RunProgressLine, useRunProgress } from "./RunProgress";
 import type { GpuSample, Run, RunStatus } from "../lib/api";
 import {
   acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
@@ -80,6 +81,7 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   const status = RUN_STATUS_TEXT[run.status] ?? run.status;
   const kt = kaggleTiming(run, now);
   const queued = kt?.waiting && kt.queueMs != null ? ` ${shortDuration(kt.queueMs)}` : "";
+  const progress = useRunProgress(run);
   const flaky = kt && kt.failures > 0 ? ` · ${kt.failures} failed check${kt.failures === 1 ? "" : "s"}` : "";
   return (
     <li>
@@ -91,6 +93,8 @@ function RunRow({ run, now }: { run: Run; now: number }) {
             <span className="tabular shrink-0 text-[11px] text-fg-subtle" title="Elapsed"><span className="sr-only">Elapsed </span>{formatClock(now - started)}</span>
           </span>
           <span className={cn("block truncate text-xs", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status}{queued} · {where}{flaky}</span>
+          {progress?.reason && <span className="block truncate text-[11px] text-fg-subtle" title={progress.reason}>{progress.reason}</span>}
+          <RunProgressLine p={progress} className="pt-1" />
           {run.status === "running" && <LiveMeter run={run} />}
         </span>
       </button>
@@ -222,7 +226,8 @@ function RunResourcesSection({ run, now }: { run: Run; now: number }) {
 
 // ---------- agents at work ----------
 
-/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects. */
+/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects; the
+ *  ones cut off by closing the app come after them, since nothing happens there until you write. */
 function AgentsSection() {
   const byChat = useLive((s) => s.byChat);
   const chats = useLive((s) => s.chats);
@@ -233,11 +238,12 @@ function AgentsSection() {
       .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
     [byChat, chats],
   );
-  if (!items.length) return null;
-  return (
-    <Section title="Agents at work" count={items.length}>
+  const paused = items.filter((st) => st.state === "paused");
+  const working = items.filter((st) => st.state !== "paused");
+  const list = (title: string, shown: typeof items) => !!shown.length && (
+    <Section title={title} count={shown.length}>
       <ul className="space-y-px">
-        {items.map((st) => {
+        {shown.map((st) => {
           const c = chats[st.chatId];
           const project = projects.find((p) => p.id === c.projectId);
           const auto = !!c.autoresearch || c.permissionMode === "autoresearch";
@@ -260,6 +266,7 @@ function AgentsSection() {
       </ul>
     </Section>
   );
+  return <>{list("Agents at work", working)}{list("Paused chats", paused)}</>;
 }
 
 /** The agent's plan and sub-agents in the open chat. */

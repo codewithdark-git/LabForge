@@ -2,7 +2,7 @@
 //! "Desktop app" client so end users can sign in with Google without any setup.
 //!
 //! Sources, first match wins:
-//!   1. env LABFORGE_GOOGLE_CLIENT_ID (+ LABFORGE_GOOGLE_CLIENT_SECRET)   — for CI
+//!   1. env LABMOSS_GOOGLE_CLIENT_ID (+ LABMOSS_GOOGLE_CLIENT_SECRET)   — for CI
 //!   2. src-tauri/google-oauth.json (git-ignored). Either the file Google Cloud
 //!      Console downloads ({"installed":{"client_id","client_secret",…}}) or
 //!      {"client_id": "...", "client_secret": "..."}.
@@ -12,11 +12,11 @@
 use std::path::Path;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=LABFORGE_GOOGLE_CLIENT_ID");
-    println!("cargo:rerun-if-env-changed=LABFORGE_GOOGLE_CLIENT_SECRET");
+    println!("cargo:rerun-if-env-changed=LABMOSS_GOOGLE_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=LABMOSS_GOOGLE_CLIENT_SECRET");
     println!("cargo:rerun-if-changed=google-oauth.json");
 
-    let (mut id, mut secret) = (env("LABFORGE_GOOGLE_CLIENT_ID"), env("LABFORGE_GOOGLE_CLIENT_SECRET"));
+    let (mut id, mut secret) = (env("LABMOSS_GOOGLE_CLIENT_ID"), env("LABMOSS_GOOGLE_CLIENT_SECRET"));
     if id.is_none() {
         if let Some((i, s)) = read_json(Path::new("google-oauth.json")) {
             id = Some(i);
@@ -25,11 +25,11 @@ fn main() {
     }
     if let Some(id) = id {
         if !id.ends_with(".apps.googleusercontent.com") {
-            panic!("google-oauth.json / LABFORGE_GOOGLE_CLIENT_ID: client_id must end with .apps.googleusercontent.com");
+            panic!("google-oauth.json / LABMOSS_GOOGLE_CLIENT_ID: client_id must end with .apps.googleusercontent.com");
         }
-        println!("cargo:rustc-env=LABFORGE_GOOGLE_CLIENT_ID={id}");
+        println!("cargo:rustc-env=LABMOSS_GOOGLE_CLIENT_ID={id}");
         if let Some(s) = secret {
-            println!("cargo:rustc-env=LABFORGE_GOOGLE_CLIENT_SECRET={s}");
+            println!("cargo:rustc-env=LABMOSS_GOOGLE_CLIENT_SECRET={s}");
         }
     }
 

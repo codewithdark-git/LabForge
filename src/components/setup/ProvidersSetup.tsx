@@ -476,7 +476,7 @@ function Editor({
         <Field
           label="Context window (optional)"
           hint={d.defaultModel.trim()
-            ? <>Tokens the agent may use with <span className="font-mono">{d.defaultModel.trim()}</span>. Blank uses LabForge's table for known models (32k otherwise, 8k for local servers).</>
+            ? <>Tokens the agent may use with <span className="font-mono">{d.defaultModel.trim()}</span>. Blank uses Labmoss's table for known models (32k otherwise, 8k for local servers).</>
             : "Pick a default model first."}
         >
           <Input
@@ -653,7 +653,7 @@ function RpmRow({ initial }: { initial: number }) {
         htmlFor="lf-rpm"
         description={
           <span id="lf-rpm-help">
-            One limit for every chat and background report. LabForge waits and retries when a provider says slow down.
+            One limit for every chat and background report. Labmoss waits and retries when a provider says slow down.
           </span>
         }
         below={showMeta && (

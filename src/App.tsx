@@ -3,6 +3,7 @@ import { api } from "./lib/api";
 import { useApp, type View } from "./lib/store";
 import { startLiveFeeds, useLive } from "./lib/status";
 import { startNotifications } from "./lib/notify";
+import TitleBar from "./components/TitleBar";
 import Sidebar, { SidebarSkeleton } from "./components/Sidebar";
 import Onboarding from "./pages/Onboarding";
 import Settings from "./pages/Settings";
@@ -20,7 +21,17 @@ import { Button, EmptyState } from "./components/ui";
 
 const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "project-settings"];
 
+/** The title bar stays mounted while the startup frame, the onboarding and the app trade places below it. */
 export default function App() {
+  return (
+    <div className="flex h-full flex-col bg-chrome text-fg">
+      <TitleBar />
+      <div className="relative min-h-0 flex-1"><Workspace /></div>
+    </div>
+  );
+}
+
+function Workspace() {
   const { view, setView, projects, projectId, chatId, selectProject, refreshProjects } = useApp();
   const [ready, setReady] = useState(false);
   const [bootError, setBootError] = useState(false);
@@ -103,11 +114,11 @@ export default function App() {
   // The backend may take a few seconds to answer; show the real frame instead of a blank window.
   if (!ready) {
     return (
-      <div className="flex h-full bg-chrome" aria-busy={!bootError} aria-label="Starting LabForge">
+      <div className="flex h-full bg-chrome" aria-busy={!bootError} aria-label="Starting Labmoss">
         <SidebarSkeleton />
-        <div className="my-2 mr-2 flex flex-1 flex-col justify-center rounded-xl bg-bg px-6 pb-12 shadow-sheet">
+        <div className="mb-2 mr-2 mt-px flex flex-1 flex-col justify-center rounded-xl bg-bg px-6 pb-12 shadow-sheet">
           {bootError && (
-            <EmptyState title="LabForge could not start" action={<Button onClick={() => void boot()}>Try again</Button>}>
+            <EmptyState title="Labmoss could not start" action={<Button onClick={() => void boot()}>Try again</Button>}>
               The background service did not respond.
             </EmptyState>
           )}
@@ -134,7 +145,7 @@ export default function App() {
     <div className="flex h-full bg-chrome text-fg">
       <Sidebar onNewProject={() => setNewProject(true)} />
 
-      <div className="my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
+      <div className="mb-2 mr-2 mt-px flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
         <TopBar />
         <main
           ref={page}

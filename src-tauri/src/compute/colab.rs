@@ -1,14 +1,14 @@
 //! colab compute backend. See compute/mod.rs for the backend contract.
 //!
 //! Consumer Colab has no job API, so runs go through Google Drive:
-//!   1. LabForge creates `MyDrive/LabForge/<run id>/` and uploads `snapshot.zip`,
+//!   1. Labmoss creates `MyDrive/Labmoss/<run id>/` and uploads `snapshot.zip`,
 //!      `lf_runner.py` and a notebook `lf_<run id>.ipynb`, plus empty receipt files
 //!      (`started`, `heartbeat`, `run.log`, `exit.json`).
 //!   2. The user opens the notebook in Colab, picks a GPU runtime and presses Run all.
 //!   3. The notebook runs `lf_run` into a local folder and mirrors the receipts *into the
-//!      pre-created Drive files, in place*. This matters: LabForge only holds the
-//!      `drive.file` scope, which can see files LabForge created, not files Colab creates.
-//!   4. LabForge polls the folder every 15 s for status, log bytes and metrics.
+//!      pre-created Drive files, in place*. This matters: Labmoss only holds the
+//!      `drive.file` scope, which can see files Labmoss created, not files Colab creates.
+//!   4. Labmoss polls the folder every 15 s for status, log bytes and metrics.
 //!   5. Cancel uploads `cancel.request`; the notebook forwards it to the runner.
 use std::path::Path;
 use std::time::Duration;
@@ -27,7 +27,7 @@ const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const NOTEBOOK_MIME: &str = "application/vnd.google.colaboratory";
-const ROOT_FOLDER: &str = "LabForge";
+const ROOT_FOLDER: &str = "Labmoss";
 
 const POLL: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(120);
@@ -78,11 +78,11 @@ fn drive_error(what: &str, status: reqwest::StatusCode, body: &str) -> anyhow::E
     } else if lower.contains("accessnotconfigured") || lower.contains("has not been used") || lower.contains("service_disabled") {
         "the Google Drive API is not enabled for your OAuth client's Cloud project — enable it at https://console.cloud.google.com/apis/library/drive.googleapis.com and retry".to_string()
     } else if lower.contains("insufficient") && lower.contains("scope") {
-        "LabForge is missing Drive access — sign out and sign in again in Settings → Google and allow Drive access".to_string()
+        "Labmoss is missing Drive access — sign out and sign in again in Settings → Google and allow Drive access".to_string()
     } else if lower.contains("storagequotaexceeded") || (lower.contains("quota") && lower.contains("storage")) {
         "your Google Drive is full — free up space and retry".to_string()
     } else if lower.contains("ratelimit") || status.as_u16() == 429 {
-        "Google Drive is rate limiting requests — LabForge will retry".to_string()
+        "Google Drive is rate limiting requests — Labmoss will retry".to_string()
     } else if msg.is_empty() {
         format!("HTTP {status}")
     } else {
@@ -366,26 +366,26 @@ fn build_notebook(run: &Run) -> Value {
     let id = &run.id;
     let rid = py_str(id);
     let intro = format!(
-        "# LabForge run `{id}`\n\n\
+        "# Labmoss run `{id}`\n\n\
          **Command:** `{cmd}`\n\n\
          1. **Runtime → Change runtime type → {hw}**, then Save.\n\
-         2. **Runtime → Run all.** Allow Google Drive access when asked (use the account you signed in with in LabForge).\n\n\
-         LabForge follows the run from Google Drive: logs, metrics and status appear in the app. \
-         Keep this tab open until the run finishes. To stop the run, cancel it from LabForge.\n",
+         2. **Runtime → Run all.** Allow Google Drive access when asked (use the account you signed in with in Labmoss).\n\n\
+         Labmoss follows the run from Google Drive: logs, metrics and status appear in the app. \
+         Keep this tab open until the run finishes. To stop the run, cancel it from Labmoss.\n",
         cmd = run.command.replace('`', "'"),
         hw = if run.gpu { "T4 GPU (or any GPU)" } else { "CPU (or any runtime)" },
     );
     let mount = "from google.colab import drive\ndrive.mount('/content/drive')\n";
     let locate = format!(
         "import glob, os\n\
-         RUN = '/content/drive/MyDrive/LabForge/' + {rid}\n\
+         RUN = '/content/drive/MyDrive/Labmoss/' + {rid}\n\
          if not os.path.isdir(RUN):\n\
          \x20   _found = sorted(glob.glob('/content/drive/MyDrive/*/' + {rid}))\n\
          \x20   if not _found:\n\
-         \x20       raise FileNotFoundError('LabForge run folder ' + {rid} + ' was not found in Google Drive. '\n\
-         \x20                               'Mount the Drive of the Google account you signed in with in LabForge.')\n\
+         \x20       raise FileNotFoundError('Labmoss run folder ' + {rid} + ' was not found in Google Drive. '\n\
+         \x20                               'Mount the Drive of the Google account you signed in with in Labmoss.')\n\
          \x20   RUN = _found[0]\n\
-         print('[labforge] run folder:', RUN)\n"
+         print('[labmoss] run folder:', RUN)\n"
     );
     let main = format!(
         r#"import json, shutil, sys, threading, time, traceback
@@ -399,8 +399,8 @@ def _size(p):
         return 0
 
 def _mirror(final=False):
-    # Receipts are written into the files LabForge created, in place, so they keep
-    # their Drive ids (LabForge can only read files it created).
+    # Receipts are written into the files Labmoss created, in place, so they keep
+    # their Drive ids (Labmoss can only read files it created).
     src, dst = os.path.join(OUT, 'run.log'), os.path.join(RUN, 'run.log')
     have, n = _size(dst), _size(src)
     if n > have:
@@ -426,9 +426,9 @@ def _mirror(final=False):
             json.dump(ex, f)
 
 if _size(os.path.join(RUN, 'exit.json')) > 0:
-    print('[labforge] this run already finished; launch a new run from LabForge')
+    print('[labmoss] this run already finished; launch a new run from Labmoss')
 elif os.path.exists(os.path.join(RUN, 'cancel.request')):
-    print('[labforge] this run was cancelled in LabForge; launch a new run from LabForge')
+    print('[labmoss] this run was cancelled in Labmoss; launch a new run from Labmoss')
 else:
     shutil.copy(os.path.join(RUN, 'snapshot.zip'), '/content/snapshot.zip')
     sys.dont_write_bytecode = True  # keep __pycache__ out of the Drive run folder
@@ -440,14 +440,14 @@ else:
             try:
                 _mirror()
             except Exception as e:
-                print('[labforge] Drive sync warning:', e)
+                print('[labmoss] Drive sync warning:', e)
     _syncer = threading.Thread(target=_sync_loop, daemon=True)
     _syncer.start()
     try:
         lf_run('/content/snapshot.zip', OUT, {cmd}, {rid}, '/content/lf_work')
     except BaseException as e:
         with open(os.path.join(OUT, 'run.log'), 'a') as f:
-            f.write('\n[labforge] runner error: %r\n%s' % (e, traceback.format_exc()))
+            f.write('\n[labmoss] runner error: %r\n%s' % (e, traceback.format_exc()))
         if not os.path.exists(os.path.join(OUT, 'exit.json')):
             with open(os.path.join(OUT, 'exit.json'), 'w') as f:
                 json.dump({{'exit_code': -1, 'ended_at': time.time(), 'cancelled': isinstance(e, KeyboardInterrupt)}}, f)
@@ -459,13 +459,13 @@ else:
                 _mirror(final=True)
                 break
             except Exception as e:
-                print('[labforge] Drive sync warning (retrying):', e)
+                print('[labmoss] Drive sync warning (retrying):', e)
                 time.sleep(5)
-        print('[labforge] done; syncing results to Google Drive')
+        print('[labmoss] done; syncing results to Google Drive')
 "#,
         cmd = py_str(&run.command),
     );
-    let flush = "# Force Google Drive to sync the final log and exit receipt.\ndrive.flush_and_unmount()\nprint('[labforge] synced — LabForge will pick up the result shortly')\n";
+    let flush = "# Force Google Drive to sync the final log and exit receipt.\ndrive.flush_and_unmount()\nprint('[labmoss] synced — Labmoss will pick up the result shortly')\n";
 
     let mut colab = json!({ "name": format!("lf_{id}.ipynb"), "provenance": [] });
     let mut metadata = json!({
@@ -534,7 +534,7 @@ fn phase_note(run: &Run) -> &'static str {
 
 pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
     let drive = Drive::new(&st).await?;
-    let log = |s: &str| compute::append_log(&app, &st, &run.id, &format!("[labforge] {s}\n"));
+    let log = |s: &str| compute::append_log(&app, &st, &run.id, &format!("[labmoss] {s}\n"));
 
     let dir = compute::run_dir(&st, &run.id);
     let snap = dir.join("snapshot.zip");
@@ -544,7 +544,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         .map_err(|e| anyhow!("snapshot task failed: {e}"))??;
     log(&format!("snapshot: {files} files, {:.1} MB", bytes as f64 / 1_048_576.0));
 
-    log("uploading to Google Drive (MyDrive/LabForge)…");
+    log("uploading to Google Drive (MyDrive/Labmoss)…");
     let root = drive.find_or_create_root().await?;
     let folder = drive.create_folder(&run.id, &root).await?;
     drive.upload_file("snapshot.zip", &folder, "application/zip", &snap).await?;
@@ -595,7 +595,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
         if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
             tok.cancel();
         }
-        compute::append_log(&app, &st, &run.id, "[labforge] cancelled before the run started on Colab\n");
+        compute::append_log(&app, &st, &run.id, "[labmoss] cancelled before the run started on Colab\n");
         compute::update_run(&app, &st, &run.id, RunPatch {
             status: Some("cancelled".into()),
             note: Some("Cancelled before it started on Colab".into()),
@@ -606,7 +606,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     let folder = folder.ok_or_else(|| anyhow!("this Colab run has no Drive folder recorded; abandon it instead"))?;
     let drive = Drive::new(&st).await?;
     drive.upload_multipart("cancel.request", &folder, "text/plain", Vec::new()).await?;
-    compute::append_log(&app, &st, &run.id, "[labforge] cancel requested\n");
+    compute::append_log(&app, &st, &run.id, "[labmoss] cancel requested\n");
     patch_handle(&app, &st, &run.id, json!({ "cancelRequested": true }), RunPatch {
         note: Some(CANCEL_NOTE.into()),
         ..Default::default()
@@ -654,7 +654,7 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
                     if !failing {
                         failing = true;
                         let msg = format!("{e:#}");
-                        compute::append_log(&app, &st, &run_id, &format!("[labforge] Colab poll error: {msg}\n"));
+                        compute::append_log(&app, &st, &run_id, &format!("[labmoss] Colab poll error: {msg}\n"));
                         set_note(&app, &st, &run, &format!("Having trouble following the run on Google Drive ({msg}) — retrying"));
                         delay = POLL;
                     }
@@ -698,10 +698,10 @@ fn started(run: &Run) -> bool {
 async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool> {
     let Some(folder) = h_str(&run.handle, "folderId") else {
         if run.status == "submitting" {
-            // LabForge was closed while the launch was uploading; nothing will ever run.
+            // Labmoss was closed while the launch was uploading; nothing will ever run.
             compute::update_run(app, st, &run.id, RunPatch {
                 status: Some("lost".into()),
-                note: Some("LabForge closed before this run was uploaded to Google Drive — launch it again".into()),
+                note: Some("Labmoss closed before this run was uploaded to Google Drive — launch it again".into()),
                 ..Default::default()
             })?;
             return Ok(true);
@@ -720,7 +720,7 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
             }
         })?;
     if files.is_empty() {
-        // LabForge always uploads snapshot.zip etc.; an empty listing means the folder was trashed.
+        // Labmoss always uploads snapshot.zip etc.; an empty listing means the folder was trashed.
         bail!("the run folder in Google Drive is empty or was deleted — abandon the run if it is gone");
     }
     let h = &run.handle;
@@ -736,7 +736,7 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .and_then(|v| v.get("started_at").and_then(|t| t.as_f64()))
                 .map(|t| (t * 1000.0) as i64);
-            compute::append_log(app, st, &run.id, "[labforge] the run started on Colab\n");
+            compute::append_log(app, st, &run.id, "[labmoss] the run started on Colab\n");
             run = compute::update_run(app, st, &run.id, RunPatch {
                 status: Some("running".into()),
                 started_at: started_ms.or(Some(db::now_ms())),
@@ -798,7 +798,7 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> Result<bool>
         if age > WAIT_EXPIRE_MS {
             // If the notebook is ever run later, the runner refuses to start.
             let _ = drive.upload_multipart("cancel.request", &folder, "text/plain", Vec::new()).await;
-            compute::append_log(app, st, &run.id, "[labforge] the run was never started in Colab; giving up
+            compute::append_log(app, st, &run.id, "[labmoss] the run was never started in Colab; giving up
 ");
             compute::update_run(app, st, &run.id, RunPatch {
                 status: Some("lost".into()),

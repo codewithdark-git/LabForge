@@ -10,6 +10,7 @@ const META: Record<Busy, { label: string; tone: StatusTone }> = {
   running_tools: { label: "Working", tone: "live" },
   waiting_approval: { label: "Needs approval", tone: "warn" },
   waiting_run: { label: "Waiting for run", tone: "neutral" },
+  paused: { label: "Paused", tone: "neutral" },
   error: { label: "Error", tone: "bad" },
 };
 

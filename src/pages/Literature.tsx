@@ -1,8 +1,8 @@
-// Literature: arXiv search everywhere; inside a project also the project's saved papers (saved here or
-// by an agent's save_paper).
+// Literature: paper search (arXiv and OpenAlex) everywhere; inside a project also its saved papers, with
+// the open PDF in the project's literature/ folder when there is one.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Bookmark, BookmarkCheck, Check, Copy, FileText, MessageSquare, Search, Trash2, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, Check, Copy, Download, ExternalLink, FileText, MessageSquare, Search, Trash2, X } from "lucide-react";
 import { api, errText, type Paper, type SavedPaper } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
@@ -36,7 +36,15 @@ function fullDate(s: string) {
 }
 
 /** Display names for stored source values. */
-const SOURCE: Record<string, string> = { arxiv: "arXiv" };
+const SOURCE: Record<string, string> = {
+  arxiv: "arXiv", openalex: "OpenAlex", crossref: "Crossref", semanticscholar: "Semantic Scholar", doi: "DOI", web: "Web", local: "Local file",
+};
+
+/** The id people cite: "arXiv:1706.03762" or the DOI. Web pages have none. */
+function citeId(p: Paper): string | null {
+  if (p.doi) return p.doi;
+  return /arxiv\.org\//i.test(p.url) ? `arXiv:${p.id}` : null;
+}
 
 function authorsLine(a: string[]) {
   if (a.length <= 4) return a.join(", ");
@@ -141,12 +149,14 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(`arXiv:${p.id}`);
+      await navigator.clipboard.writeText(cite ?? p.url);
       setCopied(true);
       window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(false), 1400);
     } catch { /* clipboard unavailable */ }
   };
+  const cite = citeId(p);
+  const extra = [p.venue, p.citations ? `${p.citations.toLocaleString()} citation${p.citations === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
   const summary = p.summary.replace(/\s+/g, " ").trim();
   const authors = authorsLine(p.authors) || "Unknown authors";
   const title = p.title.replace(/\s+/g, " ");
@@ -166,7 +176,10 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
           </time>
         )}
       </div>
-      <div className="mt-0.5 truncate text-xs text-fg-muted" title={p.authors.join(", ")}>{authors}</div>
+      <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-xs">
+        <span className="truncate text-fg-muted" title={p.authors.join(", ")}>{authors}</span>
+        {extra && <span className="tabular min-w-0 shrink-0 max-w-[60%] truncate text-fg-subtle" title={extra}>· {extra}</span>}
+      </div>
       {summary && <Abstract text={summary} expanded={expanded} onOverflow={setLong} />}
       {(long || expanded) && (
         <button
@@ -180,18 +193,18 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
       )}
 
       <div className="-ml-2 mt-2 flex h-7 items-center gap-1">
-        <Tooltip content={copied ? "Copied" : "Copy arXiv id"} align="start">
+        <Tooltip content={copied ? "Copied" : cite ? "Copy id" : "Copy link"} align="start">
           <button
             type="button"
             onClick={copy}
-            aria-label={`Copy arXiv id ${p.id}`}
+            aria-label={cite ? `Copy id ${cite}` : "Copy link"}
             className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
           >
             {copied ? <Check aria-hidden className="size-3.5 text-good" /> : <Copy aria-hidden className="size-3.5" />}
-            <span className="tabular font-mono">arXiv:{p.id}</span>
+            <span className="tabular max-w-[18rem] truncate font-mono">{cite ?? "Copy link"}</span>
           </button>
         </Tooltip>
-        <span className="sr-only" role="status">{copied ? "arXiv id copied" : ""}</span>
+        <span className="sr-only" role="status">{copied ? "Copied" : ""}</span>
         <div className="flex-1" />
         {onSave && saved && (
           <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-muted" title="Already in this project's literature">
@@ -204,7 +217,7 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
             variant="ghost"
             loading={saving}
             onClick={async () => { setSaving(true); try { await onSave(); } finally { setSaving(false); } }}
-            title="Save to this project's literature, where agents can see it"
+            title="Save to this project's literature with its open PDF, where agents can read it"
             className={IN_ROW_HOVER}
           >
             {!saving && <Bookmark className="size-3.5" />} Save to project
@@ -220,9 +233,12 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
   );
 }
 
-function SavedRow({ p, onDelete }: { p: SavedPaper; onDelete: () => Promise<boolean> }) {
+function SavedRow({ p, onDelete, onGetPdf }: { p: SavedPaper; onDelete: () => Promise<boolean>; onGetPdf: () => Promise<string | null> }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [getting, setGetting] = useState(false);
+  const [noPdf, setNoPdf] = useState<string | null>(null);
+  const openFile = useApp((s) => s.openFile);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const remove = async () => {
     setBusy(true);
@@ -247,6 +263,28 @@ function SavedRow({ p, onDelete }: { p: SavedPaper; onDelete: () => Promise<bool
             {meta && <span className="tabular shrink-0 text-fg-subtle">· {meta}</span>}
           </div>
           {p.note && <p className="mt-1.5 text-[13px] leading-5 text-fg-muted">{p.note}</p>}
+          {p.pdfPath ? (
+            <Button size="sm" variant="ghost" onClick={() => openFile(p.pdfPath!)} title={p.pdfPath} className={cn("-ml-2 mt-1.5", IN_ROW_HOVER)}>
+              <FileText className="size-3.5" /> Open PDF
+            </Button>
+          ) : linked && !noPdf && (
+            <Button
+              size="sm"
+              variant="ghost"
+              loading={getting}
+              onClick={async () => { setGetting(true); try { setNoPdf(await onGetPdf()); } finally { setGetting(false); } }}
+              title="Save the open-access PDF into this project's literature folder"
+              className={cn("-ml-2 mt-1.5", IN_ROW_HOVER)}
+            >
+              {!getting && <Download className="size-3.5" />} Get PDF
+            </Button>
+          )}
+          {noPdf && (
+            <p role="status" className="mt-1.5 text-xs leading-5 text-fg-muted">
+              {noPdf} If you have access, put the PDF into the project's literature folder.{" "}
+              <button type="button" onClick={() => open(p.url)} className={cn("inline-flex items-center gap-1 rounded-md text-fg underline-offset-2 hover:underline", FOCUS_RING)}>Open the page <ExternalLink aria-hidden className="size-3" /></button>
+            </p>
+          )}
           {p.chatId && (
             <button
               type="button"
@@ -321,6 +359,7 @@ export default function Literature() {
   const [results, setResults] = useState<Paper[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
   const [lastQuery, setLastQuery] = useState("");
   const [recent, setRecent] = useState<string[]>(readRecent);
   const projectId = useApp((s) => (s.projectOpen ? s.projectId : null));
@@ -346,14 +385,22 @@ export default function Literature() {
   const savePaper = async (p: Paper) => {
     if (!projectId) return;
     try {
-      const year = p.published ? String(new Date(p.published).getFullYear()) : null;
+      // Saved at once; its PDF follows, so a slow publisher never holds the button.
       const s = await api.saveProjectPaper(projectId, {
-        title: p.title.replace(/\s+/g, " ").trim(), authors: p.authors, year, source: "arxiv", url: p.url,
+        title: p.title.replace(/\s+/g, " ").trim(), authors: p.authors, year: p.published.slice(0, 4) || null, source: p.source, url: p.url,
       });
       setSaved((list) => [s, ...(list ?? []).filter((x) => x.id !== s.id)]);
+      if (p.pdfUrl) void getPdf(s).catch(() => { /* "Get PDF" stays on the saved row */ });
     } catch (e) {
       setError(`Could not save the paper: ${errText(e)}`);
     }
+  };
+  /** Save the open PDF of a listed paper. Returns why there is none, or null. */
+  const getPdf = async (s: SavedPaper): Promise<string | null> => {
+    if (!projectId || !s.url) return null;
+    const r = await api.getPaper(projectId, s.url);
+    setSaved((l) => (l ?? []).map((x) => (x.id === s.id || x.id === r.paper.id ? r.paper : x)));
+    return r.noPdf ?? null;
   };
   const removePaper = async (id: string) => {
     try {
@@ -378,7 +425,8 @@ export default function Literature() {
       setTab("search");
       const r = await api.searchPapers(query, 20);
       if (my !== seq.current) return;
-      setResults(r);
+      setResults(r.papers);
+      setNotes(r.notes);
       setLastQuery(query);
       const next = [query, ...recent.filter((x) => x.toLowerCase() !== query.toLowerCase())].slice(0, 6);
       setRecent(next);
@@ -411,9 +459,9 @@ export default function Literature() {
               onChange={(e) => setQ(e.target.value)}
               leading={<Search />}
               wrapperClassName="flex-1"
-              placeholder="Search arXiv by keywords, title or id"
+              placeholder="Keywords, title, DOI, arXiv id or a link to a paper"
               autoFocus
-              aria-label="Search arXiv"
+              aria-label="Search papers"
               spellCheck={false}
             />
             <Button type="submit" variant="primary" loading={loading} disabled={!q.trim()}>Search</Button>
@@ -456,7 +504,7 @@ export default function Literature() {
       </div>
 
       <div className="sr-only" role="status" aria-live="polite">
-        {loading ? "Searching arXiv…" : results && !showSaved ? `${results.length} result${results.length === 1 ? "" : "s"} for ${lastQuery}` : ""}
+        {loading ? "Searching papers…" : results && !showSaved ? `${results.length} result${results.length === 1 ? "" : "s"} for ${lastQuery}` : ""}
       </div>
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
         <div
@@ -474,7 +522,7 @@ export default function Literature() {
                 </EmptyState>
               )}
               {saved && saved.length > 0 && (
-                <List>{saved.map((p) => <SavedRow key={p.id} p={p} onDelete={() => removePaper(p.id)} />)}</List>
+                <List>{saved.map((p) => <SavedRow key={p.id} p={p} onDelete={() => removePaper(p.id)} onGetPdf={() => getPdf(p).catch((e) => `Could not get the PDF: ${errText(e).replace(/\.$/, "")}.`)} />)}</List>
               )}
             </div>
           ) : (
@@ -483,12 +531,12 @@ export default function Literature() {
               {loading && !results && <RowSkeleton />}
               {!loading && !results && !error && (
                 <EmptyState title="Find related work">
-                  Search by keywords, a title or an arXiv id.
+                  Searches arXiv and OpenAlex, which covers every field and publisher.
                 </EmptyState>
               )}
               {results && results.length === 0 && !loading && (
                 <EmptyState title={`No papers match “${lastQuery}”`}>
-                  Try broader keywords, or search an exact arXiv id.
+                  Try broader keywords, or paste a DOI or a link to the paper.
                 </EmptyState>
               )}
               {results && results.length > 0 && (
@@ -497,6 +545,7 @@ export default function Literature() {
                     <span className="tabular">{results.length}</span> result{results.length === 1 ? "" : "s"} for “{lastQuery}”
                     {loading && <span> · Updating…</span>}
                   </div>
+                  {notes.map((n) => <p key={n} className="text-xs text-warn">Some results may be missing. {n}</p>)}
                   <div className={cn("transition-opacity duration-150", loading && "opacity-60")}>
                     <List>
                       {results.map((p) => (

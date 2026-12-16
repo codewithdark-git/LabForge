@@ -288,6 +288,11 @@ pub fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<V
 }
 
 #[tauri::command]
+pub async fn move_run(app: AppHandle, state: State<'_, SharedState>, id: String, accelerator: Option<String>) -> CmdResult<Run> {
+    compute::move_run(app, state.inner().clone(), &id, accelerator).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub async fn cancel_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
     compute::cancel_run(app, state.inner().clone(), &id).await.map_err(|e| format!("{e:#}"))
 }

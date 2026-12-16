@@ -1,7 +1,8 @@
 //! local compute backend. See compute/mod.rs for the backend contract.
 //!
-//! The command runs through `cmd.exe /d /s /c "<command>"` in the project folder,
-//! so `&&`, pipes and quoting behave like a terminal. stdout and stderr are read
+//! The command runs in the project folder through `shell` (cmd.exe or PowerShell, the same
+//! Python and environment as the agent's own commands). Runs that may use the GPU start one
+//! at a time; later ones wait as "queued". stdout and stderr are read
 //! concurrently and appended to the run log in ~200 ms batches (whole lines, so
 //! `::lf::` metric lines are never split). Receipts in the run dir follow the
 //! runner protocol: `started`, then `exit.json` written atomically.
@@ -23,7 +24,7 @@ use crate::compute::{self, resources, Run, RunPatch};
 use crate::db::{self, Project};
 use crate::proc;
 use crate::state::SharedState;
-use crate::system;
+use crate::shell;
 
 /// Runs whose cancel was requested by the user (consumed by the waiter).
 static CANCEL_REQUESTED: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -54,18 +55,163 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             let _ = std::fs::remove_file(dir.join("snapshot.zip"));
-            compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e:#}\n"));
+            compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e:#}\n"));
         }
-        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labforge] code snapshot skipped: {e}\n")),
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e}\n")),
     }
 
-    let mut cmd = shell_command(&run.command);
+    let Some(ahead) = gpu_run_ahead(&st, &run) else {
+        return start(app, st, run, project).await;
+    };
+    // The GPU is taken: wait for it without holding up the caller.
+    let note = |id: &str| format!("Waiting for the GPU: {id} is using it");
+    compute::append_log(&app, &st, &run.id, &format!("[labmoss] {} (one GPU run at a time on this PC)\n", note(&ahead)));
+    compute::update_run(&app, &st, &run.id, RunPatch { status: Some("queued".into()), note: Some(note(&ahead)), ..Default::default() })?;
+    let token = compute::watcher_token(&st, &run.id);
+    tauri::async_runtime::spawn(async move {
+        let mut shown = ahead;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = token.cancelled() => return,
+            }
+            // Cancelled, deleted or quitting while it waited.
+            if crate::lifecycle::quitting() || !compute::get_run(&st, &run.id).is_ok_and(|r| !r.is_terminal()) {
+                CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+                st.run_watchers.lock().unwrap().remove(&run.id);
+                return;
+            }
+            match gpu_run_ahead(&st, &run) {
+                Some(id) if id == shown => {}
+                Some(id) => {
+                    let _ = compute::update_run(&app, &st, &run.id, RunPatch { note: Some(note(&id)), ..Default::default() });
+                    shown = id;
+                }
+                None => break,
+            }
+        }
+        let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+            note: Some(compute::run_label(&run).unwrap_or_default()),
+            ..Default::default()
+        });
+        if let Err(e) = start(app.clone(), st.clone(), run.clone(), project).await {
+            compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] launch failed: {e:#}\n"));
+            let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+                status: Some("failed".into()),
+                note: Some(format!("launch failed: {e}")),
+                ..Default::default()
+            });
+        }
+    });
+    Ok(())
+}
+
+/// The earlier local run that has the GPU, if `run` needs it too. Background commands do not
+/// count (a server left running would block every run), nor does a PC without an NVIDIA GPU.
+fn gpu_run_ahead(st: &SharedState, run: &Run) -> Option<String> {
+    if !run.gpu || !compute::telemetry::has_gpu() {
+        return None;
+    }
+    let active = compute::list_active_runs(st).unwrap_or_default();
+    first_ahead(&active, run).map(|r| compute::run_label(r).unwrap_or_else(|| r.id.clone()))
+}
+
+fn first_ahead<'a>(active: &'a [Run], run: &Run) -> Option<&'a Run> {
+    active
+        .iter()
+        .filter(|r| {
+            r.backend == "local"
+                && r.gpu
+                && r.id != run.id
+                && r.handle.get("background").and_then(|b| b.as_bool()) != Some(true)
+                && (r.created_at, &r.id) < (run.created_at, &run.id)
+        })
+        .min_by_key(|r| (r.created_at, r.id.clone()))
+}
+
+const CHECK_PY: &str = include_str!("../../assets/lf_check.py");
+
+/// Problems worth knowing before a local run starts (missing packages, a CPU-only PyTorch,
+/// little free GPU memory or disk). Only reported: the run starts anyway.
+async fn preflight(st: &SharedState, run: &Run, cwd: &Path, dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let (s, c) = (st.clone(), cwd.to_path_buf());
+    let py = tokio::task::spawn_blocking(move || shell::project_python(&s, &c)).await.ok().flatten();
+    let script = python_script(&run.command);
+    match py {
+        None if run.command.contains("python") => out.push("no Python was found on this PC; set one in Settings".to_string()),
+        Some(py) => {
+            let check = dir.join("lf_check.py");
+            if std::fs::write(&check, CHECK_PY).is_ok() {
+                let mut c = proc::command(&py);
+                c.arg(&check)
+                    .arg(script.unwrap_or_default())
+                    .args([if run.gpu { "1" } else { "0" }, if compute::telemetry::has_gpu() { "1" } else { "0" }])
+                    .current_dir(cwd)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONDONTWRITEBYTECODE", "1")
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(Ok(o)) = tokio::time::timeout(Duration::from_secs(15), c.output()).await {
+                    out.extend(String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+                }
+                let _ = std::fs::remove_file(&check);
+            }
+        }
+        None => {}
+    }
+    if run.gpu {
+        if let Some((free, total)) = compute::telemetry::gpu_free_mb() {
+            if total > 0.0 && free < total * 0.5 {
+                out.push(format!("only {:.1} of {:.1} GB GPU memory is free; another program is using the GPU", free / 1024.0, total / 1024.0));
+            }
+        }
+    }
+    if let Some(free) = free_disk(cwd).filter(|f| *f < 5 * 1024 * 1024 * 1024) {
+        out.push(format!("only {:.1} GB free on the project's disk", free as f64 / 1_073_741_824.0));
+    }
+    out
+}
+
+/// The script of a plain `python [flags] script.py …` command. None when other commands run
+/// before it (they may install what it needs).
+fn python_script(command: &str) -> Option<String> {
+    let c = command.trim();
+    if c.contains(['&', '|', ';', '\n', '"', '\'']) {
+        return None;
+    }
+    let mut words = c.split_whitespace();
+    let prog = words.next()?.to_ascii_lowercase();
+    if !matches!(prog.trim_end_matches(".exe"), "python" | "python3" | "py") {
+        return None;
+    }
+    words.find(|w| !w.starts_with('-')).filter(|w| w.ends_with(".py")).map(str::to_string)
+}
+
+/// Free bytes on the disk that holds `path`.
+pub fn free_disk(path: &Path) -> Option<u64> {
+    let p = path.to_string_lossy().trim_start_matches(r"\\?\").to_ascii_lowercase();
+    sysinfo::Disks::new_with_refreshed_list()
+        .iter()
+        .filter(|d| p.starts_with(&d.mount_point().to_string_lossy().to_ascii_lowercase()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+}
+
+/// Start the process and hand it to the supervisor.
+async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
+    let cwd = PathBuf::from(&project.path);
+    let dir = compute::run_dir(&st, &run.id);
+    for w in preflight(&st, &run, &cwd, &dir).await {
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] check: {w}\n"));
+    }
+    let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
+    let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
+    shell::set_env(&mut cmd, &st, &cwd).await;
+    cmd.envs(shell::account_env(&st));
     cmd.current_dir(&cwd)
         .env("LF_RUN_ID", &run.id)
         .env("LF_OUT", &dir)
-        .env("PYTHONUNBUFFERED", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -73,25 +219,29 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     if !run.gpu {
         cmd.env("CUDA_VISIBLE_DEVICES", "-1");
     }
-    if let Some(path) = path_with_python(&st) {
-        cmd.env("PATH", path);
-    }
 
     compute::append_log(
         &app,
         &st,
         &run.id,
         &format!(
-            "[labforge] run {} starting: {}\n[labforge] cwd: {}{}\n",
+            "[labmoss] run {} starting: {}\n[labmoss] shell: {}, folder: {}{}\n",
             run.id,
             run.command,
+            plan.shell.label(),
             cwd.display(),
             if run.gpu { "" } else { "  (GPU hidden: CUDA_VISIBLE_DEVICES=-1)" }
         ),
     );
 
-    let mut child = cmd.spawn().context("could not start cmd.exe for this run")?;
+    // Stopped, given up on or deleted during the snapshot or the checks: start nothing.
+    if !compute::is_live(&st, &run.id) {
+        CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        return Ok(());
+    }
+    let mut child = cmd.spawn().with_context(|| format!("could not start {} for this run", plan.shell.label()))?;
     let pid = child.id().unwrap_or(0);
+    proc::tie_to_app(Some(pid));
     let started_at = db::now_ms();
     let token = compute::watcher_token(&st, &run.id);
     // The process is live from here on: problems below are logged, never returned,
@@ -100,15 +250,23 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         &dir.join("started"),
         &serde_json::json!({ "started_at": started_at as f64 / 1000.0, "run_id": run.id, "pid": pid }).to_string(),
     ) {
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] could not write the started receipt: {e:#}\n"));
     }
-    if let Err(e) = compute::update_run(&app, &st, &run.id, RunPatch {
+    match compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("running".into()),
-        handle: Some(serde_json::json!({ "pid": pid })),
+        handle: Some({
+            let mut h = run.handle.clone();
+            h["pid"] = serde_json::json!(pid);
+            h
+        }),
         started_at: Some(started_at),
         ..Default::default()
     }) {
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n"));
+        // Stopped in the instant between the check and the start: the supervisor ends the tree.
+        Ok(r) if r.is_terminal() => token.cancel(),
+        Ok(_) => {}
+        Err(_) if compute::get_run(&st, &run.id).is_err() => token.cancel(),
+        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] could not record the run as running: {e:#}\n")),
     }
 
     // Readers → batcher → append_log.
@@ -179,30 +337,30 @@ pub fn adopt_background(
     let token = compute::watcher_token(st, &run.id);
     let dir = compute::run_dir(st, &run.id);
     let mut header = format!(
-        "[labforge] background command from chat {chat_id} (moved out of run_shell after its timeout): {command}\n[labforge] cwd: {}\n",
+        "[labmoss] background command from chat {chat_id} (moved out of run_shell after its timeout): {command}\n[labmoss] cwd: {}\n",
         project.path
     );
     if !output_so_far.is_empty() {
-        header.push_str("[labforge] --- output before it moved to the background ---\n");
+        header.push_str("[labmoss] --- output before it moved to the background ---\n");
         header.push_str(output_so_far);
         if !output_so_far.ends_with('\n') {
             header.push('\n');
         }
-        header.push_str("[labforge] --- background output ---\n");
+        header.push_str("[labmoss] --- background output ---\n");
     }
     compute::append_log(app, st, &run.id, &header);
     if let Err(e) = write_atomic(
         &dir.join("started"),
         &serde_json::json!({ "started_at": started_at as f64 / 1000.0, "run_id": run.id, "pid": pid }).to_string(),
     ) {
-        compute::append_log(app, st, &run.id, &format!("[labforge] could not write the started receipt: {e:#}\n"));
+        compute::append_log(app, st, &run.id, &format!("[labmoss] could not write the started receipt: {e:#}\n"));
     }
     if let Err(e) = compute::update_run(app, st, &run.id, RunPatch {
         status: Some("running".into()),
         started_at: Some(started_at),
         ..Default::default()
     }) {
-        compute::append_log(app, st, &run.id, &format!("[labforge] could not record the run as running: {e:#}\n"));
+        compute::append_log(app, st, &run.id, &format!("[labmoss] could not record the run as running: {e:#}\n"));
     }
     supervise(app.clone(), st.clone(), run.id.clone(), child, pid, token, rx, readers);
     Ok(compute::get_run(st, &run.id).unwrap_or(run))
@@ -272,18 +430,20 @@ fn supervise(
             "cancelled": cancelled,
         });
         if let Err(e) = write_atomic(&dir.join("exit.json"), &receipt.to_string()) {
-            compute::append_log(&app, &st, &run_id, &format!("[labforge] could not write exit.json: {e:#}\n"));
+            compute::append_log(&app, &st, &run_id, &format!("[labmoss] could not write exit.json: {e:#}\n"));
         }
         let msg = if cancelled {
-            format!("\n[labforge] cancelled (exit code {code})\n")
+            format!("\n[labmoss] cancelled (exit code {code})\n")
         } else {
-            format!("\n[labforge] exited with code {code}\n")
+            format!("\n[labmoss] exited with code {code}\n")
         };
         compute::append_log(&app, &st, &run_id, &msg);
+        // Given up on or stopped by other means first: that status stays.
+        let ended = compute::get_run(&st, &run_id).is_ok_and(|r| r.is_terminal());
         let _ = compute::update_run(&app, &st, &run_id, RunPatch {
-            status: Some(final_status(code, cancelled).into()),
+            status: (!ended).then(|| final_status(code, cancelled).into()),
             exit_code: Some(code),
-            ended_at: Some(ended_at),
+            ended_at: (!ended).then_some(ended_at),
             ..Default::default()
         });
         st.run_watchers.lock().unwrap().remove(&run_id);
@@ -405,7 +565,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     if has_waiter {
         CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
     }
-    compute::append_log(&app, &st, &run.id, "\n[labforge] cancel requested; stopping the process tree\n");
+    compute::append_log(&app, &st, &run.id, "\n[labmoss] cancel requested; stopping the process tree\n");
     if let Some(pid) = pid {
         // Only kill a pid we are still waiting on: after a restart the pid may be reused.
         if has_waiter {
@@ -414,7 +574,8 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     }
     compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("cancelled".into()),
-        note: Some(run.note.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "cancelled by user".into())),
+        // The name stays in the handle; the note says why it ended, not what it was waiting for.
+        note: Some("cancelled by user".into()),
         ..Default::default()
     })?;
     Ok(())
@@ -444,13 +605,89 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
             });
         }
         None => {
-            compute::append_log(&app, &st, &run.id, "\n[labforge] LabForge was closed while this run was active\n");
+            let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).unwrap_or(0);
+            if let Some(start) = run.started_at.filter(|s| still_alive(pid, *s)) {
+                follow_leftover(app, st, run, pid, start);
+                return;
+            }
+            compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] {STOPPED_BY_CLOSE}\n"));
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
-                status: Some("lost".into()),
-                note: Some("LabForge was closed while this run was active".into()),
+                status: Some("cancelled".into()),
+                note: Some(STOPPED_BY_CLOSE.into()),
                 ..Default::default()
             });
         }
+    }
+}
+
+const STOPPED_BY_CLOSE: &str = "Stopped because Labmoss or the PC was closed while this run was active";
+
+/// Whether `pid` is the process this run started: alive, and created when the run was
+/// (a reused pid has another creation time).
+fn still_alive(pid: u32, started_at_ms: i64) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pid == 0 {
+        return false;
+    }
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[target]), true, ProcessRefreshKind::new());
+    sys.process(target).map(|p| same_start(p.start_time(), started_at_ms)).unwrap_or(false)
+}
+
+fn same_start(process_start_s: u64, started_at_ms: i64) -> bool {
+    (process_start_s as i64 - started_at_ms / 1000).abs() <= 5
+}
+
+/// A process of an earlier Labmoss session that is still running (it was started before
+/// Labmoss tied runs to itself). Its output is gone, so it is only watched: it can be
+/// stopped from the app, and it ends as "lost" because its result is unknown.
+fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_at: i64) {
+    let token = compute::watcher_token(&st, &run.id);
+    compute::append_log(&app, &st, &run.id, "\n[labmoss] still running from before Labmoss was reopened; its output is no longer captured\n");
+    let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+        note: Some("Still running from before Labmoss was reopened. Its output is no longer captured; you can stop it.".into()),
+        ..Default::default()
+    });
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = token.cancelled() => {
+                    let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
+                    return;
+                }
+            }
+            if !tokio::task::spawn_blocking(move || still_alive(pid, started_at)).await.unwrap_or(false) {
+                break;
+            }
+        }
+        CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        st.run_watchers.lock().unwrap().remove(&run.id);
+        // A user cancel has already recorded the run as cancelled.
+        if compute::get_run(&st, &run.id).map(|r| !r.is_terminal()).unwrap_or(false) {
+            let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+                status: Some("lost".into()),
+                note: Some("Ended after Labmoss was reopened; its result was not captured".into()),
+                ..Default::default()
+            });
+        }
+    });
+}
+
+/// Stop a run because the app is quitting (blocking).
+pub fn stop_for_quit(app: &AppHandle, st: &SharedState, run: &Run) {
+    CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
+    compute::append_log(app, st, &run.id, "\n[labmoss] stopped: Labmoss was closed\n");
+    let _ = compute::update_run(app, st, &run.id, RunPatch {
+        status: Some("cancelled".into()),
+        note: Some("Stopped because you closed Labmoss".into()),
+        ..Default::default()
+    });
+    let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).filter(|p| *p != 0);
+    let watched = st.run_watchers.lock().unwrap().contains_key(&run.id);
+    if let Some(pid) = pid.filter(|_| watched) {
+        proc::kill_tree(pid);
     }
 }
 
@@ -464,31 +701,6 @@ fn final_status(code: i64, cancelled: bool) -> &'static str {
     } else {
         "failed"
     }
-}
-
-#[cfg(windows)]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let comspec = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"));
-    let mut c = proc::command(comspec);
-    // /s: cmd strips the outer quotes and runs the rest verbatim.
-    c.raw_arg(format!("/d /s /c \"{command}\""));
-    c
-}
-
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let mut c = proc::command("sh");
-    c.arg("-c").arg(command);
-    c
-}
-
-/// PATH with the configured interpreter's folder (and its Scripts) in front.
-fn path_with_python(st: &SharedState) -> Option<std::ffi::OsString> {
-    let py = system::python_setting(st)?;
-    let dir = py.parent()?.to_path_buf();
-    let mut dirs = vec![dir.clone(), dir.join("Scripts")];
-    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    std::env::join_paths(dirs).ok()
 }
 
 /// Write a file atomically (tmp + rename).
@@ -610,6 +822,55 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_runs_wait_their_turn() {
+        let run = |id: &str, t: i64, backend: &str, gpu: bool, handle: serde_json::Value| Run {
+            id: id.into(),
+            project_id: "p".into(),
+            chat_id: None,
+            backend: backend.into(),
+            command: "python a.py".into(),
+            status: "running".into(),
+            exit_code: None,
+            external_url: None,
+            handle,
+            metrics: Default::default(),
+            note: None,
+            gpu,
+            created_at: t,
+            started_at: None,
+            ended_at: None,
+        };
+        let none = serde_json::json!({});
+        let active = vec![
+            run("run_bg", 1, "local", true, serde_json::json!({"background": true})),
+            run("run_cpu", 2, "local", false, none.clone()),
+            run("run_kaggle", 3, "kaggle", true, none.clone()),
+            run("run_b", 5, "local", true, none.clone()),
+            run("run_a", 4, "local", true, none.clone()),
+            run("run_me", 6, "local", true, none.clone()),
+            run("run_later", 7, "local", true, none),
+        ];
+        assert_eq!(first_ahead(&active, &active[5]).unwrap().id, "run_a");
+        assert!(first_ahead(&active, &active[4]).is_none(), "the first one starts");
+    }
+
+    #[test]
+    fn script_of_a_plain_python_command() {
+        assert_eq!(python_script("python -u src/train.py --lr 1").as_deref(), Some("src/train.py"));
+        assert_eq!(python_script("python -m pip install x"), None);
+        assert_eq!(python_script("pip install x && python a.py"), None);
+        assert!(free_disk(&std::env::temp_dir()).unwrap() > 0);
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_the_run() {
+        assert!(same_start(1_700_000_000, 1_700_000_002_500));
+        assert!(!same_start(1_700_000_100, 1_700_000_002_500));
+        assert!(!still_alive(0, 0));
+        assert!(!still_alive(std::process::id(), 1_000), "alive, but not started then");
+    }
 
     #[test]
     fn utf8_split_is_kept() {

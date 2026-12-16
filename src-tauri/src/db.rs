@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS lessons(
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
+CREATE TABLE IF NOT EXISTS datasets(
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, key TEXT NOT NULL, source TEXT NOT NULL,
+  path TEXT, bytes INTEGER DEFAULT 0, files INTEGER DEFAULT 0, license TEXT, chat_id TEXT, created_at INTEGER,
+  PRIMARY KEY(project_id, key));
 CREATE TABLE IF NOT EXISTS papers(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   key TEXT NOT NULL, title TEXT NOT NULL, authors_json TEXT DEFAULT '[]', year TEXT, source TEXT, url TEXT,
@@ -71,6 +75,7 @@ CREATE TABLE IF NOT EXISTS papers(
 
 /// Additive column migrations. Each is attempted once per start; "duplicate column" is expected.
 const COLUMN_MIGRATIONS: &[&str] = &[
+    "ALTER TABLE papers ADD COLUMN pdf_path TEXT",
     "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
     "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
@@ -172,7 +177,7 @@ pub struct ProjectSettings {
     pub instructions: String,
     /// Effort for new chats: "low" | "medium" | "high" | "xhigh" | "ultra". None = "medium".
     pub default_effort: Option<String>,
-    /// Hugging Face repo (owner/name) runs are pushed to. None = `<user>/labforge-<project>`.
+    /// Hugging Face repo (owner/name) runs are pushed to. None = `<user>/labmoss-<project>`.
     pub hf_repo: Option<String>,
     /// Push every successful run (code, metrics, log, outputs) to the Hub when it ends.
     pub hf_auto_push: bool,
@@ -369,7 +374,7 @@ pub enum Part {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,

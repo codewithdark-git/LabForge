@@ -1,19 +1,25 @@
-# LabForge
+<img src="public/logo.svg" width="72" alt="Labmoss logo">
 
-**A research lab on your desktop.** LabForge is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
+# Labmoss
 
-![LabForge: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
+**A research lab on your desktop.** Labmoss is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
 
-**[Download LabForge →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
+![Labmoss: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
 
-## Why LabForge
+**[Download Labmoss →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
+
+*Labmoss was called LabForge until version 0.5.0. Installing it replaces LabForge and keeps your projects, chats and keys.*
+
+## Why Labmoss
 
 - **Your projects stay folders on your disk.** Every run starts from a snapshot of the folder, so your files are never changed behind your back.
 - **Free compute.** Run on this PC, or on Kaggle's free GPUs (about 30 GPU hours a week) with your own Kaggle account.
-- **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers.
+- **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers. When it fails, it explains why in plain words and what it will try next.
+- **Nothing runs behind your back.** Closing the app ends its work on this PC (it asks first), and opening it again never starts anything by itself.
+- **It finds its own data.** The agent searches Kaggle, Hugging Face and the web for datasets, checks size and licence, and downloads them once for all projects.
 - **You choose how much the agent may do.** Plan only reads and proposes a plan, Manual asks before every change, Auto asks only for shell commands, GPU runs and runs after it edited files, and YOLO never asks. The **AutoResearch** switch lets it run a whole experiment loop on its own within a run budget.
 - **Kaggle projects stay on Kaggle.** When a project's environment is Kaggle, the agent has no local shell at all: every command runs in a Kaggle notebook.
-- **Research that compounds.** Every experiment is archived with its metric; LabForge (not the model) decides keep or discard, and the agent learns from past wins and failures.
+- **Research that compounds.** Every experiment is archived with its metric; Labmoss (not the model) decides keep or discard, and the agent learns from past wins and failures.
 - **Open models.** The built-in agent works with NVIDIA NIM, OpenRouter, Groq, Ollama, LM Studio or any OpenAI-compatible endpoint.
 
 ## Screenshots
@@ -29,7 +35,7 @@
 
 ### One project at a time
 - The home screen lists your projects and asks what to work on. Opening a project turns the sidebar into that project: Runs, Research, Literature, Skills, Settings and its chats, with search.
-- **Files, Terminal and Tasks** open in one resizable right panel: a file tree and viewer (code, Markdown, CSV, images, PDFs), a PowerShell terminal in the project folder, and the active runs with the chat's plan and sub-agents.
+- **Files, Terminal and Tasks** open in one resizable right panel: a file tree and viewer (code, Markdown, CSV, notebooks with their outputs, images, PDFs) that follows the agent's edits live, a PowerShell terminal in the project folder, and the active runs with the chat's plan and sub-agents.
 - Light and dark themes, keyboard shortcuts throughout, and short, quiet motion.
 
 ### Dashboard
@@ -51,7 +57,8 @@
 - Each step shows in plain language with its duration, plus the agent's live plan and any sub-agent's progress.
 
 ### Literature
-- Search arXiv from any page. Inside a project, **Save to project** keeps a paper, and agents can save papers too with `save_paper`. Every chat of the project sees the saved list.
+- Search arXiv and OpenAlex from any page. The agent can fetch a paper's open PDF into the project and read it.
+- Inside a project, **Save to project** keeps a paper, and agents can save papers too with `save_paper`. Every chat of the project sees the saved list.
 
 ### Research and AutoResearch
 - Set a goal (metric, direction, target); AutoResearch establishes a baseline, then proposes, runs and records one change at a time until it reaches the target or uses its run budget.
@@ -60,7 +67,8 @@
 
 ### Skills and sub-agents
 - Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own or install one from GitHub, globally or per project.
-- The agent can hand a self-contained task to a read-only sub-agent (researcher, explorer, reviewer, or your own) and gets back only the summary.
+- Type **/** in the message box to pick a skill or an agent.
+- The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
 
 ### Hugging Face
 - Connect a token to search Hub models, datasets and papers, and push each run (code snapshot, run card, metrics, log, checkpoints) to a repo, by hand or automatically when a run succeeds.
@@ -68,7 +76,8 @@
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
-- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue.
+- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or this PC.
+- Failed runs show what went wrong, the line of the log that says so, and what to do.
 
 ### Settings
 - **Global settings** for appearance, notifications, model providers, your Kaggle account and Hugging Face.
@@ -95,7 +104,8 @@ To use Kaggle, install the CLI (`pip install kaggle`) and paste your API token i
 - small and large Kaggle runs, including the code-dataset path for projects over Kaggle's 1 MB notebook limit, plus queue timing;
 - stopping a Kaggle run;
 - file uploads, the viewer and the project map;
-- saved papers;
+- papers from several sources, datasets and failure recovery;
+- sub-agents, and runs waiting for their turn on Kaggle;
 - real agent turns: Plan mode, reading a PDF and `save_paper`;
 - with `--hf-repo <you/repo>`, a Hub push.
 
@@ -103,8 +113,8 @@ Start the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-por
 
 ## Support
 
-LabForge is free and has no ads. If it helps your research, use **Support us** in the app, or star the repository.
+Labmoss is free and has no ads. If it helps your research, use **Support us** in the app, or star the repository.
 
 ## License
 
-[MIT](LICENSE). LabForge is a clean-room rebuild inspired by [alphaXiv/OpenResearch](https://github.com/alphaXiv/OpenResearch) (MIT).
+[MIT](LICENSE). Labmoss is a clean-room rebuild inspired by [alphaXiv/OpenResearch](https://github.com/alphaXiv/OpenResearch) (MIT).

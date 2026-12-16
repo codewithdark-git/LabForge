@@ -1,4 +1,4 @@
-// Desktop notifications, only while the LabForge window is not focused:
+// Desktop notifications, only while the Labmoss window is not focused:
 //  - a background (notice) turn finished with a real report (not NOTHING_NEW),
 //  - a chat has been waiting for an approval for 6 s,
 //  - a run failed.
@@ -102,7 +102,7 @@ export function startNotifications(): () => void {
     try {
       const msgs = await api.getMessages(d.chatId);
       const report = noticeReport(msgs);
-      if (report) await notify(`LabForge · ${await chatTitle(d.chatId)}`, plainSnippet(report));
+      if (report) await notify(`Labmoss · ${await chatTitle(d.chatId)}`, plainSnippet(report));
     } catch { /* best effort */ }
   }));
 
@@ -124,7 +124,7 @@ export function startNotifications(): () => void {
           if (p && p.type === "tool") what = p.name;
         }
       } catch { /* keep generic wording */ }
-      await notify(`LabForge · ${await chatTitle(s.chatId)}`, `The agent is waiting for your approval to run ${what}.`);
+      await notify(`Labmoss · ${await chatTitle(s.chatId)}`, `The agent is waiting for your approval to run ${what}.`);
     }, APPROVAL_GRACE_MS));
   }));
 
@@ -134,7 +134,7 @@ export function startNotifications(): () => void {
     const what = runLabel(r) || r.command;
     const exit = r.exitCode != null ? ` (exit ${r.exitCode})` : "";
     const where = r.backend === "kaggle" ? "Kaggle" : r.backend === "local" ? "this PC" : r.backend;
-    await notify("LabForge · Run failed", plainSnippet(`${what} on ${where}${exit}`));
+    await notify("Labmoss · Run failed", plainSnippet(`${what} on ${where}${exit}`));
   }));
 
   return () => {

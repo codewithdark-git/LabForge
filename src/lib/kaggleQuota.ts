@@ -4,7 +4,7 @@ import type { KaggleQuota } from "./api";
 /** Where the quota came from. Only problems get colour, so "Estimated" stays neutral. */
 export const QUOTA_SOURCE: Record<KaggleQuota["source"], { label: string; tone: "good" | "warn" | "neutral"; hint: string }> = {
   cli: { label: "Live", tone: "good", hint: "Read live from your Kaggle account." },
-  estimate: { label: "Estimated", tone: "neutral", hint: "Estimated from the Kaggle runs LabForge launched this week." },
+  estimate: { label: "Estimated", tone: "neutral", hint: "Estimated from the Kaggle runs Labmoss launched this week." },
   unavailable: { label: "Not reported", tone: "neutral", hint: "Kaggle did not report a quota." },
 };
 

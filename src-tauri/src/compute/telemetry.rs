@@ -74,6 +74,20 @@ static SMI: OnceCell<Option<PathBuf>> = OnceCell::new();
 static FAST_MODE: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// This PC has an NVIDIA GPU that answered nvidia-smi.
+pub fn has_gpu() -> bool {
+    GPU.lock().unwrap().nvidia
+}
+
+/// Free and total GPU memory in MB from the last sample, for the GPU with the most free.
+pub fn gpu_free_mb() -> Option<(f64, f64)> {
+    let g = GPU.lock().unwrap();
+    g.gpus
+        .iter()
+        .filter_map(|s| Some((s.mem_total_mb? - s.mem_used_mb?, s.mem_total_mb?)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 #[tauri::command]
 pub async fn get_compute_status(state: State<'_, SharedState>) -> CmdResult<ComputeStatus> {
     let st = state.inner().clone();
@@ -276,6 +290,7 @@ async fn run_smi_child(smi: &PathBuf, n: usize) -> bool {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else { return false };
+    proc::tie_to_app(child.id());
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         return false;

@@ -5,6 +5,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
 import { Button, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle } from "../ui";
+import DataSettings, { WebSearchSettings } from "./DataSettings";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
@@ -33,7 +34,7 @@ function NotificationsRow({ initial }: { initial: boolean }) {
     setMsg(null);
     try {
       await api.setSetting("ui.notifications", v);
-      if (v && !(await permit())) setMsg("Windows has notifications for LabForge turned off. Allow them in Settings → System → Notifications.");
+      if (v && !(await permit())) setMsg("Windows has notifications for Labmoss turned off. Allow them in Settings → System → Notifications.");
     } catch (e) {
       setOn(!v);
       setError(`Could not save the notification setting: ${errText(e)}`);
@@ -46,10 +47,10 @@ function NotificationsRow({ initial }: { initial: boolean }) {
     setMsg(null);
     try {
       if (!(await permit())) {
-        setMsg("Windows has notifications for LabForge turned off. Allow them in Settings → System → Notifications, then try again.");
+        setMsg("Windows has notifications for Labmoss turned off. Allow them in Settings → System → Notifications, then try again.");
         return;
       }
-      sendNotification({ title: "LabForge", body: "Notifications work. You will see one when a run report arrives while LabForge is in the background." });
+      sendNotification({ title: "Labmoss", body: "Notifications work. You will see one when a run report arrives while Labmoss is in the background." });
       setMsg("Sent. If nothing appeared, check Do not disturb in Windows.");
     } catch (e) {
       setError(`Could not send a test notification: ${errText(e)}`);
@@ -61,7 +62,7 @@ function NotificationsRow({ initial }: { initial: boolean }) {
   return (
     <SettingRow
       label="Desktop notifications"
-      description="When LabForge is in the background: a run report arrives, an agent needs approval, or a run fails."
+      description="When Labmoss is in the background: a run report arrives, an agent needs approval, or a run fails."
       below={(msg || error) && (
         <>
           {msg && <p className="animate-lf-fade text-xs text-fg-muted">{msg}</p>}
@@ -135,7 +136,7 @@ export default function GeneralSettings() {
       await api.setSetting("python.path", v || null);
       setPyPath(v);
       setPySaved(v);
-      setPyMsg(v ? "Saved. Checking this PC again with this interpreter." : "Cleared. LabForge will auto-detect Python.");
+      setPyMsg(v ? "Saved. Checking this PC again with this interpreter." : "Cleared. Labmoss will auto-detect Python.");
       systemReportCache.clear();
       setCheckKey((k) => k + 1);
     } catch (e) {
@@ -246,6 +247,9 @@ export default function GeneralSettings() {
         </div>
       </SettingGroup>
 
+      <DataSettings settings={settings} />
+      <WebSearchSettings />
+
       <SettingGroup title="Setup">
         <SettingRow
           label="Setup wizard"
@@ -263,9 +267,9 @@ export default function GeneralSettings() {
           <li>
             Data leaves this PC only when you use a service: prompts go to the model provider you chose,
             {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
-            {" "}and literature search queries arXiv.
+            {" "}dataset search queries Hugging Face and Kaggle, and literature search queries arXiv.
           </li>
-          {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: LabForge sees only the files it created in your Drive.</li>}
+          {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: Labmoss sees only the files it created in your Drive.</li>}
         </ul>
       </SettingGroup>
     </div>

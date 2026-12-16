@@ -129,17 +129,6 @@ pub fn render(rel: &str, pages: &[String], from: usize, to: usize) -> String {
     out
 }
 
-/// First characters of a PDF, for the project context map. None when it can't be read.
-pub fn first_text(path: &Path, max_chars: usize) -> Option<String> {
-    let p = pages(path).ok()?;
-    let text: String = p.iter().take(2).map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.is_empty() {
-        return None;
-    }
-    Some(one.chars().take(max_chars).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +200,6 @@ mod tests {
         assert!(!all.contains("[pages"), "{all}");
         let first = render("inputs/paper.pdf", &p, 1, 1);
         assert!(first.contains("pass pages=\"2-2\""), "{first}");
-        assert!(first_text(&path, 100).unwrap().contains("Sparse experts"));
     }
 
     #[test]

@@ -55,6 +55,14 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(90);
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QUEUED_NOTE: &str = "Queued on Kaggle — waiting for a machine";
+/// Same, once the queue has been longer than LONG_QUEUE.
+const LONG_QUEUE_NOTE: &str = "Still queued on Kaggle — this GPU may be short of machines";
+/// Kaggle's own queue is counted as stuck after this: the chat is told, and later runs stop
+/// waiting behind this one.
+const LONG_QUEUE: Duration = Duration::from_secs(30 * 60);
+/// Every session of the account is taken: try the push again after this long.
+const SESSIONS_RETRY: Duration = Duration::from_secs(2 * 60);
+const SESSIONS_NOTE: &str = "Waiting for Kaggle: all of your sessions are in use";
 const RUNNING_NOTE: &str = "Running on Kaggle";
 /// Notes written by earlier versions; still ours to replace.
 const LEGACY_NOTES: &[&str] = &[
@@ -78,16 +86,18 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     if !compute::valid_run_id(&run.id) {
         bail!("invalid run id {}", run.id);
     }
-    let (user, key) = kaggle_auth::credentials(&st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Compute"))?;
-    let cli = kaggle_auth::kaggle_cli_async(&st)
-        .await
-        .ok_or_else(|| anyhow!("Install the Kaggle CLI in Settings → Compute"))?;
+    if kaggle_auth::credentials(&st).is_none() {
+        bail!("Add your Kaggle API token in Settings → Compute");
+    }
+    if kaggle_auth::kaggle_cli_async(&st).await.is_none() {
+        bail!("Install the Kaggle CLI in Settings → Compute");
+    }
 
     let kdir = compute::run_dir(&st, &run.id).join("kaggle");
     std::fs::create_dir_all(&kdir).with_context(|| format!("could not create {}", kdir.display()))?;
     let snap = kdir.join("snapshot.zip");
 
-    compute::append_log(&app, &st, &run.id, &format!("[labforge] packing {} for Kaggle\n", project.path));
+    compute::append_log(&app, &st, &run.id, &format!("[labmoss] packing {} for Kaggle\n", project.path));
     let (proj_dir, snap2) = (PathBuf::from(&project.path), snap.clone());
     let (files, _) = tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap2))
         .await
@@ -105,8 +115,145 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         &app,
         &st,
         &run.id,
-        &format!("[labforge] snapshot: {files} files, {:.1} MB compressed\n", zipped as f64 / 1_048_576.0),
+        &format!("[labmoss] snapshot: {files} files, {:.1} MB compressed\n", zipped as f64 / 1_048_576.0),
     );
+    // The code is packed as it is now, so waiting does not change what runs.
+    let full = match queued_ahead(&st, &run) {
+        Some(_) => false,
+        None => match push(&app, &st, &run, &project, &snap, zipped).await {
+            Err(e) if e.is::<SessionsFull>() => true,
+            r => return r,
+        },
+    };
+    let tok = compute::watcher_token(&st, &run.id);
+    tauri::async_runtime::spawn(wait_and_push(app, st, run, project, snap, zipped, full, tok));
+    Ok(())
+}
+
+/// Kaggle refused the push because the account's sessions are all in use.
+#[derive(Debug)]
+struct SessionsFull;
+
+impl std::fmt::Display for SessionsFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SESSIONS_NOTE)
+    }
+}
+
+impl std::error::Error for SessionsFull {}
+
+fn sessions_full(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("maximum") && l.contains("session count") && l.contains("reached")
+}
+
+/// The earlier Kaggle run that is still on its way to a machine, if `run` should wait for it.
+/// One run at a time goes into Kaggle's queue, so a batch of runs does not pile up there
+/// (GPU and CPU machines have separate queues).
+fn queued_ahead(st: &SharedState, run: &Run) -> Option<String> {
+    let active = compute::list_active_runs(st).unwrap_or_default();
+    first_queued(&active, run, crate::db::now_ms()).map(|r| compute::run_label(r).unwrap_or_else(|| r.id.clone()))
+}
+
+fn first_queued<'a>(active: &'a [Run], run: &Run, now: i64) -> Option<&'a Run> {
+    active
+        .iter()
+        .filter(|r| {
+            r.backend == "kaggle"
+                && r.gpu == run.gpu
+                && r.id != run.id
+                && matches!(r.status.as_str(), "submitting" | "queued")
+                && (r.created_at, &r.id) < (run.created_at, &run.id)
+                && !long_queued(r, now)
+        })
+        .min_by_key(|r| (r.created_at, r.id.clone()))
+}
+
+/// Queued on Kaggle itself (not inside Labmoss) for longer than LONG_QUEUE.
+fn long_queued(run: &Run, now: i64) -> bool {
+    run.status == "queued"
+        && run.handle.get("timing").and_then(|t| t.get("pushedAt")).and_then(|v| v.as_i64())
+            .is_some_and(|p| now - p >= LONG_QUEUE.as_millis() as i64)
+}
+
+/// Sent to Kaggle: it keeps going there when Labmoss closes.
+pub fn sent(run: &Run) -> bool {
+    handle_ref(run).is_some()
+}
+
+/// Waiting inside Labmoss: nothing of this run is on Kaggle yet.
+fn is_waiting(run: &Run) -> bool {
+    run.handle.get("waiting").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn set_waiting(app: &AppHandle, st: &SharedState, id: &str, waiting: bool, note: &str) -> anyhow::Result<Run> {
+    let run = compute::get_run(st, id)?;
+    compute::update_run(app, st, id, RunPatch {
+        status: Some(if waiting { "queued" } else { "submitting" }.into()),
+        note: Some(note.into()),
+        handle: Some(merge_handle(&run.handle, serde_json::json!({ "waiting": waiting }))),
+        ..Default::default()
+    })
+}
+
+/// Wait for the run's turn without holding up the caller, then push it.
+#[allow(clippy::too_many_arguments)]
+async fn wait_and_push(app: AppHandle, st: SharedState, run: Run, project: Project, snap: PathBuf, zipped: u64, full: bool, tok: CancellationToken) {
+    let id = run.id.clone();
+    let mut retry_at = full.then(|| tokio::time::Instant::now() + SESSIONS_RETRY);
+    let mut shown = String::new();
+    loop {
+        if tok.is_cancelled() || crate::lifecycle::quitting() || !compute::get_run(&st, &id).is_ok_and(|r| !r.is_terminal()) {
+            return;
+        }
+        let why = match queued_ahead(&st, &run) {
+            Some(name) => Some(format!("Waiting for its turn: {name} is still in Kaggle's queue")),
+            None if retry_at.is_some_and(|t| tokio::time::Instant::now() < t) => Some(SESSIONS_NOTE.to_string()),
+            None => None,
+        };
+        if let Some(why) = why {
+            if why != shown {
+                compute::append_log(&app, &st, &id, &format!("[labmoss] {why}\n"));
+                let _ = set_waiting(&app, &st, &id, true, &why);
+                shown = why;
+            }
+            tokio::select! {
+                _ = tok.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            continue;
+        }
+        let Ok(now) = set_waiting(&app, &st, &id, false, "Sending it to Kaggle") else { return };
+        match push(&app, &st, &now, &project, &snap, zipped).await {
+            Ok(()) => return,
+            Err(e) if e.is::<SessionsFull>() => {
+                retry_at = Some(tokio::time::Instant::now() + SESSIONS_RETRY);
+                // Waiting again without a new log line each time.
+                if shown == SESSIONS_NOTE {
+                    let _ = set_waiting(&app, &st, &id, true, SESSIONS_NOTE);
+                }
+            }
+            Err(e) => {
+                compute::append_log(&app, &st, &id, &format!("\n[labmoss] launch failed: {e:#}\n"));
+                let _ = compute::update_run(&app, &st, &id, RunPatch {
+                    status: Some("failed".into()),
+                    note: Some(format!("launch failed: {e}")),
+                    ..Default::default()
+                });
+                return;
+            }
+        }
+    }
+}
+
+/// Send the packed run to Kaggle and start following it.
+async fn push(app: &AppHandle, st: &SharedState, run: &Run, project: &Project, snap: &Path, zipped: u64) -> anyhow::Result<()> {
+    let (app, st, run, snap) = (app.clone(), st.clone(), run.clone(), snap.to_path_buf());
+    let (user, key) = kaggle_auth::credentials(&st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Compute"))?;
+    let cli = kaggle_auth::kaggle_cli_async(&st)
+        .await
+        .ok_or_else(|| anyhow!("Install the Kaggle CLI in Settings → Compute"))?;
+    let kdir = compute::run_dir(&st, &run.id).join("kaggle");
 
     let slug = slug_for(&run.id);
     let push_dir = kdir.join("push");
@@ -124,7 +271,8 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     // Held until the kernel is pushed, so another run of this project cannot replace the
     // dataset version in between (see upload_snapshot).
     let mut _dataset_lock = None;
-    let mut dataset_sources: Vec<String> = Vec::new();
+    let inputs = crate::datasets::for_kaggle(&app, &st, &run).await?;
+    let mut dataset_sources = inputs.datasets;
     if script.is_empty() || script.len() >= EMBED_LIMIT {
         _dataset_lock = Some(project_lock(&project.id).lock_owned().await);
         let file = snapshot_file_name(&run.id);
@@ -154,7 +302,7 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         "enable_tpu": false,
         "enable_internet": true,
         "dataset_sources": dataset_sources,
-        "competition_sources": [],
+        "competition_sources": inputs.competitions,
         "kernel_sources": [],
     });
     if let Some(a) = &accelerator {
@@ -167,13 +315,18 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         &st,
         &run.id,
         &format!(
-            "[labforge] pushing {user}/{slug} to Kaggle ({})\n",
+            "[labmoss] pushing {user}/{slug} to Kaggle ({})\n",
             match &accelerator {
                 Some(a) => format!("GPU {a}"),
                 None => "CPU only".to_string(),
             }
         ),
     );
+    // Stopped, given up on or deleted while it was being packed or uploaded: send nothing.
+    if !compute::is_live(&st, &run.id) {
+        let _ = std::fs::remove_dir_all(&push_dir);
+        return Ok(());
+    }
     let push_arg = push_dir.display().to_string();
     let mut args = vec!["kernels", "push", "-p", push_arg.as_str()];
     if let Some(a) = &accelerator {
@@ -182,10 +335,14 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     let mut out = run_cli(&cli, &args, &env, PUSH_TIMEOUT).await?;
     if accelerator.is_some() && !out.ok && rejects_flag(&out.text, "--accelerator") {
         // Older CLI: nothing was pushed; machine_shape in the metadata carries the choice.
-        compute::append_log(&app, &st, &run.id, "[labforge] this Kaggle CLI has no --accelerator flag; using machine_shape\n");
+        compute::append_log(&app, &st, &run.id, "[labmoss] this Kaggle CLI has no --accelerator flag; using machine_shape\n");
         out = run_cli(&cli, &["kernels", "push", "-p", &push_arg], &env, PUSH_TIMEOUT).await?;
     }
     let text = out.text.trim().to_string();
+    // Not logged: the waiting note says it, and the text would be read as a used-up quota later.
+    if sessions_full(&text) {
+        return Err(SessionsFull.into());
+    }
     if !text.is_empty() {
         compute::append_log(&app, &st, &run.id, &format!("{text}\n"));
     }
@@ -206,26 +363,61 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     // The script is a large duplicate of snapshot.zip; it is no longer needed.
     let _ = std::fs::remove_file(push_dir.join(&code_file));
 
+    let handle = merge_handle(&run.handle, serde_json::json!({
+        "user": user, "slug": slug, "accelerator": accelerator,
+        "timing": { "pushedAt": crate::db::now_ms() },
+    }));
     let updated = compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("queued".into()),
         external_url: Some(format!("https://www.kaggle.com/code/{user}/{slug}")),
-        handle: Some(merge_handle(&run.handle, serde_json::json!({
-            "user": user, "slug": slug, "accelerator": accelerator,
-            "timing": { "pushedAt": crate::db::now_ms() },
-        }))),
+        handle: Some(handle.clone()),
         note: Some(QUEUED_NOTE.into()),
         ..Default::default()
-    })?;
+    });
+    let updated = match updated {
+        Ok(r) => r,
+        Err(e) => {
+            // Deleted while it was being sent: end the notebook too, and leave nothing here.
+            if compute::get_run(&st, &run.id).is_err() {
+                let gone = Run { handle, ..run.clone() };
+                let _ = cancel(app.clone(), st.clone(), gone).await;
+                let _ = std::fs::remove_dir_all(st.run_dir(&run.id));
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
+    if updated.is_terminal() {
+        // Stopped or given up on while it was being sent: end it on Kaggle too.
+        return cancel(app, st, updated).await;
+    }
     spawn_watcher(app, st, updated, POLL_EVERY);
     Ok(())
 }
 
 /// Stop a Kaggle run. Kaggle's public API has no "stop session" call, but a notebook runs
 /// one version at a time: pushing a new version replaces the queued or running one, whose
-/// session ends without output. So LabForge pushes a tiny CPU-only stub over the run's notebook.
+/// session ends without output. So Labmoss pushes a tiny CPU-only stub over the run's notebook.
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
+    if is_waiting(&run) {
+        if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
+            tok.cancel();
+        }
+        compute::update_run(&app, &st, &run.id, RunPatch {
+            status: Some("cancelled".into()),
+            note: Some("stopped before it was sent to Kaggle".into()),
+            ..Default::default()
+        })?;
+        return Ok(());
+    }
     let Some((user, slug)) = handle_ref(&run) else {
-        bail!("this run is still being pushed to Kaggle; wait until it shows as queued, then stop it");
+        // Still being packed or sent: the push checks the run before and after, and ends it there.
+        compute::update_run(&app, &st, &run.id, RunPatch {
+            status: Some("cancelled".into()),
+            note: Some("stopped while it was being sent to Kaggle".into()),
+            ..Default::default()
+        })?;
+        return Ok(());
     };
     let (_, key) = kaggle_auth::credentials(&st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Compute"))?;
     let cli = kaggle_auth::kaggle_cli_async(&st)
@@ -235,7 +427,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     if let Some(tok) = st.run_watchers.lock().unwrap().remove(&run.id) {
         tok.cancel();
     }
-    compute::append_log(&app, &st, &run.id, &format!("\n[labforge] stopping {user}/{slug} on Kaggle\n"));
+    compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] stopping {user}/{slug} on Kaggle\n"));
     let dir = compute::run_dir(&st, &run.id).join("kaggle").join("stop");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
@@ -257,15 +449,15 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
             Ok(o) => o.text.trim().to_string(),
             Err(e) => format!("{e:#}"),
         };
-        compute::append_log(&app, &st, &run.id, &format!("[labforge] stop failed: {text}\n"));
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] stop failed: {text}\n"));
         bail!(
             "Kaggle did not accept the stop request. Stop it from the notebook page instead: https://www.kaggle.com/code/{user}/{slug}\n{text}"
         );
     }
-    compute::append_log(&app, &st, &run.id, "[labforge] stopped: Kaggle replaced the notebook version, so the run ends without output\n");
+    compute::append_log(&app, &st, &run.id, "[labmoss] stopped: Kaggle replaced the notebook version, so the run ends without output\n");
     compute::update_run(&app, &st, &run.id, RunPatch {
         status: Some("cancelled".into()),
-        note: Some("stopped from LabForge".into()),
+        note: Some("stopped from Labmoss".into()),
         ..Default::default()
     })?;
     Ok(())
@@ -273,7 +465,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
 
 /// The script pushed over a run's notebook to stop it.
 fn stop_stub(run_id: &str) -> String {
-    format!("print(\"LabForge stopped run {run_id}; this version replaces it.\")\n")
+    format!("print(\"Labmoss stopped run {run_id}; this version replaces it.\")\n")
 }
 
 /// Metadata for the stop stub: same notebook, CPU only, no inputs, no internet.
@@ -298,12 +490,21 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
     if run.is_terminal() {
         return;
     }
+    if is_waiting(&run) {
+        // Reopening the app never starts anything by itself.
+        let _ = compute::update_run(&app, &st, &run.id, RunPatch {
+            status: Some("cancelled".into()),
+            note: Some("It was waiting for its turn when Labmoss closed, so it was never sent to Kaggle. Launch it again to run it.".into()),
+            ..Default::default()
+        });
+        return;
+    }
     if handle_ref(&run).is_none() {
         // Closed before the push finished: we never learned whether Kaggle got it.
         let _ = compute::update_run(&app, &st, &run.id, RunPatch {
             status: Some("lost".into()),
             note: Some(format!(
-                "LabForge was closed while this run was being pushed to Kaggle. Check kaggle.com/code for a notebook named {}.",
+                "Labmoss was closed while this run was being pushed to Kaggle. Check kaggle.com/code for a notebook named {}.",
                 slug_for(&run.id)
             )),
             ..Default::default()
@@ -383,6 +584,9 @@ async fn poll_loop(app: &AppHandle, st: &SharedState, run_id: &str, first_delay:
                 report_recovered(app, st, &run, failures);
                 failures = 0;
                 delay = POLL_EVERY;
+                if state == KState::Queued {
+                    report_long_queue(app, st, &run.id);
+                }
                 // Start as soon as Kaggle knows the run: it may never report "running"
                 // (queued -> complete), and a short run can end within one poll interval.
                 if matches!(state, KState::Queued | KState::Running) && live.is_none() && live_allowed(st, &run.id) {
@@ -431,12 +635,12 @@ fn with_outage(handle: &serde_json::Value, o: OutageState) -> serde_json::Value 
 fn outage_payload(run: &Run, kind: &str, outage_n: u64, error: Option<&str>, failures: u32) -> serde_json::Value {
     let message = if kind == "attention" {
         format!(
-            "LabForge has failed to check this Kaggle run {failures} times in a row and keeps retrying with backoff (up to every {} min). \
+            "Labmoss has failed to check this Kaggle run {failures} times in a row and keeps retrying with backoff (up to every {} min). \
              The notebook itself may still be running on Kaggle.",
             MAX_BACKOFF.as_secs() / 60
         )
     } else {
-        "LabForge can check this Kaggle run again; tracking continues normally.".to_string()
+        "Labmoss can check this Kaggle run again; tracking continues normally.".to_string()
     };
     serde_json::json!({
         "runId": run.id,
@@ -452,6 +656,8 @@ fn outage_payload(run: &Run, kind: &str, outage_n: u64, error: Option<&str>, fai
 }
 
 fn report_attention(app: &AppHandle, st: &SharedState, run: &Run, error: &str, failures: u32) {
+    // Re-read: the failed check and the live log changed the handle since `run` was loaded.
+    let run = &compute::get_run(st, &run.id).unwrap_or_else(|_| run.clone());
     let prev = outage_state(run);
     // After a restart mid-outage the open outage is reused rather than counted again.
     let o = if prev.open { prev } else { OutageState { outages: prev.outages + 1, open: true } };
@@ -464,6 +670,39 @@ fn report_attention(app: &AppHandle, st: &SharedState, run: &Run, error: &str, f
         let payload = outage_payload(run, "attention", o.outages, Some(error), failures);
         let _ = compute::add_notice(app, st, chat_id, Some(&run.id), "attention", payload, &format!("attention:{}:{}", run.id, o.outages));
     }
+}
+
+/// Tell the chat once that a run has been in Kaggle's queue for a long time, with ways out.
+fn report_long_queue(app: &AppHandle, st: &SharedState, run_id: &str) {
+    let Ok(run) = compute::get_run(st, run_id) else { return };
+    if !long_queued(&run, crate::db::now_ms()) || run.handle.get("longQueue").is_some() {
+        return;
+    }
+    let _ = compute::update_run(app, st, run_id, RunPatch {
+        handle: Some(merge_handle(&run.handle, serde_json::json!({ "longQueue": true }))),
+        note: note_is_ours(run.note.as_deref()).then(|| LONG_QUEUE_NOTE.to_string()),
+        ..Default::default()
+    });
+    let Some(chat_id) = &run.chat_id else { return };
+    let gpu = compute::run_accelerator(&run);
+    let payload = serde_json::json!({
+        "runId": run.id,
+        "backend": run.backend,
+        "command": run.command,
+        "note": compute::run_label(&run),
+        "status": run.status,
+        "externalUrl": run.external_url,
+        "accelerator": gpu,
+        "message": format!(
+            "This run has waited {} minutes in Kaggle's queue{} and has not started. It may still start by itself. \
+             Other ways: stop it and launch it on another accelerator ({}), on a Kaggle CPU if the job is small, or on this PC. \
+             The weekly GPU hours are not used while it waits.",
+            LONG_QUEUE.as_secs() / 60,
+            gpu.as_deref().map(|g| format!(" for {g}")).unwrap_or_default(),
+            compute::KAGGLE_ACCELERATORS.iter().filter(|a| Some(**a) != gpu.as_deref()).copied().collect::<Vec<_>>().join(", "),
+        ),
+    });
+    let _ = compute::add_notice(app, st, chat_id, Some(&run.id), "attention", payload, &format!("queue:{}", run.id));
 }
 
 /// Called after a successful status check; reports the end of an open outage once.
@@ -527,12 +766,13 @@ async fn poll_once(app: &AppHandle, st: &SharedState, run: &Run) -> anyhow::Resu
 
 fn note_is_ours(note: Option<&str>) -> bool {
     let n = note.unwrap_or("");
-    n.is_empty() || n == QUEUED_NOTE || n == RUNNING_NOTE || LEGACY_NOTES.contains(&n) || n.starts_with(STATUS_FAIL_NOTE)
+    n.is_empty() || n == QUEUED_NOTE || n == RUNNING_NOTE || n == LONG_QUEUE_NOTE || n == crate::progress::FETCHING_NOTE || LEGACY_NOTES.contains(&n) || n.starts_with(STATUS_FAIL_NOTE)
 }
 
 /// Set "queued"/"running" (and our note) when it differs from what is stored.
 fn set_live_status(app: &AppHandle, st: &SharedState, run: &Run, running: bool) -> anyhow::Result<()> {
-    let (status, note) = if running { ("running", RUNNING_NOTE) } else { ("queued", QUEUED_NOTE) };
+    let long = run.handle.get("longQueue").is_some();
+    let (status, note) = if running { ("running", RUNNING_NOTE) } else { ("queued", if long { LONG_QUEUE_NOTE } else { QUEUED_NOTE }) };
     let ours = note_is_ours(run.note.as_deref());
     if run.status != status || (ours && run.note.as_deref() != Some(note)) {
         compute::update_run(app, st, &run.id, RunPatch {
@@ -691,7 +931,7 @@ fn stop_live(app: &AppHandle, st: &SharedState, run_id: &str, why: &str) {
     save_live(st, run_id, &p);
     if note {
         let why = redact_secrets(st, why);
-        compute::append_log(app, st, run_id, &format!("[labforge] {why}; the full log arrives when the notebook finishes\n"));
+        compute::append_log(app, st, run_id, &format!("[labmoss] {why}; the full log arrives when the notebook finishes\n"));
     }
 }
 
@@ -710,6 +950,7 @@ async fn follow_once(app: &AppHandle, st: &SharedState, run_id: &str, kref: &str
         .kill_on_drop(true);
     let mut child = c.spawn().context("could not start the Kaggle CLI")?;
     let pid = child.id();
+    proc::tie_to_app(pid);
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout from the Kaggle CLI"))?;
     let stderr = child.stderr.take();
     let err_task = tokio::spawn(async move {
@@ -893,6 +1134,7 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
     let kdir = compute::run_dir(st, &run.id).join("kaggle");
     let out_dir = kdir.join("output");
     let _ = std::fs::create_dir_all(&out_dir);
+    let _ = compute::update_run(app, st, &run.id, RunPatch { note: Some(crate::progress::FETCHING_NOTE.into()), ..Default::default() });
 
     let mut download_err: Option<String> = None;
     for attempt in 0..3u32 {
@@ -948,7 +1190,7 @@ async fn finalize(app: &AppHandle, st: &SharedState, run: &Run, state: KState, f
         ("failed", "The notebook finished without an exit receipt; the runner did not complete — see the log".to_string())
     };
     if let Some(e) = &download_err {
-        compute::append_log(app, st, &run.id, &format!("\n[labforge] could not download Kaggle output: {e}\n"));
+        compute::append_log(app, st, &run.id, &format!("\n[labmoss] could not download Kaggle output: {e}\n"));
     }
     // The runner's receipts give the real on-Kaggle start/end (status polling only sees
     // "running" to within a poll interval, if at all); queue time is excluded.
@@ -1196,7 +1438,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
                     .or_else(|| lines.as_ref().map(|l| lines_from(l, 0)))
                     .filter(|t| !t.trim().is_empty());
                 if let Some(text) = full {
-                    compute::append_log(app, st, &run.id, "\n[labforge] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
+                    compute::append_log(app, st, &run.id, "\n[labmoss] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
                     compute::append_log(app, st, &run.id, &text);
                     if !text.ends_with('\n') {
                         compute::append_log(app, st, &run.id, "\n");
@@ -1206,7 +1448,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
         }
         let full = if runner_log_path.is_file() { Some(runner_log_path) } else { kernel_log_path };
         if let Some(p) = full {
-            compute::append_log(app, st, &run.id, &format!("[labforge] full Kaggle log downloaded to {}\n", p.display()));
+            compute::append_log(app, st, &run.id, &format!("[labmoss] full Kaggle log downloaded to {}\n", p.display()));
         }
         let _ = std::fs::write(marker, "");
         return;
@@ -1214,13 +1456,13 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
     let runner_log = std::fs::read(&runner_log_path).ok();
     let kernel_log = kernel_log_path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| strip_res_lines(&parse_kernel_log(&t)));
     if let Some(bytes) = &runner_log {
-        compute::append_log(app, st, &run.id, "\n[labforge] ---- Kaggle run log ----\n");
+        compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle run log ----\n");
         compute::append_log(app, st, &run.id, &String::from_utf8_lossy(bytes));
     }
     // The notebook's own log shows failures that happened before/around the runner.
     if runner_log.is_none() || !has_receipt {
         if let Some(text) = kernel_log.filter(|t| !t.trim().is_empty()) {
-            compute::append_log(app, st, &run.id, "\n[labforge] ---- Kaggle notebook log ----\n");
+            compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle notebook log ----\n");
             compute::append_log(app, st, &run.id, &text);
             if !text.ends_with('\n') {
                 compute::append_log(app, st, &run.id, "\n");
@@ -1466,10 +1708,67 @@ async fn upload_snapshot(
     })
     .await
     .map_err(|e| anyhow!("staging task failed: {e}"))??;
-    let result = upload_staged(app, st, run_id, project_id, cli, env, &dref, &dir).await;
+    let what = Upload {
+        what: "code dataset",
+        title: format!("Labmoss code {project_id}"),
+        intro: format!("the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}"),
+        folders: "skip",
+        timeout: PUSH_TIMEOUT,
+    };
+    let result = upload_staged(app, st, run_id, &what, cli, env, &dref, &dir).await;
     // The staged file duplicates snapshot.zip; drop it whether or not the upload worked.
     let _ = std::fs::remove_file(&staged);
     result.map(|_| dref)
+}
+
+/// How one upload is named and sent.
+struct Upload {
+    what: &'static str,
+    title: String,
+    intro: String,
+    /// The CLI's `-r` mode for subfolders: "skip" | "zip" (Kaggle unpacks them again).
+    folders: &'static str,
+    timeout: Duration,
+}
+
+/// Put the folder of a downloaded dataset on Kaggle as the private dataset `dref`.
+pub(crate) async fn upload_data(
+    app: &AppHandle,
+    st: &SharedState,
+    run_id: &str,
+    dref: &str,
+    title: &str,
+    data: &Path,
+    skip: &str,
+) -> anyhow::Result<()> {
+    let (user, key) = kaggle_auth::credentials(st).ok_or_else(|| anyhow!("Add your Kaggle API token in Settings → Kaggle"))?;
+    let cli = kaggle_auth::kaggle_cli_async(st).await.ok_or_else(|| anyhow!("Install the Kaggle CLI in Settings → Kaggle"))?;
+    let env = cli_env(st, run_id, &user, &key)?;
+    // Staged next to the data, so the files are hard links and take no extra space.
+    let stage = data.with_file_name(format!(".upload-{run_id}"));
+    let (from, to, skip) = (data.to_path_buf(), stage.clone(), skip.to_string());
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to)?;
+        // The data's own dataset-metadata.json stays out: ours is written under that name, and through
+        // a hard link it would overwrite the downloaded file.
+        let keep = |n: &str| n != skip && !n.eq_ignore_ascii_case("dataset-metadata.json");
+        for e in std::fs::read_dir(&from)?.flatten().filter(|e| keep(&e.file_name().to_string_lossy())) {
+            crate::hf::copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    })
+    .await??;
+    let what = Upload {
+        what: "dataset",
+        title: title.to_string(),
+        intro: format!("uploading to the private dataset {dref}"),
+        folders: "zip",
+        timeout: Duration::from_secs(4 * 3600),
+    };
+    let r = upload_staged(app, st, run_id, &what, &cli, &env, dref, &stage).await;
+    let _ = std::fs::remove_dir_all(&stage);
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1477,14 +1776,14 @@ async fn upload_staged(
     app: &AppHandle,
     st: &SharedState,
     run_id: &str,
-    project_id: &str,
+    up: &Upload,
     cli: &proc::Launch,
     env: &[(String, String)],
     dref: &str,
     dir: &Path,
 ) -> anyhow::Result<()> {
     let meta = serde_json::json!({
-        "title": format!("LabForge code {project_id}"),
+        "title": up.title,
         "id": dref,
         "licenses": [{ "name": "unknown" }],
     });
@@ -1495,10 +1794,11 @@ async fn upload_staged(
         StatusRead::Found(s) => Some(s),
         StatusRead::Absent => None,
         StatusRead::Unauthorized(text) => bail!(
-            "Kaggle rejected the stored credentials while checking the code dataset {dref} — create a new API token at kaggle.com/settings and save it in Settings → Compute.\n{text}"
+            "Kaggle rejected the stored credentials while checking the {} {dref} — create a new API token at kaggle.com/settings and save it in Settings → Kaggle.\n{text}", up.what
         ),
         StatusRead::Unknown(text) => bail!(
-            "could not check the Kaggle code dataset {dref}; launch the run again in a moment:\n{}",
+            "could not check the Kaggle {} {dref}; launch the run again in a moment:\n{}",
+            up.what,
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { &text }
         ),
     };
@@ -1506,21 +1806,19 @@ async fn upload_staged(
         app,
         st,
         run_id,
-        &format!(
-            "[labforge] the project is too large to embed in a Kaggle notebook (1 MB limit); uploading the code to the private dataset {dref}\n"
-        ),
+        &format!("[labmoss] {}\n", up.intro),
     );
     let dir_arg = dir.display().to_string();
-    let message = format!("LabForge run {run_id}");
-    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", "skip", "-q"];
+    let message = format!("Labmoss run {run_id}");
+    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", up.folders, "-q"];
     let mut out = if before.is_some() {
-        run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?
+        run_cli(cli, &version_args, env, up.timeout).await?
     } else {
-        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", "skip", "-q"], env, PUSH_TIMEOUT).await?
+        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", up.folders, "-q"], env, up.timeout).await?
     };
     if before.is_none() && upload_failed(&out) && out.text.to_lowercase().contains("already") {
         // Created in the meantime (or the status check missed it): add a version instead.
-        out = run_cli(cli, &version_args, env, PUSH_TIMEOUT).await?;
+        out = run_cli(cli, &version_args, env, up.timeout).await?;
     }
     if upload_failed(&out) {
         let text = out.text.trim();
@@ -1533,7 +1831,7 @@ async fn upload_staged(
             );
         }
         bail!(
-            "uploading the code to the Kaggle dataset {dref} failed:\n{}",
+            "uploading to the Kaggle dataset {dref} failed:\n{}",
             if text.is_empty() { "(no output from the Kaggle CLI)" } else { text }
         );
     }
@@ -1554,7 +1852,7 @@ async fn upload_staged(
             };
             // An older version's status says nothing about this upload.
             if newer && (s.status.contains("error") || s.status.contains("failed")) {
-                bail!("Kaggle could not process the code dataset {dref} (status: {})", s.status);
+                bail!("Kaggle could not process the {} {dref} (status: {})", up.what, s.status);
             }
             if newer && s.status.contains("ready") {
                 compute::append_log(
@@ -1562,8 +1860,8 @@ async fn upload_staged(
                     st,
                     run_id,
                     &match s.version {
-                        Some(v) => format!("[labforge] code dataset ready (version {v})\n"),
-                        None => "[labforge] code dataset ready\n".to_string(),
+                        Some(v) => format!("[labmoss] {} ready (version {v})\n", up.what),
+                        None => format!("[labmoss] {} ready\n", up.what),
                     },
                 );
                 return Ok(());
@@ -1572,7 +1870,8 @@ async fn upload_staged(
         }
         if started.elapsed() >= DATASET_READY_TIMEOUT {
             bail!(
-                "the code dataset {dref} was not ready after {} minutes (last status: {}); launch the run again",
+                "the {} {dref} was not ready after {} minutes (last status: {}); launch the run again",
+                up.what,
                 DATASET_READY_TIMEOUT.as_secs() / 60,
                 if last.is_empty() { "unknown" } else { &last }
             );
@@ -1628,7 +1927,7 @@ fn build_script(code: Code<'_>, command: &str, run_id: &str) -> String {
     };
     let mut s = String::with_capacity(b64.len() + b64.len() / 100 + 8 * 1024);
     s.push_str(runner_library());
-    s.push_str("\n\n# ---------------- LabForge Kaggle entry point ----------------\n");
+    s.push_str("\n\n# ---------------- Labmoss Kaggle entry point ----------------\n");
     s.push_str("import base64 as _lf_b64\nimport shutil as _lf_shutil\nimport tempfile as _lf_tempfile\n\n");
     let fetch = match code {
         Code::Inline(_) => {
@@ -1656,7 +1955,7 @@ def _lf_find_snapshot():
 "#
             ));
             "    src = _lf_find_snapshot()\n    if src is None:\n        \
-             raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; \
+             raise SystemExit(\"[labmoss] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; \
              the dataset version with this run's code was not attached. Launch the run again.\")\n    \
              _lf_shutil.copyfile(src, snap)\n"
                 .to_string()
@@ -1739,6 +2038,7 @@ pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, S
         .kill_on_drop(true);
     let child = c.spawn().context("could not start the Kaggle CLI")?;
     let pid = child.id();
+    proc::tie_to_app(pid);
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(res) => {
             let out = res.context("the Kaggle CLI failed")?;
@@ -1808,7 +2108,7 @@ mod tests {
         assert!(s.contains("_LF_SNAPSHOT_FILE = \"lf-run-abc.lfsnap\""));
         assert!(s.contains("os.walk(\"/kaggle/input\")"));
         assert!(s.contains(
-            "    src = _lf_find_snapshot()\n    if src is None:\n        raise SystemExit(\"[labforge] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; the dataset version"
+            "    src = _lf_find_snapshot()\n    if src is None:\n        raise SystemExit(\"[labmoss] the code snapshot \" + _LF_SNAPSHOT_FILE + \" is not under /kaggle/input; the dataset version"
         ));
         assert!(s.contains("    _lf_shutil.copyfile(src, snap)\n    workdir = "));
         assert!(s.len() < 50_000);
@@ -1962,6 +2262,30 @@ mod tests {
         assert_eq!(take_line(&mut raw), "\u{fffd}x");
         assert!(is_cli_noise("Warning: Looks like you're using an outdated API Version, please consider updating"));
         assert!(!is_cli_noise("loss 1.2"));
+    }
+
+    #[test]
+    fn one_run_at_a_time_in_the_queue() {
+        let run = |id: &str, gpu: bool, status: &str, at: i64, handle: serde_json::Value| Run {
+            id: id.into(), project_id: "p".into(), chat_id: None, backend: "kaggle".into(), command: "c".into(), status: status.into(),
+            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu, created_at: at, started_at: None, ended_at: None,
+        };
+        let none = || serde_json::json!({});
+        let me = run("me", true, "submitting", 100, none());
+        let ahead = |r: Run, now: i64| first_queued(&[r], &me, now).map(|r| r.id.clone());
+        assert_eq!(ahead(run("a", true, "queued", 1, none()), 0).as_deref(), Some("a"));
+        assert_eq!(ahead(run("a", true, "submitting", 1, none()), 0).as_deref(), Some("a"));
+        // Running, later, or on the other kind of machine: not in the way.
+        assert_eq!(ahead(run("a", true, "running", 1, none()), 0), None);
+        assert_eq!(ahead(run("a", true, "queued", 200, none()), 0), None);
+        assert_eq!(ahead(run("a", false, "queued", 1, none()), 0), None);
+        // Stuck in Kaggle's queue: it stops holding the others up.
+        let pushed = serde_json::json!({"timing": {"pushedAt": 0}});
+        let long = LONG_QUEUE.as_millis() as i64;
+        assert_eq!(ahead(run("a", true, "queued", 1, pushed.clone()), long - 1).as_deref(), Some("a"));
+        assert_eq!(ahead(run("a", true, "queued", 1, pushed), long), None);
+        assert!(sessions_full("Kernel push error: Maximum batch GPU session count of 2 reached."));
+        assert!(!sessions_full("Kernel push error: Maximum weekly GPU quota of 30.00 hours reached."));
     }
 
     #[test]

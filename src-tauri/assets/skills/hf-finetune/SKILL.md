@@ -1,6 +1,6 @@
 ---
 name: hf-finetune
-description: Fine-tune a Hugging Face model (transformers Trainer or TRL SFT) on a Hub dataset, track metrics in LabForge and save a reproducible checkpoint. Use when the user wants to train or fine-tune a model from the Hub.
+description: Fine-tune a Hugging Face model (transformers Trainer or TRL SFT) on a Hub dataset, track metrics in Labmoss and save a reproducible checkpoint. Use when the user wants to train or fine-tune a model from the Hub.
 ---
 
 # Fine-tune a Hub model
@@ -9,7 +9,7 @@ description: Fine-tune a Hugging Face model (transformers Trainer or TRL SFT) on
 
 - `hf_search` kind=models for candidate checkpoints (prefer popular, recent, right size for the GPU:
   ~1B params max for a T4 16 GB with full fine-tuning in bf16/fp16, larger only with LoRA).
-- `hf_search` kind=datasets, then `hf_dataset_info` to confirm splits, column names and a few rows.
+- `find_dataset`, then `inspect_dataset` to confirm splits, column names and a few rows.
   Map the real column names in code; never guess them.
 
 ## 2. Script skeleton (train.py)
@@ -21,7 +21,7 @@ print("versions", torch.__version__, transformers.__version__, datasets.__versio
 OUT = os.environ.get("LF_OUT", "outputs")
 SMOKE = os.environ.get("SMOKE") == "1"
 
-def lf(**kw):  # LabForge metric line
+def lf(**kw):  # Labmoss metric line
     print("::lf:: " + json.dumps(kw), flush=True)
 
 class LfCallback(transformers.TrainerCallback):
@@ -43,5 +43,5 @@ Follow the smoke-test-first skill, then launch the full run. On Kaggle install e
 
 ## 4. Publish
 
-Everything under `$LF_OUT` is pushed to the project's Hugging Face repo by LabForge (Push to Hub on the
+Everything under `$LF_OUT` is pushed to the project's Hugging Face repo by Labmoss (Push to Hub on the
 run, or automatically when the project has auto-push on). Mention the repo URL in the final report.

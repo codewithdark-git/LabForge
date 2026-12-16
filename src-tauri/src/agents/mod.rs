@@ -6,17 +6,17 @@ pub mod research;
 pub mod skills;
 pub mod sub;
 
-/// Agents that run inside LabForge (OpenAI-compatible providers): the research agent and ML Intern.
+/// Agents that run inside Labmoss (OpenAI-compatible providers): the research agent and ML Intern.
 pub fn is_builtin(agent: &str) -> bool {
     matches!(agent, "builtin" | "mlintern")
 }
 
 use crate::db::Project;
 
-/// The LabForge playbook appended to every agent's system prompt.
+/// The Labmoss playbook appended to every agent's system prompt.
 pub fn playbook(project: &Project, backend_hint: &str) -> String {
     format!(
-        r#"You are a research agent working inside LabForge, a local research workspace on Windows.
+        r#"You are a research agent working inside Labmoss, a local research workspace on Windows.
 
 Project: {name}
 Project folder (your working directory): {path}
@@ -26,8 +26,8 @@ Default compute backend: {backend}
 How to work:
 - Ground hypotheses in literature first when the question is open-ended; cite arXiv ids.
 - Change one thing per experiment. Keep a short log of what you tried and why in NOTES.md.
-- Make training/eval scripts print metrics as single lines:  ::lf:: {{"step": 10, "loss": 1.23, "acc": 0.5}}
-  LabForge parses these into charts. Print one line per step or eval.
+- Make training/eval scripts print metrics as single lines:  ::lf:: {{"step": 10, "of": 1000, "loss": 1.23, "acc": 0.5}}  ("of" is the total number of steps; it gives the user a progress bar and the time left)
+  Labmoss parses these into charts. Print one line per step or eval.
 - Prefer small, fast runs first (smoke test), then scale.
 - Compute backends: "local" uses this machine (GPU if present, CUDA via the user's Python);
   "kaggle" runs a private Kaggle notebook (CPU, or a GPU: 2x T4 by default, or L4; GPU time uses the user's

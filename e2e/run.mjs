@@ -1,4 +1,4 @@
-// End-to-end tests against a running LabForge dev app.
+// End-to-end tests against a running Labmoss dev app.
 //
 // Drives the app through its own Tauri commands over the WebView2 debug port, so every
 // Kaggle and Hugging Face call uses the credentials the app stored in Windows Credential
@@ -6,11 +6,13 @@
 //
 // Start the app with the debug port open:
 //   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"; npm run tauri dev
-// (If the installed LabForge is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
+// (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, agent, kaggle, kstop, hf
-//   node e2e/run.mjs --hf-repo you/labforge-e2e   # also push a run to this private Hub repo
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
+//   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
+//   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
 //   node e2e/run.mjs --keep               # keep the test projects (default: delete them when all pass)
 //
 // Kaggle suites create private notebooks lf-run-<id> and, for the large project, a private
@@ -28,9 +30,11 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,agent,kaggle,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
+const HF_PRIVATE = opt("--hf-private");
+const CLI = opt("--cli");
 const RUN_TIMEOUT_MS = Number(opt("--timeout-min") ?? 30) * 60_000;
 const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
 
@@ -39,13 +43,17 @@ const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
 const pages = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json().catch(() => null);
 const page = pages?.find((p) => p.type === "page");
 if (!page) {
-  console.error(`No LabForge window on debug port ${PORT}. Start the dev app with --remote-debugging-port=${PORT}.`);
+  console.error(`No Labmoss window on debug port ${PORT}. Start the dev app with --remote-debugging-port=${PORT}.`);
   process.exit(2);
 }
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((r, j) => {
   ws.addEventListener("open", r);
   ws.addEventListener("error", j);
+});
+ws.addEventListener("close", () => {
+  console.error("FAIL  lost the connection to the app (did it restart, or the PC sleep?). The suites after this point did not run.");
+  process.exit(1);
 });
 let seq = 0;
 function cdp(method, params = {}) {
@@ -96,7 +104,7 @@ const assert = (cond, msg) => {
 // ---------- fixtures ----------
 
 const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-const root = join(tmpdir(), `labforge-e2e-${stamp}`);
+const root = join(tmpdir(), `labmoss-e2e-${stamp}`);
 const CHECK_PY = `import hashlib, json, os
 names = sorted(os.listdir("."))
 print("files:", names)
@@ -176,17 +184,17 @@ function tinyPdf(texts) {
 async function newChat(projectId, permissionMode, title) {
   return invoke("save_chat", { input: { projectId, agent: "builtin", title, permissionMode } });
 }
-/** Send a message and wait for the turn to end; returns the turn's assistant parts. */
-async function turn(chatId, text) {
+/** Send a message and wait for the turn to end; returns the turn's assistant parts. `approve` lists tools to allow. */
+async function turn(chatId, text, approve = []) {
   const before = (await invoke("get_messages", { chatId })).length;
   await invoke("send_message", { chatId, text });
   const t0 = Date.now();
   for (;;) {
     await new Promise((s) => setTimeout(s, 3000));
     const st = (await invoke("chat_statuses")).find((x) => x.chatId === chatId);
-    if (st?.state === "waiting_approval") throw new Error("the turn is waiting for an approval");
     const msgs = await invoke("get_messages", { chatId });
-    const done = !st || st.state === "idle" || st.state === "error";
+    if (st?.state === "waiting_approval") await approvePending(chatId, msgs, approve);
+    const done = !st || st.state === "idle" || st.state === "error" || st.state === "waiting_run";
     if (done && msgs.length > before + 1 && Date.now() - t0 > 4000) {
       const parts = msgs.slice(before).filter((m) => m.role === "assistant").flatMap((m) => m.parts);
       if (st?.state === "error") throw new Error(`turn error: ${st.message}`);
@@ -195,12 +203,20 @@ async function turn(chatId, text) {
     if (Date.now() - t0 > TURN_TIMEOUT_MS) throw new Error(`turn still ${st?.state} after ${TURN_TIMEOUT_MS / 60000} min`);
   }
 }
+async function approvePending(chatId, msgs, approve) {
+  const p = msgs.flatMap((m) => m.parts).find((x) => x.type === "tool" && x.status === "pending_approval");
+  if (!p) return;
+  // "run_shell:python train.py" allows that one command only.
+  const ok = approve.includes(p.name) || approve.includes(`${p.name}:${(JSON.parse(p.input || "{}").command ?? "").trim()}`);
+  if (!ok) throw new Error(`the turn is waiting for an approval: ${p.name} ${p.input}`);
+  await invoke("approve_tool", { chatId, callId: p.id, approved: true });
+}
 const toolCalls = (parts, name) => parts.filter((p) => p.type === "tool" && p.name === name);
 const answerText = (parts) => parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
 
 // ---------- suites ----------
 
-console.log(`LabForge E2E ${stamp} — fixtures in ${root}\n`);
+console.log(`Labmoss E2E ${stamp} — fixtures in ${root}\n`);
 let kaggleReady = false;
 
 if (ONLY.includes("creds")) {
@@ -240,6 +256,112 @@ if (ONLY.includes("local")) {
   });
 }
 
+// Shells, live progress and failure explanations on this PC: no network, no model.
+if (ONLY.includes("runs")) {
+  const { dir } = makeProject("runs");
+  writeFileSync(join(dir, "slow.py"), `import json, time
+for i in range(1, 11):
+    print("::lf::", json.dumps({"step": i, "of": 10, "loss": 1 / i}), flush=True)
+    print("working on", i, flush=True)
+    time.sleep(1.5)
+`);
+  writeFileSync(join(dir, "nopkg.py"), "import lf_package_that_does_not_exist\n");
+  const p = await newProject("runs", dir, "local");
+  const go = (command, extra = {}) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command, gpu: false, ...extra } });
+  await check("runs", "every line of a multi-line command runs", async () => {
+    const r = await waitRun((await go('echo first\npython -c "print(\'second\')"\necho third')).id);
+    const log = await runLog(r.id);
+    assert(r.status === "succeeded", `status ${r.status}\n${log}`);
+    for (const w of ["first", "second", "third"]) assert(log.includes(w), `"${w}" is missing from the log:\n${log}`);
+  });
+  await check("runs", "a PowerShell command runs", async () => {
+    const r = await waitRun((await go("Get-ChildItem -Name | ForEach-Object { \"item:$_\" }")).id);
+    const log = await runLog(r.id);
+    assert(r.status === "succeeded" && log.includes("item:slow.py"), `status ${r.status}\n${log}`);
+  });
+  await check("runs", "progress shows the step, the total and the time left", async () => {
+    const r = await go("python slow.py");
+    let seen = null;
+    for (let i = 0; i < 40 && !seen; i++) {
+      await new Promise((s) => setTimeout(s, 700));
+      const x = await invoke("run_progress", { id: r.id });
+      if (x.stage === "running" && x.step >= 2) seen = x;
+      if (x.stage === "done") break;
+    }
+    assert(seen, "never saw a running step");
+    assert(seen.total === 10 && seen.leftMs > 0 && seen.tail.length, JSON.stringify(seen));
+    const end = await waitRun(r.id);
+    assert(end.status === "succeeded", end.status);
+    return `step ${seen.step} of ${seen.total}, ${Math.round(seen.leftMs / 1000)} s left`;
+  });
+  await check("runs", "a failed run is explained", async () => {
+    const r = await waitRun((await go("python nopkg.py")).id);
+    assert(r.status === "failed", r.status);
+    const f = await invoke("run_failure", { id: r.id });
+    assert(f?.kind === "missing_package" && f.title.includes("lf_package_that_does_not_exist"), JSON.stringify(f));
+    return f.title;
+  });
+}
+
+// Datasets through the agent: the Hub, Kaggle, and optionally a private Hub dataset.
+if (ONLY.includes("data")) {
+  const { dir } = makeProject("data");
+  const p = await newProject("data", dir, "local");
+  const want = ["hf:scikit-learn/iris", ...(kaggleReady ? ["kaggle:uciml/iris"] : []), ...(HF_PRIVATE ? [`hf:${HF_PRIVATE}`] : [])];
+  for (const key of want) {
+    await check("data", `the agent downloads ${key}`, async () => {
+      const c = await newChat(p.id, "auto", `E2E ${key}`);
+      const parts = await turn(c.id, `Call get_dataset for ${key} and tell me the path. Do nothing else.`);
+      const t = toolCalls(parts, "get_dataset").at(-1);
+      assert(t?.status === "done", `get_dataset: ${t?.status} ${(t?.output ?? answerText(parts)).slice(0, 300)}`);
+      const d = (await invoke("list_datasets", { projectId: p.id })).find((x) => x.key === key);
+      assert(d?.present && d.files > 0 && existsSync(d.path), `not on disk: ${JSON.stringify(d)}`);
+      return `${d.files} files, ${d.bytes} bytes`;
+    });
+  }
+  await check("data", "find_dataset searches the Hub and Kaggle", async () => {
+    const c = await newChat(p.id, "auto", "E2E find");
+    const parts = await turn(c.id, 'Call find_dataset with query "iris flowers" once and list what it returned. Do nothing else.');
+    const t = toolCalls(parts, "find_dataset").at(-1);
+    assert(t?.status === "done", `find_dataset: ${t?.status} ${t?.output ?? ""}`);
+    assert(/hf:/.test(t.output) && (!kaggleReady || /kaggle:/.test(t.output)), t.output.slice(0, 400));
+  });
+}
+
+// A run that fails and that the agent must repair by itself, across the notice turn.
+if (ONLY.includes("recover")) {
+  const { dir } = makeProject("recover");
+  mkdirSync(join(dir, "data"), { recursive: true });
+  writeFileSync(join(dir, "data", "train.csv"), "x,y\n1,2\n2,4\n3,6\n");
+  writeFileSync(join(dir, "train.py"), `import csv, json
+rows = list(csv.DictReader(open("data/training.csv")))
+slope = sum(float(r["y"]) for r in rows) / sum(float(r["x"]) for r in rows)
+print("::lf::", json.dumps({"step": 1, "slope": slope}))
+`);
+  const p = await newProject("recover", dir, "local");
+  await check("recover", "the agent explains a failed run, fixes the cause and reruns", async () => {
+    const APPROVE = ["launch_run", "run_shell:python train.py"];
+    const c = await newChat(p.id, "auto", "E2E recover");
+    await turn(c.id, 'Launch "python train.py" with launch_run exactly as it is and wait for it. If it fails, fix it and run it again until it works.', APPROVE);
+    const t0 = Date.now();
+    for (;;) {
+      await new Promise((s) => setTimeout(s, 4000));
+      const runs = (await invoke("list_runs", { projectId: p.id })).filter((r) => r.chatId === c.id);
+      const msgs = await invoke("get_messages", { chatId: c.id });
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id);
+      if (st?.state === "waiting_approval") await approvePending(c.id, msgs, APPROVE);
+      const ok = runs.find((r) => r.status === "succeeded");
+      if (ok) {
+        assert(runs.some((r) => r.status === "failed"), "the first run should have failed");
+        return `${runs.length} runs, slope ${ok.metrics.slope}`;
+      }
+      if (Date.now() - t0 > TURN_TIMEOUT_MS) {
+        throw new Error(`no successful run: ${runs.map((r) => r.status).join(", ")}; chat ${st?.state ?? "idle"}; ${answerText(msgs.flatMap((m) => m.parts)).slice(-300)}`);
+      }
+    }
+  });
+}
+
 if (ONLY.includes("kaggle") && kaggleReady) {
   // Small project: the code is embedded in the notebook.
   const small = makeProject("kaggle-small");
@@ -258,7 +380,12 @@ if (ONLY.includes("kaggle") && kaggleReady) {
   });
   await check("kaggle", "large new project creates its code dataset and pushes", async () => {
     const r = await launch(pb.id, "kaggle");
-    const log = await runLog(r.id);
+    // It may wait for the small run to leave Kaggle's queue first.
+    let log = "";
+    for (let i = 0; i < 180 && !/code dataset ready|launch failed/.test(log); i++) {
+      if (i) await new Promise((s) => setTimeout(s, 5000));
+      log = await runLog(r.id);
+    }
     assert(/code dataset ready/.test(log), `no dataset upload in the log:\n${log}`);
     launches.push({ name: "large project runs on Kaggle (new dataset)", id: r.id, sha: big.sha });
     return (log.match(/code dataset ready[^\n]*/) ?? [""])[0];
@@ -271,9 +398,17 @@ if (ONLY.includes("kaggle") && kaggleReady) {
     launches.push({ name: "large project runs on Kaggle (new version)", id: r.id, sha: big.sha });
     return v ? `version ${v[1]}` : "";
   });
+  await check("kaggle", "a Kaggle dataset is attached to the run", async () => {
+    const r = await invoke("launch_run", { input: {
+      projectId: ps.id, backend: "kaggle", gpu: false, datasets: ["kaggle:uciml/iris"],
+      command: "python check.py && find /kaggle/input -name '*.csv'",
+    } });
+    launches.push({ name: "the attached dataset is under /kaggle/input", id: r.id, sha: null, has: ".csv" });
+  });
   // Kaggle runs queue and take minutes: wait for all of them together.
   await Promise.all(launches.map((l) => check("kaggle", l.name, async () => {
-    const { run } = await expectSuccess(l.id, { sha: l.sha });
+    const { run, log } = await expectSuccess(l.id, { sha: l.sha });
+    if (l.has) assert(log.includes("/kaggle/input/") && log.includes(l.has), `no ${l.has} under /kaggle/input:\n${log.slice(-600)}`);
     const t = run.handle?.timing ?? {};
     assert(typeof t.pushedAt === "number", "no queue timing recorded");
     assert(typeof t.queueMs === "number", `no queue time (timing ${JSON.stringify(t)})`);
@@ -343,6 +478,30 @@ if (ONLY.includes("papers")) {
     await invoke("delete_project_paper", { id: a.id });
     assert((await invoke("list_project_papers", { projectId: pid })).length === 0, "delete left the paper");
   });
+  await check("papers", "search covers arXiv and other publishers", async () => {
+    const { papers, notes } = await invoke("search_papers", { query: "protein structure prediction deep learning", max: 15 });
+    const hosts = new Set(papers.map((p) => (p.url.includes("arxiv.org") ? "arxiv" : "other")));
+    assert(hosts.size === 2, `only ${[...hosts]}; ${notes.join(" ")}`);
+    return `${papers.length} papers`;
+  });
+  for (const [what, reference] of [
+    ["a DOI", "10.1038/s41586-021-03819-2"],
+    ["an arXiv link", "https://arxiv.org/abs/2106.09685"],
+    ["a paper page", "https://aclanthology.org/N19-1423/"],
+  ]) {
+    await check("papers", `${what} becomes a saved PDF`, async () => {
+      const r = await invoke("get_paper", { projectId: pid, reference });
+      assert(r.paper.pdfPath, r.noPdf ?? "no PDF");
+      const f = readFileSync(join(root, "files", r.paper.pdfPath));
+      assert(f.subarray(0, 1024).includes("%PDF-"), "not a PDF");
+      return `${r.paper.pdfPath}, ${Math.round(f.length / 1024)} KB`;
+    });
+  }
+  await check("papers", "a paper without an open copy keeps its details", async () => {
+    const r = await invoke("get_paper", { projectId: pid, reference: "10.1016/j.neunet.2014.09.003" });
+    assert(r.paper.title && (r.paper.pdfPath || r.noPdf), "no title or reason");
+    return r.paper.pdfPath ?? r.noPdf;
+  });
 }
 
 if (ONLY.includes("agent")) {
@@ -379,7 +538,48 @@ if (ONLY.includes("agent")) {
   });
 }
 
-// Stop a Kaggle run from LabForge: the run's notebook is replaced by a CPU stub.
+// A helper picked with / in the message, on Labmoss and on an installed agent CLI (--cli pi).
+if (ONLY.includes("subagents")) {
+  const { dir } = makeProject("subagents");
+  const p = await newProject("subagents", dir, "local");
+  const ask = "Which loss values does check.py print? Use the explorer.\n\nUsing: `/explorer` (agent)";
+  const explore = async (name) => {
+    const c = await newChat(p.id, "auto", name);
+    const parts = await turn(c.id, ask);
+    const d = toolCalls(parts, "delegate").at(-1);
+    assert(d?.status === "done" && d.input.includes("explorer"), `delegate: ${d?.status} ${d?.output ?? answerText(parts)}`);
+    assert(/0\.25/.test(answerText(parts)), `the answer misses the values: ${answerText(parts).slice(0, 300)}`);
+  };
+  await check("subagents", "a mentioned helper does the work", () => explore("E2E explorer"));
+  if (CLI) {
+    await check("subagents", `the helper runs on ${CLI}`, async () => {
+      const was = (await invoke("get_settings"))["agents.roles"]?.explorer ?? { runsOn: null, providerId: null, model: null, tools: null };
+      await invoke("save_agent_role", { name: "explorer", config: { runsOn: CLI, providerId: null, model: null, tools: null } });
+      try { await explore(`E2E explorer on ${CLI}`); } finally { await invoke("save_agent_role", { name: "explorer", config: was }); }
+    });
+  }
+}
+
+// Several Kaggle runs at once: one goes into Kaggle's queue, the others wait in Labmoss.
+if (ONLY.includes("queue") && kaggleReady) {
+  const p = await newProject("queue", makeProject("queue").dir, "kaggle");
+  await check("queue", "later Kaggle runs wait for their turn, then run", async () => {
+    const [a, b, c] = await Promise.all([1, 2, 3].map((n) => invoke("launch_run", { input: { projectId: p.id, backend: "kaggle", command: "python check.py", gpu: false, note: `queue ${n}` } })));
+    const order = [a, b, c].sort((x, y) => x.createdAt - y.createdAt || (x.id < y.id ? -1 : 1));
+    const held = (await Promise.all(order.slice(1).map((r) => invoke("get_run", { id: r.id })))).filter((r) => r.handle?.waiting);
+    assert(held.length, "no run waited");
+    assert(/^Waiting for its turn: queue \d is still/.test(held[0].note), held[0].note);
+    // The last one is stopped while it waits: nothing of it reaches Kaggle.
+    const stopped = await invoke("cancel_run", { id: order[2].id });
+    assert(stopped.status === "cancelled" && !stopped.externalUrl, `${stopped.status} ${stopped.externalUrl ?? ""}`);
+    const [x, y] = [await waitRun(order[0].id), await waitRun(order[1].id)];
+    assert(x.status === "succeeded" && y.status === "succeeded", `${x.status} ${x.note}, ${y.status} ${y.note}`);
+    assert(y.metrics.loss === 0.25, JSON.stringify(y.metrics));
+    return `${held.length} waited; second pushed ${Math.round((y.handle.timing.pushedAt - x.handle.timing.pushedAt) / 1000)} s after the first`;
+  });
+}
+
+// Stop a Kaggle run from Labmoss: the run's notebook is replaced by a CPU stub.
 if (ONLY.includes("kstop") && kaggleReady) {
   const fx = makeProject("kaggle-stop");
   writeFileSync(join(fx.dir, "sleep.py"), 'import time\nprint("sleeping")\ntime.sleep(1200)\n');

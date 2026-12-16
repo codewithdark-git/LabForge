@@ -33,7 +33,7 @@
   --animate-lf-slide-in: lf-slide-in 220ms var(--ease-out) both;
 }
 
-/* LabForge palette: warm neutral greys, one calm indigo accent used sparingly
+/* Labmoss palette: warm neutral greys, one calm indigo accent used sparingly
    (selection, links, live states). Primary actions are ink-on-paper, not coloured. */
 :root {
   --lf-chrome: #f3f2ef;

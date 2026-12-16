@@ -1,14 +1,15 @@
-//! Sub-agents: a nested tool loop with its own context and a read-only tool set, used by the
-//! `delegate` tool. The parent only sees the final answer, which keeps its context small
-//! (research and code exploration are the token-heavy parts of a turn). Progress lines are
-//! streamed into the parent's tool card.
+//! Sub-agents: a nested tool loop with its own context, tools and model, used by the `delegate` tool.
+//! The parent only sees the final answer, which keeps its context small (research and code exploration
+//! are the token-heavy parts of a turn). Lookups are streamed as lines into the parent's tool card;
+//! a call that writes or runs something is its own step in the chat, under the chat's approval rules.
+//! An agent set to run on an installed CLI (Pi, Codex, …) is handed over to [`super::external`].
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::builtin::{tool_schemas, Tools};
-use super::skills::AgentDef;
+use super::builtin::{guarded, tool_schemas, Gate, Tools, GATED};
+use super::skills::{Access, AgentDef};
+use crate::chats::TurnSink;
 use crate::llm::{self, Provider};
-use crate::state::SharedState;
 
 /// Tool steps one sub-agent may take.
 const SUB_MAX_STEPS: usize = 14;
@@ -25,7 +26,7 @@ fn cap(s: &str, n: usize) -> String {
 }
 
 fn one_line(args: &Value) -> String {
-    for k in ["query", "path", "url", "dataset", "name", "run_id"] {
+    for k in ["query", "path", "url", "command", "paper", "dataset", "name", "run_id"] {
         if let Some(v) = args.get(k).and_then(Value::as_str) {
             return v.chars().take(80).collect();
         }
@@ -33,29 +34,62 @@ fn one_line(args: &Value) -> String {
     String::new()
 }
 
-/// Run one sub-agent to completion. `progress` receives the running log after every step.
+/// Run one sub-agent to completion; `call_id` is the delegate step in `sink` that shows its progress.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     tools: &Tools,
-    st: &SharedState,
+    gate: &Gate,
     provider: &Provider,
     model: &str,
     def: &AgentDef,
     task: &str,
     cancel: &CancellationToken,
-    mut progress: impl FnMut(&str),
+    sink: &mut TurnSink,
+    call_id: &str,
 ) -> Result<String, String> {
+    let st = tools.state();
+    if let Some(cli) = &def.runs_on {
+        let (tx, mut rx) = tokio::sync::watch::channel(String::new());
+        let run = super::external::run_task(tools.app(), st, cli, tools.project(), def, task, cancel, move |log| {
+            let _ = tx.send(log);
+        });
+        tokio::pin!(run);
+        return loop {
+            tokio::select! {
+                r = &mut run => break r.map(|a| cap(&a, ANSWER_CAP)),
+                Ok(()) = rx.changed() => {
+                    let log = rx.borrow_and_update().clone();
+                    sink.tool_update(call_id, "running", Some(&log));
+                }
+            }
+        };
+    }
+    // The agent's own provider and model, else the chat's.
+    let own = def.provider_id.as_deref().map(|id| llm::get_provider(st, id)).transpose().map_err(|e| e.to_string())?;
+    let model = match (&def.model, &own) {
+        (Some(m), _) => m.clone(),
+        (None, Some(p)) if p.id != provider.id => {
+            p.default_model.clone().filter(|m| !m.is_empty()).ok_or_else(|| format!("The {} agent uses {}, which has no default model. Pick a model for the agent.", def.name, p.name))?
+        }
+        _ => model.to_string(),
+    };
+    let (provider, model) = (own.as_ref().unwrap_or(provider), model.as_str());
     let schemas: Vec<Value> =
         tool_schemas().into_iter().filter(|t| def.tools.iter().any(|n| t["function"]["name"] == n.as_str())).collect();
     let system = format!(
-        "{}\n\nYou are the \"{}\" sub-agent inside LabForge, working for the main research agent on project \"{}\" \
-         (folder {}). You cannot change files or launch runs. Work efficiently (at most {SUB_MAX_STEPS} tool steps), \
+        "{}\n\nYou are the \"{}\" sub-agent inside Labmoss, working for the main research agent on project \"{}\" \
+         (folder {}). {} Work efficiently (at most {SUB_MAX_STEPS} tool steps), \
          then reply with your final answer only: it is returned verbatim to the main agent, so make it self-contained \
          and cite sources (arXiv ids, Hub repo ids, file paths with line numbers).",
         def.prompt,
         def.name,
         tools.project_name(),
-        tools.project_path()
+        tools.project_path(),
+        match def.access() {
+            Access::Read => "You cannot change files or launch runs.",
+            Access::Write => "You can edit project files but not run anything.",
+            Access::Run => "Commands run on this Windows PC; the user may have to approve them.",
+        }
     );
     let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": task})];
     let mut log = String::new();
@@ -87,6 +121,16 @@ pub(crate) async fn run(
         for t in &c.tool_calls {
             let args: Value = serde_json::from_str(&t.arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
             let allowed = def.tools.iter().any(|n| n == &t.name);
+            // Anything that changes something is a step of its own, with the main agent's rules.
+            if allowed && GATED.contains(&t.name.as_str()) {
+                let id = format!("{call_id}-{step}-{}", t.id);
+                sink.tool_start(&id, &t.name, &serde_json::to_string_pretty(&args).unwrap_or_default());
+                let Some(text) = guarded(sink, tools, gate, &id, &t.name, &args, cancel).await else { return Err("Cancelled".into()) };
+                log.push_str(&format!("{} {} {}\n", if text.starts_with("Error") || text.starts_with("User denied") { "✗" } else { "✓" }, t.name, one_line(&args)));
+                sink.tool_update(call_id, "running", Some(&log));
+                messages.push(json!({"role": "tool", "tool_call_id": t.id, "name": t.name, "content": cap(&text, SUB_RESULT_CAP)}));
+                continue;
+            }
             let result = if allowed {
                 tokio::select! {
                     r = tools.execute(&t.name, &args, cancel) => r,
@@ -100,7 +144,7 @@ pub(crate) async fn run(
                 Err(e) => ("✗", format!("Error: {e}")),
             };
             log.push_str(&format!("{mark} {} {}\n", t.name, one_line(&args)));
-            progress(&log);
+            sink.tool_update(call_id, "running", Some(&log));
             messages.push(json!({"role": "tool", "tool_call_id": t.id, "name": t.name, "content": cap(&text, SUB_RESULT_CAP)}));
         }
     }

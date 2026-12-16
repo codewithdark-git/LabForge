@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AgentId = "builtin" | "mlintern" | "claude" | "codex" | "pi" | "opencode";
 export type ExternalAgentId = Exclude<AgentId, "builtin" | "mlintern">;
-/** Agents that run inside LabForge on the user's LLM providers. */
+/** Agents that run inside Labmoss on the user's LLM providers. */
 export const isBuiltinAgent = (a: string) => a === "builtin" || a === "mlintern";
 export type Backend = "local" | "kaggle" | "colab";
 export type RunStatus =
@@ -93,7 +93,7 @@ export interface Message {
   hidden?: boolean;
 }
 
-export type ChatState = "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "error";
+export type ChatState = "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "paused" | "error";
 export interface ChatStatus { chatId: string; state: ChatState; message: string; updatedAt: number }
 
 export interface Notice {
@@ -159,14 +159,15 @@ export interface ProviderTest { ok: boolean; models: string[]; error?: string | 
 export interface GoogleStatus {
   signedIn: boolean; email?: string | null; name?: string | null; picture?: string | null;
   clientConfigured: boolean; clientId?: string | null;
-  /** Sign-in uses the OAuth client built into this LabForge build; no user setup needed. */
+  /** Sign-in uses the OAuth client built into this Labmoss build; no user setup needed. */
   builtIn: boolean;
 }
 export interface KaggleStatus { configured: boolean; username?: string | null; cliInstalled: boolean; cliVersion?: string | null }
 
 export interface Paper {
   id: string; title: string; authors: string[]; summary: string; published: string;
-  url: string; pdfUrl?: string | null; source: "arxiv";
+  url: string; pdfUrl?: string | null; source: string;
+  doi?: string | null; venue?: string | null; citations?: number | null;
 }
 
 /** The project map the agent gets at the start of each turn. */
@@ -178,10 +179,36 @@ export interface ContextMap {
 export interface SavedPaper {
   id: string; projectId: string; title: string; authors: string[]; year?: string | null;
   source?: string | null; url?: string | null; note?: string | null; chatId?: string | null;
+  /** The PDF inside the project, when one was saved. */
+  pdfPath?: string | null;
   createdAt: number; updatedAt: number;
 }
 export interface PaperInput {
   title: string; authors: string[]; year?: string | null; source?: string | null; url?: string | null; note?: string | null;
+}
+
+/** A dataset a project used: found or downloaded by the agent, or attached to a run. */
+export interface SavedDataset {
+  projectId: string; key: string; source: "hf" | "kaggle" | "competition" | "web";
+  path?: string | null; bytes: number; files: number; license?: string | null; url: string;
+  chatId?: string | null; createdAt: number;
+  /** The download is complete and still on this PC. */
+  present: boolean;
+  runs: string[];
+}
+
+/** Why a run failed, read from its log by Labmoss. */
+export interface RunFailure {
+  kind: string; title: string; evidence?: string | null; cause: string; next: string; user: string;
+  /** Failures of this kind in a row in the chat, this one included. */
+  attempt: number;
+}
+
+/** Where a run is right now (the same for Kaggle and this PC). */
+export interface RunProgress {
+  stage: "preparing" | "queued" | "running" | "finishing" | "done";
+  reason?: string | null; step?: number | null; total?: number | null; unit: "step" | "epoch";
+  elapsedMs?: number | null; leftMs?: number | null; tail: string[];
 }
 
 export interface LaunchInput {
@@ -241,9 +268,13 @@ export interface ResearchOverview {
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
-export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean }
+export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean;
+  /** Installed agent CLI it runs on; null = Labmoss. */
+  runsOn?: ExternalAgentId | null; providerId?: string | null; model?: string | null }
+/** The user's choices for one sub-agent; null = as defined. */
+export interface RoleConfig { runsOn: ExternalAgentId | null; providerId: string | null; model: string | null; tools: string[] | null }
 /** Tools a custom sub-agent may use. */
-export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "fetch_url", "hf_search", "hf_dataset_info", "use_skill", "run_status", "research_state"];
+export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell"];
 
 export const api = {
   // settings
@@ -281,6 +312,11 @@ export const api = {
   detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
   saveAgentConfig: (id: ExternalAgentId, config: AgentConfigInput) =>
     invoke<AgentInfo>("save_agent_config", { id, config }),
+  /** Ask the installed agent one short question, read-only, in an empty folder. */
+  testAgent: (id: ExternalAgentId) => invoke<{ ok: boolean; message: string; ms: number }>("test_agent", { id }),
+  webSearchStatus: () => invoke<{ provider: "brave" | "tavily"; configured: boolean }>("web_search_status"),
+  /** key: null keeps the saved one, "" removes it. A new key is tried before it is saved. */
+  saveWebSearch: (provider: "brave" | "tavily", key: string | null) => invoke<{ provider: "brave" | "tavily"; configured: boolean }>("save_web_search", { provider, key }),
   openAgentTerminal: (id: ExternalAgentId, projectId: string) =>
     invoke<void>("open_agent_terminal", { id, projectId }),
 
@@ -321,17 +357,28 @@ export const api = {
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
   getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
+  runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
+  /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
+  moveRun: (id: string, accelerator: string | null) => invoke<Run>("move_run", { id, accelerator }),
   cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
   abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
   deleteRun: (id: string) => invoke<void>("delete_run", { id }),
   runDirPath: (id: string) => invoke<string>("run_dir_path", { id }),
 
   // literature
-  searchPapers: (query: string, max = 15) => invoke<Paper[]>("search_papers", { query, max }),
+  searchPapers: (query: string, max = 15) => invoke<{ papers: Paper[]; notes: string[] }>("search_papers", { query, max }),
+  /** Find one paper (DOI, arXiv id, link or title), save its open PDF into the project and list it. */
+  getPaper: (projectId: string, reference: string) => invoke<{ paper: SavedPaper; noPdf?: string | null }>("get_paper", { projectId, reference }),
   projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
   deleteProjectPaper: (id: string) => invoke<void>("delete_project_paper", { id }),
+
+  // datasets
+  listDatasets: (projectId: string) => invoke<SavedDataset[]>("list_datasets", { projectId }),
+  deleteDataset: (projectId: string, key: string, files: boolean) => invoke<void>("delete_dataset", { projectId, key, files }),
+  datasetsDir: () => invoke<{ path: string; free: number | null }>("datasets_dir"),
 
   // hugging face
   hfStatus: () => invoke<HfStatus>("hf_status"),
@@ -356,6 +403,7 @@ export const api = {
   setSkillEnabled: (name: string, enabled: boolean) => invoke<void>("set_skill_enabled", { name, enabled }),
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
   saveAgentDef: (d: { name: string; description: string; tools: string[]; prompt: string }) => invoke<AgentDef>("save_agent_def", d),
+  saveAgentRole: (name: string, config: RoleConfig) => invoke<AgentDef>("save_agent_role", { name, config }),
   deleteAgentDef: (name: string) => invoke<void>("delete_agent_def", { name }),
 
   // project files (right panel) and attachments

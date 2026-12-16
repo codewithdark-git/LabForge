@@ -177,6 +177,11 @@ pub fn python_setting(st: &SharedState) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// The Python chosen in Settings, else the one found on this PC (remembered after the first look).
+pub fn local_python(st: &SharedState) -> Option<PathBuf> {
+    detect_python(st, false)
+}
+
 fn detect_python(st: &SharedState, refresh: bool) -> Option<PathBuf> {
     if let Some(p) = python_setting(st) {
         return Some(p);
@@ -364,14 +369,14 @@ pub fn find_kaggle_cli(python: Option<&Path>) -> Option<(proc::Launch, String)> 
 /// `kaggle --version` → "2.2.5".
 pub async fn kaggle_cli_version(l: &proc::Launch) -> Option<String> {
     // Kaggle CLI 1.x authenticates on import and exits before printing the
-    // version when no kaggle.json exists (LabForge never writes one). Placeholder
+    // version when no kaggle.json exists (Labmoss never writes one). Placeholder
     // credentials and a throwaway config dir let the probe run offline without
     // reading or creating ~/.kaggle.
-    let probe_cfg = std::env::temp_dir().join("labforge-kaggle-probe");
+    let probe_cfg = std::env::temp_dir().join("labmoss-kaggle-probe");
     let _ = std::fs::create_dir_all(&probe_cfg);
     let mut c = proc::command_for(l);
     c.arg("--version")
-        .env("KAGGLE_USERNAME", "labforge-probe")
+        .env("KAGGLE_USERNAME", "labmoss-probe")
         .env("KAGGLE_KEY", "0")
         .env("KAGGLE_CONFIG_DIR", &probe_cfg)
         .env_remove("KAGGLE_API_TOKEN")
@@ -563,6 +568,7 @@ fn std_capture(program: &Path, args: &[&str], timeout: Duration) -> Option<ProcO
         .spawn()
         .ok()?;
     let pid = child.id();
+    proc::tie_to_app(Some(pid));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());

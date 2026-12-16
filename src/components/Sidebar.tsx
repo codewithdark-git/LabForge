@@ -13,9 +13,7 @@ import { useChats } from "../lib/chats";
 import { COMPUTE_HINT, COMPUTE_LABEL, projectCompute, useLive } from "../lib/status";
 import { Dot, ErrorNote, IconButton, Input, RelTime, SectionHeader, Skeleton, Tooltip, cn, useNow, FOCUS_RING } from "./ui";
 import StatusBadge from "./StatusBadge";
-import { MenuItem, MenuLabel, Popover } from "./PermissionPicker";
 import ChatMenu from "./ChatMenu";
-import Brand from "./Brand";
 import { AppVersion } from "./SupportDialog";
 
 // The sidebar sits on the chrome layer: rows use the chrome-hover / chrome-selected tokens.
@@ -113,11 +111,6 @@ function ProjectInitial({ p }: { p: Project }) {
   );
 }
 
-/** mt-2 + h-11 puts the brand on the same centre line as the top bar inside the inset sheet. */
-function SidebarBrand() {
-  return <Brand dragRegion className="mt-2 h-11 shrink-0 px-4" />;
-}
-
 /** The shared section label, fitted to the sidebar: 28px tall, label on the row-icon column, action on the row-action column. */
 function SectionLabel({ children, actions }: { children: ReactNode; actions?: ReactNode }) {
   return <SectionHeader title={children} actions={actions} className="mb-0 min-h-7 shrink-0 pl-4 pr-3" />;
@@ -196,44 +189,6 @@ const PROJECT_PAGES: { view: View; label: string; icon: typeof MessagesSquare }[
   { view: "skills", label: "Skills", icon: Sparkles },
   { view: "project-settings", label: "Settings", icon: SlidersHorizontal },
 ];
-
-export function NewChatMenu({
-  children, triggerClass, align = "end", full,
-}: { children: ReactNode; triggerClass?: string; align?: "start" | "end"; full?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const creating = useChats((s) => s.creating);
-  const create = (agent: "builtin" | "mlintern") => { setOpen(false); void useChats.getState().create(agent); };
-  return (
-    <Tooltip content="New chat" suppress={open} className={cn("min-w-0", full && "flex w-full")}>
-    <Popover
-      open={open}
-      onOpenChange={setOpen}
-      side="bottom"
-      align={align}
-      disabled={creating}
-      triggerLabel="New chat"
-      triggerClass={triggerClass}
-      full={full}
-      trigger={children}
-      panelClass="w-72"
-    >
-      <MenuLabel>New chat with</MenuLabel>
-      <MenuItem
-        icon={<Bot />}
-        label="Agent"
-        hint="Reads and edits your code, runs experiments on this PC or Kaggle, and reports results."
-        onSelect={() => create("builtin")}
-      />
-      <MenuItem
-        icon={<GraduationCap />}
-        label="ML Intern"
-        hint="An ML engineer for the Hugging Face ecosystem: finds papers, models and datasets, trains and pushes to the Hub."
-        onSelect={() => create("mlintern")}
-      />
-    </Popover>
-    </Tooltip>
-  );
-}
 
 /** Small glyph after a chat title for chats that are not the plain Agent. */
 function ChatKind({ c }: { c: Chat }) {
@@ -443,6 +398,8 @@ function ChatList() {
 function ProjectNav({ project }: { project: Project }) {
   const { view, setView, closeProject } = useApp();
   const signal = useProjectSignals()[project.id];
+  // Which agent it talks to is chosen in the new chat itself.
+  const creating = useChats((s) => s.creating);
   return (
     <nav className="flex min-h-0 flex-1 animate-lf-fade flex-col" aria-label={`Project ${project.name}`}>
       <div className="space-y-px px-2">
@@ -464,14 +421,10 @@ function ProjectNav({ project }: { project: Project }) {
         </Tooltip>
 
         <div className="pt-1">
-          <NewChatMenu
-            align="start"
-            full
-            triggerClass={cn("h-8 justify-start gap-3 px-2 text-[13px] text-fg", CHROME_ICON)}
-          >
+          <button type="button" disabled={creating} onClick={() => void useChats.getState().create("builtin")} className={cn(ROW, ROW_IDLE, "text-fg")}>
             <SquarePen className="size-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate text-left">New chat</span>
-          </NewChatMenu>
+          </button>
         </div>
 
         {PROJECT_PAGES.map((pg) => (
@@ -489,11 +442,10 @@ function ProjectNav({ project }: { project: Project }) {
 
 // ---------- sidebar ----------
 
-/** The sidebar's frame while the app starts: the brand and rows shaped like the nav. */
+/** The sidebar's frame while the app starts: rows shaped like the nav. */
 export function SidebarSkeleton() {
   return (
-    <aside className="flex w-60 shrink-0 flex-col bg-chrome" aria-hidden>
-      <SidebarBrand />
+    <aside className="flex w-60 shrink-0 flex-col bg-chrome pt-1.5" aria-hidden>
       <div className="px-2">
         {["w-20", "w-24", "w-16", "w-20"].map((w, i) => (
           <div key={i} className="flex h-8 items-center gap-3 px-2">
@@ -524,8 +476,7 @@ export default function Sidebar({ onNewProject }: { onNewProject: () => void }) 
   const view = useApp((s) => s.view);
   const inProject = projectOpen && !!project;
   return (
-    <aside className="flex w-60 shrink-0 flex-col bg-chrome" aria-label="Main">
-      <SidebarBrand />
+    <aside className="flex w-60 shrink-0 flex-col bg-chrome pt-1.5" aria-label="Main">
       {inProject ? <ProjectNav key={project.id} project={project} /> : <HomeNav onNewProject={onNewProject} />}
       <div className="shrink-0 p-2">
         <div className="flex h-8 items-center gap-1">

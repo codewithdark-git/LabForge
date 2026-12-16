@@ -1,25 +1,33 @@
-//! LabForge: an open-source (MIT) Windows workspace for research agents.
+//! Labmoss: an open-source (MIT) Windows workspace for research agents.
 pub mod agents;
 pub mod auth_google;
 pub mod chats;
 pub mod commands;
 pub mod context_map;
 pub mod compute;
+pub mod datasets;
 pub mod db;
 pub mod files;
+pub mod failure;
 pub mod hf;
+pub mod lifecycle;
 mod kaggle_auth;
 pub mod lit;
 pub mod llm;
 pub mod llm_guard;
 pub mod outbox;
 pub mod papers;
+pub mod scholar;
+pub mod websearch;
 mod pdf;
 pub mod proc;
+pub mod progress;
 pub mod secrets;
+pub mod shell;
 pub mod state;
 pub mod system;
 pub mod term;
+pub mod vision;
 
 use std::sync::{Arc, Mutex};
 
@@ -30,15 +38,24 @@ use state::{AppState, SharedState};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First: a second start only brings the running window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().expect("no app data dir");
             std::fs::create_dir_all(&data_dir)?;
+            // The app's first name, kept with the data folder and the saved keys.
             let conn = db::open(&data_dir.join("labforge.db"))?;
             let http = reqwest::Client::builder()
-                .user_agent(concat!("LabForge/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("Labmoss/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(std::time::Duration::from_secs(20))
                 .build()?;
             let st: SharedState = Arc::new(AppState {
@@ -50,15 +67,25 @@ pub fn run() {
                 chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
+            hf::keep_old_repos(&st);
             agents::skills::seed(&st);
+            agents::skills::unique_names(&st);
             agents::builtin::HUB_PRIVATE.store(
                 db::get_setting::<bool>(&st, "hf.private").unwrap_or(true),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            lifecycle::recover(&st);
             compute::resume_all(app.handle(), &st);
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && lifecycle::on_close_requested(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             // core
@@ -89,6 +116,7 @@ pub fn run() {
             commands::get_run_log,
             commands::get_run_metrics,
             commands::cancel_run,
+            commands::move_run,
             commands::abandon_run,
             commands::delete_run,
             commands::run_dir_path,
@@ -115,11 +143,18 @@ pub fn run() {
             agents::external::save_agent_config,
             agents::external::open_agent_terminal,
             // literature
-            lit::search_papers,
+            scholar::search_papers,
+            scholar::get_paper,
             context_map::project_context,
             papers::list_project_papers,
             papers::save_project_paper,
             papers::delete_project_paper,
+            // datasets
+            failure::run_failure,
+            progress::run_progress,
+            datasets::list_datasets,
+            datasets::delete_dataset,
+            datasets::datasets_dir,
             // hugging face
             hf::hf_status,
             hf::hf_save,
@@ -139,7 +174,11 @@ pub fn run() {
             agents::skills::set_skill_enabled,
             agents::skills::list_agent_defs,
             agents::skills::save_agent_def,
+            agents::skills::save_agent_role,
             agents::skills::delete_agent_def,
+            agents::external::test_agent,
+            websearch::web_search_status,
+            websearch::save_web_search,
             // right panel and attachments
             files::list_dir,
             files::read_project_file,
@@ -152,10 +191,10 @@ pub fn run() {
             term::term_close,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building LabForge")
-        .run(|_, event| {
+        .expect("error while building Labmoss")
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                term::close_all();
+                lifecycle::stop_everything(app);
             }
         });
 }

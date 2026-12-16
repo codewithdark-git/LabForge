@@ -3,7 +3,7 @@
 //!      (the call `kaggle quota` makes), authenticated like kaggle_auth::verify
 //!      (Bearer for KGAT_ tokens, basic auth for legacy keys).
 //!   2. "cli": `kaggle quota --csv`.
-//!   3. "estimate": LabForge's own Kaggle GPU runs this week.
+//!   3. "estimate": Labmoss's own Kaggle GPU runs this week.
 //!
 //! Why the CLI path fails (CLI 2.2.5, `quota_view_cli`): the response is proto3 JSON,
 //! which omits zero values, so a week with no GPU use has no `timeUsed`; the SDK leaves
@@ -26,11 +26,11 @@
 //!
 //! Estimate assumption: Kaggle's GPU week resets every Saturday 00:00 UTC (the
 //! `quota_refresh_time` seen in #1209 and the commonly cited reset), with ~30 GPU
-//! hours per week. The estimate sums, for every Kaggle run launched by LabForge with
+//! hours per week. The estimate sums, for every Kaggle run launched by Labmoss with
 //! GPU on that was actually pushed to Kaggle, the part of [start, end] that falls in
 //! the current week (start = first seen running, else the time it was created, so
 //! queue time is over-counted rather than under-counted; end = now for live runs).
-//! Notebooks run outside LabForge are invisible to it, so the estimate is a floor.
+//! Notebooks run outside Labmoss are invisible to it, so the estimate is a floor.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -356,8 +356,8 @@ fn estimate(st: &SharedState, why: Option<String>) -> KaggleQuota {
         out
     };
     let used_s = estimate_used_s(&spans, start, now);
-    let mut detail = "Estimated from LabForge's own Kaggle GPU runs this week (Kaggle resets Saturday 00:00 UTC; \
-                      30 h/week assumed; notebooks run outside LabForge are not counted)"
+    let mut detail = "Estimated from Labmoss's own Kaggle GPU runs this week (Kaggle resets Saturday 00:00 UTC; \
+                      30 h/week assumed; notebooks run outside Labmoss are not counted)"
         .to_string();
     if let Some(w) = why {
         detail = format!("{detail}. Kaggle's own number is unavailable: {w}");

@@ -134,7 +134,7 @@ pub async fn capture(program: &Path, args: &[&str]) -> Option<String> {
     if out.status.success() || !e.is_empty() { Some(e) } else { None }
 }
 
-/// If LabForge was itself started from inside a Claude Code session (a terminal in
+/// If Labmoss was itself started from inside a Claude Code session (a terminal in
 /// Claude Code, or an agent launching it), that session's variables leak into every
 /// child and make a nested `claude` act as a sub-session of it (wrong auth, wrong
 /// base URL). Strip them so agent CLIs see the user's own configuration.
@@ -151,6 +151,101 @@ pub fn scrub_host_agent_env(c: &mut tokio::process::Command) {
         // A base URL inherited from a host session points at that session's proxy.
         if host_var || (nested && k == "ANTHROPIC_BASE_URL") {
             c.env_remove(k);
+        }
+    }
+}
+
+/// Tie a child to Labmoss: it and everything it starts end when Labmoss does, however
+/// Labmoss ends (quit, crash, Windows shutdown). Call right after spawning. A failure is
+/// not fatal: the child then only has the normal stop on quit.
+pub fn tie_to_app(pid: Option<u32>) {
+    let Some(pid) = pid.filter(|p| *p != 0) else { return };
+    #[cfg(windows)]
+    job::assign(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+#[cfg(windows)]
+mod job {
+    use std::sync::LazyLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    /// The one job of this app. Its handle is never closed, so Windows closes it when the
+    /// process ends and then ends every process in the job. Kept as an integer: a raw handle
+    /// is not Sync.
+    static JOB: LazyLock<isize> = LazyLock::new(|| unsafe { create() as isize });
+
+    /// A job whose processes end when its last handle closes; null on failure.
+    unsafe fn create() -> HANDLE {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return job;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return std::ptr::null_mut();
+        }
+        job
+    }
+
+    unsafe fn assign_to(job: HANDLE, pid: u32) -> bool {
+        if job.is_null() {
+            return false;
+        }
+        let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if p.is_null() {
+            return false; // already gone
+        }
+        let ok = AssignProcessToJobObject(job, p) != 0;
+        CloseHandle(p);
+        ok
+    }
+
+    pub fn assign(pid: u32) {
+        unsafe {
+            assign_to(*JOB as HANDLE, pid);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Closing the job ends the child and the process the child started.
+        #[test]
+        fn closing_the_job_ends_the_tree() {
+            let mut child = super::super::std_command("cmd.exe")
+                .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+                .spawn()
+                .unwrap();
+            unsafe {
+                let job = create();
+                assert!(!job.is_null());
+                assert!(assign_to(job, child.id()));
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                assert!(child.try_wait().unwrap().is_none(), "still running while the job is open");
+                CloseHandle(job);
+            }
+            let t = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(t.elapsed().as_secs() < 10, "child survived the job");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
 }

@@ -14,7 +14,8 @@ use crate::state::{SharedState, TurnHandle};
 pub const MAX_TOOL_OUTPUT: usize = 24_000;
 
 /// What the UI shows for a chat. Broadcast as "chat://status".
-/// state: "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "error"
+/// state: "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "paused" | "error"
+/// "paused": the last turn was cut off or held back; nothing happens until the user writes.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStatus {
@@ -31,12 +32,58 @@ pub fn emit_status(app: &AppHandle, state: &SharedState, chat_id: &str, st: &str
     let _ = app.emit("chat://status", &s);
 }
 
+/// Record a status without broadcasting it (startup, before the page listens).
+pub fn set_status_quiet(state: &SharedState, chat_id: &str, st: &str, message: &str) {
+    let s = ChatStatus { chat_id: chat_id.to_string(), state: st.to_string(), message: message.to_string(), updated_at: db::now_ms() };
+    state.chat_status.lock().unwrap().insert(chat_id.to_string(), s);
+}
+
+/// Chats the user has written in since the app started. Only these may take turns on their
+/// own when background work finishes; after a restart nothing continues until the user asks.
+static ARMED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn is_armed(chat_id: &str) -> bool {
+    ARMED.lock().unwrap().contains(chat_id)
+}
+
+/// Show background events in a chat without starting a turn: the cards are saved, the
+/// notices count as delivered, and the chat is paused until the user writes.
+pub fn post_notices(
+    app: &AppHandle,
+    state: &SharedState,
+    chat_id: &str,
+    parts: Vec<Part>,
+    notice_ids: &[String],
+    reason: &str,
+) -> anyhow::Result<()> {
+    let id = db::new_id("turn");
+    db::mark_notices_delivered(state, notice_ids, &id)?;
+    let msg = Message {
+        id: db::new_id("msg"),
+        chat_id: chat_id.to_string(),
+        role: "user".into(),
+        parts,
+        created_at: db::now_ms(),
+        hidden: true,
+    };
+    db::save_message(state, &msg)?;
+    // An interrupted turn stays the reason the chat is paused.
+    let keep = state.chat_status.lock().unwrap().get(chat_id).filter(|s| s.state == "paused").map(|s| s.message.clone());
+    let reason = keep.as_deref().unwrap_or(reason);
+    db::log_turn_start(state, &id, chat_id, "notice");
+    db::log_turn_end(state, &id, "paused", Some(reason));
+    let _ = app.emit("chat://update", &msg);
+    emit_status(app, state, chat_id, "paused", reason);
+    Ok(())
+}
+
 /// Why a turn started.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnOrigin {
     /// The user sent a message.
     User,
-    /// LabForge delivered background notices (run finished, …). The ids are marked
+    /// Labmoss delivered background notices (run finished, …). The ids are marked
     /// delivered with this turn's id before the agent runs, so each is delivered once.
     Notice { notice_ids: Vec<String> },
 }
@@ -77,11 +124,19 @@ pub struct TurnSink {
     state: SharedState,
     pub msg: Message,
     last_flush: Instant,
+    /// Set for work inside a turn (a sub-agent on a CLI): updates go here instead of the chat.
+    watch: Option<Box<dyn Fn(&Message) + Send + Sync>>,
 }
 
 impl TurnSink {
     pub fn new(app: AppHandle, state: SharedState, msg: Message) -> Self {
-        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1) }
+        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), watch: None }
+    }
+
+    /// A sink that is never saved or shown as a message; `watch` sees every update.
+    pub fn detached(app: AppHandle, state: SharedState, watch: impl Fn(&Message) + Send + Sync + 'static) -> Self {
+        let msg = Message { role: "assistant".into(), ..Default::default() };
+        Self { watch: Some(Box::new(watch)), ..Self::new(app, state, msg) }
     }
 
     pub fn text_delta(&mut self, s: &str) {
@@ -165,6 +220,10 @@ impl TurnSink {
             return;
         }
         self.last_flush = Instant::now();
+        if let Some(w) = &self.watch {
+            w(&self.msg);
+            return;
+        }
         let _ = db::save_message(&self.state, &self.msg);
         let _ = self.app.emit("chat://update", &self.msg);
     }
@@ -206,6 +265,8 @@ pub struct TurnCtx {
     pub sink: TurnSink,
     /// Why this turn started. Notice turns should report only what is new.
     pub origin: TurnOrigin,
+    /// The previous turn was cut off, or results arrived while the chat was paused.
+    pub resuming: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -240,6 +301,9 @@ pub fn start_turn_with(
         .collect::<Vec<_>>()
         .join("
 ");
+    if crate::lifecycle::quitting() {
+        anyhow::bail!("Labmoss is closing");
+    }
     let mut chat = db::get_chat(&state, chat_id)?;
     let project = db::get_project(&state, &chat.project_id)?;
     // Reserve the chat's turn slot atomically: a user send and a notice delivery that
@@ -263,6 +327,10 @@ pub fn start_turn_with(
         }
         Ok(history)
     })();
+    let resuming = crate::lifecycle::is_paused(&state, chat_id);
+    if origin == TurnOrigin::User {
+        ARMED.lock().unwrap().insert(chat_id.to_string());
+    }
     let history = match setup {
         Ok(h) => h,
         Err(e) => {
@@ -317,6 +385,7 @@ pub fn start_turn_with(
         cancel: cancel.clone(),
         sink,
         origin,
+        resuming,
     };
     let tid = turn_id.clone();
     let cid = chat_id.to_string();
@@ -340,6 +409,10 @@ pub fn start_turn_with(
             }
             Err(e) => Some(format!("{e:#}")),
         };
+        // Quitting: lifecycle has already recorded the turn as interrupted.
+        if crate::lifecycle::quitting() {
+            return;
+        }
         state.turns.lock().unwrap().remove(&cid);
         db::log_turn_end(&state, &tid, if error.is_some() { "failed" } else { "done" }, error.as_deref());
         // The agent may have parked itself on a run (wait_for_run sets "waiting_run"); keep that.
