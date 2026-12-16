@@ -1,13 +1,13 @@
 [package]
-name = "labforge"
-version = "0.5.0-beta.1"
-description = "LabForge - open-source local workspace for research agents"
-authors = ["LabForge contributors"]
+name = "labmoss"
+version = "0.5.0"
+description = "Labmoss - open-source local workspace for research agents"
+authors = ["Labmoss contributors"]
 license = "MIT"
 edition = "2021"
 
 [lib]
-name = "labforge_lib"
+name = "labmoss_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
