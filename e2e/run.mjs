@@ -1,4 +1,4 @@
-// End-to-end tests against a running LabForge dev app.
+// End-to-end tests against a running Labmoss dev app.
 //
 // Drives the app through its own Tauri commands over the WebView2 debug port, so every
 // Kaggle and Hugging Face call uses the credentials the app stored in Windows Credential
@@ -6,11 +6,11 @@
 //
 // Start the app with the debug port open:
 //   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"; npm run tauri dev
-// (If the installed LabForge is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
+// (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
 //   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, subagents, kaggle, queue, kstop, hf
-//   node e2e/run.mjs --hf-repo you/labforge-e2e   # also push a run to this private Hub repo
+//   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
 //   node e2e/run.mjs --keep               # keep the test projects (default: delete them when all pass)
@@ -43,7 +43,7 @@ const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
 const pages = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json().catch(() => null);
 const page = pages?.find((p) => p.type === "page");
 if (!page) {
-  console.error(`No LabForge window on debug port ${PORT}. Start the dev app with --remote-debugging-port=${PORT}.`);
+  console.error(`No Labmoss window on debug port ${PORT}. Start the dev app with --remote-debugging-port=${PORT}.`);
   process.exit(2);
 }
 const ws = new WebSocket(page.webSocketDebuggerUrl);
@@ -100,7 +100,7 @@ const assert = (cond, msg) => {
 // ---------- fixtures ----------
 
 const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-const root = join(tmpdir(), `labforge-e2e-${stamp}`);
+const root = join(tmpdir(), `labmoss-e2e-${stamp}`);
 const CHECK_PY = `import hashlib, json, os
 names = sorted(os.listdir("."))
 print("files:", names)
@@ -212,7 +212,7 @@ const answerText = (parts) => parts.filter((p) => p.type === "text").map((p) => 
 
 // ---------- suites ----------
 
-console.log(`LabForge E2E ${stamp} — fixtures in ${root}\n`);
+console.log(`Labmoss E2E ${stamp} — fixtures in ${root}\n`);
 let kaggleReady = false;
 
 if (ONLY.includes("creds")) {
@@ -529,7 +529,7 @@ if (ONLY.includes("agent")) {
   });
 }
 
-// A helper picked with / in the message, on LabForge and on an installed agent CLI (--cli pi).
+// A helper picked with / in the message, on Labmoss and on an installed agent CLI (--cli pi).
 if (ONLY.includes("subagents")) {
   const { dir } = makeProject("subagents");
   const p = await newProject("subagents", dir, "local");
@@ -551,7 +551,7 @@ if (ONLY.includes("subagents")) {
   }
 }
 
-// Several Kaggle runs at once: one goes into Kaggle's queue, the others wait in LabForge.
+// Several Kaggle runs at once: one goes into Kaggle's queue, the others wait in Labmoss.
 if (ONLY.includes("queue") && kaggleReady) {
   const p = await newProject("queue", makeProject("queue").dir, "kaggle");
   await check("queue", "later Kaggle runs wait for their turn, then run", async () => {
@@ -570,7 +570,7 @@ if (ONLY.includes("queue") && kaggleReady) {
   });
 }
 
-// Stop a Kaggle run from LabForge: the run's notebook is replaced by a CPU stub.
+// Stop a Kaggle run from Labmoss: the run's notebook is replaced by a CPU stub.
 if (ONLY.includes("kstop") && kaggleReady) {
   const fx = makeProject("kaggle-stop");
   writeFileSync(join(fx.dir, "sleep.py"), 'import time\nprint("sleeping")\ntime.sleep(1200)\n');
