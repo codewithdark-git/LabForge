@@ -47,7 +47,7 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: labforge-windows
+          name: labmoss-windows
           path: src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
@@ -72,6 +72,6 @@ jobs:
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             flag=""
             [[ "$TAG" == *-* ]] && flag="--prerelease"
-            gh release create "$TAG" $flag --title "LabForge $TAG" --notes "Windows installer for $TAG."
+            gh release create "$TAG" $flag --title "Labmoss $TAG" --notes "Windows installer for $TAG."
           fi
           find installers -type f -print0 | xargs -0 gh release upload "$TAG" --clobber
