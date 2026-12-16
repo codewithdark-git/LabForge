@@ -1,6 +1,6 @@
 //! Adapters for local agent CLIs: Claude Code, Codex, Pi, OpenCode.
 //!
-//! Each adapter runs the CLI headless in the project folder, appends the LabForge
+//! Each adapter runs the CLI headless in the project folder, appends the Labmoss
 //! playbook to its system prompt, and normalizes its JSON event stream into
 //! message parts (text, reasoning, tool call/result, error).
 //!
@@ -394,7 +394,7 @@ pub async fn save_agent_config(state: State<'_, SharedState>, id: String, config
     if let Some(pid) = &provider_id {
         if !matches!(def.kind, Kind::OpenCode | Kind::Codex | Kind::Pi) {
             return Err(format!(
-                "{} cannot use a LabForge provider (it only talks to its own API). Clear the provider, or pick OpenCode, Codex or Pi.",
+                "{} cannot use a Labmoss provider (it only talks to its own API). Clear the provider, or pick OpenCode, Codex or Pi.",
                 def.name
             ));
         }
@@ -480,7 +480,7 @@ pub async fn open_agent_terminal(state: State<'_, SharedState>, id: String, proj
     let script = script_dir.join(format!("{}-{}.cmd", def.id, proj_tag));
     let esc = |p: &Path| p.to_string_lossy().replace('%', "%%");
     let body = format!(
-        "@echo off\r\nchcp 65001 >nul\r\ntitle LabForge - {name}\r\ncd /d \"{dir}\"\r\ncall \"{exe}\"\r\n",
+        "@echo off\r\nchcp 65001 >nul\r\ntitle Labmoss - {name}\r\ncd /d \"{dir}\"\r\ncall \"{exe}\"\r\n",
         name = def.name,
         dir = esc(&dir),
         exe = esc(&exe),
@@ -504,7 +504,7 @@ pub async fn open_agent_terminal(state: State<'_, SharedState>, id: String, proj
         && !script.to_string_lossy().contains(';');
     if let Some(wt) = proc::which("wt").filter(|_| wt_ok) {
         let mut c = std::process::Command::new(wt);
-        c.arg("-w").arg("new").arg("-d").arg(&dir).arg("--title").arg(format!("LabForge - {}", def.name));
+        c.arg("-w").arg("new").arg("-d").arg(&dir).arg("--title").arg(format!("Labmoss - {}", def.name));
         c.arg("cmd.exe").arg("/k").arg(&script);
         with_env(&mut c);
         if c.spawn().is_ok() {
@@ -621,7 +621,7 @@ fn prior_context(history: &[Message]) -> Option<String> {
     }
     blocks.reverse();
     Some(format!(
-        "Earlier conversation in this LabForge chat (for context):\n\n{}\n\n---\n\nNew message:\n",
+        "Earlier conversation in this Labmoss chat (for context):\n\n{}\n\n---\n\nNew message:\n",
         blocks.join("\n\n")
     ))
 }
@@ -746,13 +746,13 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             if let Some(p) = &i.provider {
                 // Codex only speaks the OpenAI Responses API to custom providers
                 // (`wire_api = "chat"` was removed upstream).
-                args.extend([s("-c"), s("model_provider=\"labforge\"")]);
-                args.extend([s("-c"), format!("model_providers.labforge.name={}", toml_str(&format!("LabForge: {}", p.name)))]);
-                args.extend([s("-c"), format!("model_providers.labforge.base_url={}", toml_str(&p.base_url))]);
-                args.extend([s("-c"), s("model_providers.labforge.wire_api=\"responses\"")]);
+                args.extend([s("-c"), s("model_provider=\"labmoss\"")]);
+                args.extend([s("-c"), format!("model_providers.labmoss.name={}", toml_str(&format!("Labmoss: {}", p.name)))]);
+                args.extend([s("-c"), format!("model_providers.labmoss.base_url={}", toml_str(&p.base_url))]);
+                args.extend([s("-c"), s("model_providers.labmoss.wire_api=\"responses\"")]);
                 if let Some(k) = &p.key {
-                    args.extend([s("-c"), s("model_providers.labforge.env_key=\"LABFORGE_PROVIDER_KEY\"")]);
-                    env.push((s("LABFORGE_PROVIDER_KEY"), k.clone()));
+                    args.extend([s("-c"), s("model_providers.labmoss.env_key=\"LABMOSS_PROVIDER_KEY\"")]);
+                    env.push((s("LABMOSS_PROVIDER_KEY"), k.clone()));
                 }
             }
             args.extend(i.extra.iter().cloned());
@@ -785,7 +785,7 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             if let Some(p) = &i.provider {
                 // Pi has built-in providers for these presets; route via its
                 // provider flag and its standard key variable (never argv).
-                let (pname, var) = pi_provider(p).ok_or_else(|| anyhow!("Pi has no built-in provider for the LabForge preset '{}'", p.preset))?;
+                let (pname, var) = pi_provider(p).ok_or_else(|| anyhow!("Pi has no built-in provider for the Labmoss preset '{}'", p.preset))?;
                 args.extend([s("--provider"), s(pname)]);
                 if let Some(k) = &p.key {
                     env.push((s(var), k.clone()));
@@ -823,13 +823,13 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                 }
                 let mut models = serde_json::Map::new();
                 models.insert(model.clone(), json!({}));
-                cfg["provider"] = json!({ "labforge": {
+                cfg["provider"] = json!({ "labmoss": {
                     "npm": "@ai-sdk/openai-compatible",
-                    "name": format!("LabForge: {}", p.name),
+                    "name": format!("Labmoss: {}", p.name),
                     "options": options,
                     "models": models,
                 }});
-                args.extend([s("-m"), format!("labforge/{model}")]);
+                args.extend([s("-m"), format!("labmoss/{model}")]);
             } else if let Some(m) = &i.model {
                 args.extend([s("-m"), m.clone()]);
             }
@@ -869,7 +869,7 @@ fn cmdline_len(args: &[String]) -> usize {
     args.iter().map(|a| a.len() + 3).sum::<usize>() + 400
 }
 
-/// LabForge preset → (Pi provider name, Pi API-key env var).
+/// Labmoss preset → (Pi provider name, Pi API-key env var).
 fn pi_provider(p: &RoutedProvider) -> Option<(&'static str, &'static str)> {
     match p.preset.as_str() {
         "nim" => Some(("nvidia", "NVIDIA_API_KEY")),
@@ -943,7 +943,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 }
                 if model.is_none() {
                     fail!(
-                        "{} is routed through the LabForge provider '{}', but no model is set. Pick a model for this chat or set a default model on the provider.",
+                        "{} is routed through the Labmoss provider '{}', but no model is set. Pick a model for this chat or set a default model on the provider.",
                         def.name,
                         p.name
                     );
@@ -958,7 +958,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             _ => {
                 ctx.sink.reasoning_delta(&format!(
-                    "Note: {} cannot be routed through the LabForge provider '{}' ({}); it is using its own configured provider.\n",
+                    "Note: {} cannot be routed through the Labmoss provider '{}' ({}); it is using its own configured provider.\n",
                     def.name, p.name, p.preset
                 ));
             }
@@ -968,7 +968,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let hint = match crate::agents::builtin::remote_env(&ctx.project) {
         Some(env) => format!(
             "You are running as a local CLI agent; edit files directly in the project folder.
-             ENVIRONMENT: this project runs on {env}. Do NOT run scripts, training, pip installs or any other              project command on this PC (no python, no pip, no notebooks). Edit files only; the user launches runs              on {env} from LabForge (Runs → New run), or ask them to."
+             ENVIRONMENT: this project runs on {env}. Do NOT run scripts, training, pip installs or any other              project command on this PC (no python, no pip, no notebooks). Edit files only; the user launches runs              on {env} from Labmoss (Runs → New run), or ask them to."
         ),
         None => "You are running as a local CLI agent; edit files directly in the project folder.".to_string(),
     };
@@ -1087,7 +1087,7 @@ pub async fn run_task(
         }
     };
     let playbook = format!(
-        "{}\n\nYou are the \"{}\" agent inside LabForge, working for its main agent on the project \"{}\". Work on the task alone and \
+        "{}\n\nYou are the \"{}\" agent inside Labmoss, working for its main agent on the project \"{}\". Work on the task alone and \
          finish with your final answer only: it is returned word for word to the main agent, so make it complete and cite sources.",
         agent.prompt, agent.name, project.name
     );
@@ -1126,11 +1126,11 @@ pub async fn run_task(
     }
 }
 
-/// A CLI's own sign-in error says "run /login", which means nothing inside LabForge.
+/// A CLI's own sign-in error says "run /login", which means nothing inside Labmoss.
 fn with_sign_in_hint(e: String, name: &str) -> String {
     let l = e.to_lowercase();
     if ["not logged in", "/login", "401", "unauthorized"].iter().any(|k| l.contains(k)) {
-        format!("{e}\n{name} could not sign in. Open it in a terminal from Settings, Agents and sign in there, or route it through a LabForge provider where it supports that.")
+        format!("{e}\n{name} could not sign in. Open it in a terminal from Settings, Agents and sign in there, or route it through a Labmoss provider where it supports that.")
     } else {
         e
     }

@@ -77,7 +77,7 @@ pub(crate) async fn run(
     let schemas: Vec<Value> =
         tool_schemas().into_iter().filter(|t| def.tools.iter().any(|n| t["function"]["name"] == n.as_str())).collect();
     let system = format!(
-        "{}\n\nYou are the \"{}\" sub-agent inside LabForge, working for the main research agent on project \"{}\" \
+        "{}\n\nYou are the \"{}\" sub-agent inside Labmoss, working for the main research agent on project \"{}\" \
          (folder {}). {} Work efficiently (at most {SUB_MAX_STEPS} tool steps), \
          then reply with your final answer only: it is returned verbatim to the main agent, so make it self-contained \
          and cite sources (arXiv ids, Hub repo ids, file paths with line numbers).",

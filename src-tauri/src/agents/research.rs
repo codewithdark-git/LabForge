@@ -1,6 +1,6 @@
 //! Research memory: the experiment archive, the project's research goal and distilled lessons.
 //!
-//! This is LabForge's recursive self-improvement loop. Every experiment (a run plus the idea
+//! This is Labmoss's recursive self-improvement loop. Every experiment (a run plus the idea
 //! behind it) is archived with its metric; keep / discard is decided by the metric against the
 //! goal, never by the model. The archive, the best result and the lessons go into every agent
 //! prompt of the project, so later chats build on what earlier ones learned. Parent selection
@@ -261,7 +261,7 @@ You run an autonomous research loop. The user is not watching; do not ask questi
 1. If no research goal is set, infer the metric from the code (what the eval prints) and call set_research_goal.
 2. If there is no baseline, launch the code unchanged and record it with status "baseline".
 3. Loop: pick ONE idea (build on the best or the suggested branch, use lessons, avoid discarded ideas), make a
-   small focused change, launch_run, wait_for_run, then record_experiment with the run id. LabForge decides keep or
+   small focused change, launch_run, wait_for_run, then record_experiment with the run id. Labmoss decides keep or
    discard from the metric. On discard, call restore_code with the best run id before the next idea.
    On a crash, first fix the cause (at most two different fixes, each checked with a short smoke run). If it still
    crashes, record it as a crash, restore_code and go on with another idea.
