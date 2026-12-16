@@ -24,7 +24,7 @@ export function MentionChip({ m, onRemove }: { m: Mention; onRemove?: () => void
 export function useSlashMenu({ projectId, draft, setDraft, box, picked, setPicked, enabled, agents }: {
   projectId: string; draft: string; setDraft: (s: string) => void; box: RefObject<HTMLTextAreaElement | null>;
   picked: Mention[]; setPicked: (f: (p: Mention[]) => Mention[]) => void; enabled: boolean;
-  /** Installed agent CLIs can follow a skill, but not hand work to LabForge's agents. */
+  /** Installed agent CLIs can follow a skill, but not hand work to Labmoss's agents. */
   agents: boolean;
 }) {
   const [caret, setCaret] = useState(0);

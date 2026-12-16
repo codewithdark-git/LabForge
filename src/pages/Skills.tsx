@@ -135,7 +135,7 @@ function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSig
   return (
     <>
       <p className="max-w-[760px] text-xs leading-relaxed text-fg-muted">
-        Playbooks the agent loads with <code className="font-mono text-fg">use_skill</code> when they fit. LabForge never runs their scripts.
+        Playbooks the agent loads with <code className="font-mono text-fg">use_skill</code> when they fit. Labmoss never runs their scripts.
       </p>
 
       <ErrorNote error={error} />
@@ -323,7 +323,7 @@ function SkillEditorModal({
       footer={
         <>
           <span className="min-w-0 flex-1 text-xs text-fg-subtle">
-            {readOnly ? "Built into LabForge, read-only." : content != null && !hasFrontMatter ? (
+            {readOnly ? "Built into Labmoss, read-only." : content != null && !hasFrontMatter ? (
               <span className="text-warn">Start with front matter that has a name and a description.</span>
             ) : <>Press <Kbd>Ctrl</Kbd> <Kbd>S</Kbd> to save</>}
           </span>
@@ -456,7 +456,7 @@ function AgentsTab({ newSignal }: { newSignal: number }) {
   return (
     <>
       <p className="max-w-[760px] text-xs leading-relaxed text-fg-muted">
-        Helpers with their own tools and model. The agent hands them work on its own; you can pick one with / in a message. Each can run in LabForge or on an installed agent such as Pi.
+        Helpers with their own tools and model. The agent hands them work on its own; you can pick one with / in a message. Each can run in Labmoss or on an installed agent such as Pi.
       </p>
 
       <ErrorNote error={error} />
@@ -624,7 +624,7 @@ function AgentEditorModal({
       footer={
         <>
           {readOnly && !problem ? (
-            <span className="min-w-0 flex-1 text-xs text-fg-subtle">Built into LabForge: its name and instructions are fixed.</span>
+            <span className="min-w-0 flex-1 text-xs text-fg-subtle">Built into Labmoss: its name and instructions are fixed.</span>
           ) : (
             <span role={tried && problem ? "alert" : undefined} className={cn("min-w-0 flex-1 text-xs", tried ? "text-danger" : "text-fg-subtle")}>
               {tried || n || description || prompt ? problem : null}
@@ -654,7 +654,7 @@ function AgentEditorModal({
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="Runs on">
             <Select value={runsOn} onChange={(e) => { setRunsOn(e.target.value as ExternalAgentId | ""); setProviderId(""); setModel(""); }}>
-              <option value="">LabForge</option>
+              <option value="">Labmoss</option>
               {clis === null && <option disabled>Looking for installed agents…</option>}
               {(clis ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
               {runsOn && !clis?.some((a) => a.id === runsOn) && <option value={runsOn}>{agentLabel(runsOn)}</option>}
@@ -702,7 +702,7 @@ function AgentEditorModal({
           </div>
           <p className="text-xs text-fg-subtle">
             {runsOn
-              ? `${agentLabel(runsOn)} uses its own tools. Checking write_file, edit_file or run_shell here lets it edit or run; LabForge then asks you once before each task.`
+              ? `${agentLabel(runsOn)} uses its own tools. Checking write_file, edit_file or run_shell here lets it edit or run; Labmoss then asks you once before each task.`
               : "Writing files and running commands follow the chat's permission mode, like the main agent."}
           </p>
         </fieldset>

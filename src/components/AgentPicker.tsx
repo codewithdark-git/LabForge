@@ -1,4 +1,4 @@
-// Which agent a new chat talks to: LabForge's own, or an installed agent CLI. Fixed once the chat has messages.
+// Which agent a new chat talks to: Labmoss's own, or an installed agent CLI. Fixed once the chat has messages.
 import { useEffect, useState } from "react";
 import { Bot, ChevronDown } from "lucide-react";
 import type { AgentId, AgentInfo } from "../lib/api";
@@ -8,7 +8,7 @@ import { MenuItem, MenuLabel, MenuSeparator, Popover } from "./PermissionPicker"
 import { agentsCache } from "./setup/common";
 
 const OWN: { id: AgentId; label: string; hint: string }[] = [
-  { id: "builtin", label: "LabForge", hint: "Research, code, runs and papers, on your model provider." },
+  { id: "builtin", label: "Labmoss", hint: "Research, code, runs and papers, on your model provider." },
   { id: "mlintern", label: "ML Intern", hint: "The same agent with a strict training workflow." },
 ];
 

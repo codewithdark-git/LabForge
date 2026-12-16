@@ -334,7 +334,7 @@ function Timeline({ run, now }: { run: Run; now: number }) {
       <RunProgressLine p={p} className="mt-3 max-w-md" />
       {kt && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
-          {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. LabForge keeps retrying with backoff.
+          {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. Labmoss keeps retrying with backoff.
         </p>
       )}
     </div>
@@ -672,7 +672,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
             <InlineConfirm
               question="Delete this run?"
               consequence={live
-                ? "LabForge stops tracking it and removes its folder, log and metrics. This cannot be undone."
+                ? "Labmoss stops tracking it and removes its folder, log and metrics. This cannot be undone."
                 : "Its folder, log and metrics are removed. This cannot be undone."}
               verb="Delete run"
               busy={deleting}
@@ -707,7 +707,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
                   <div className="text-[13px] font-medium leading-5 text-fg">Colab is waiting for you</div>
                   <p className="text-fg-muted">
                     Open the notebook{run.externalUrl ? " with Open in Colab" : ""}, pick a GPU runtime (Runtime → Change runtime type), then choose{" "}
-                    <span className="font-medium text-fg">Runtime → Run all</span>. LabForge picks up logs and metrics from Drive about every 15 seconds.
+                    <span className="font-medium text-fg">Runtime → Run all</span>. Labmoss picks up logs and metrics from Drive about every 15 seconds.
                   </p>
                 </Notice>
               )}

@@ -114,11 +114,11 @@ function Workspace() {
   // The backend may take a few seconds to answer; show the real frame instead of a blank window.
   if (!ready) {
     return (
-      <div className="flex h-full bg-chrome" aria-busy={!bootError} aria-label="Starting LabForge">
+      <div className="flex h-full bg-chrome" aria-busy={!bootError} aria-label="Starting Labmoss">
         <SidebarSkeleton />
         <div className="mb-2 mr-2 mt-px flex flex-1 flex-col justify-center rounded-xl bg-bg px-6 pb-12 shadow-sheet">
           {bootError && (
-            <EmptyState title="LabForge could not start" action={<Button onClick={() => void boot()}>Try again</Button>}>
+            <EmptyState title="Labmoss could not start" action={<Button onClick={() => void boot()}>Try again</Button>}>
               The background service did not respond.
             </EmptyState>
           )}
