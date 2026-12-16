@@ -76,7 +76,7 @@
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
-- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or this PC.
+- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or a CPU.
 - Failed runs show what went wrong, the line of the log that says so, and what to do.
 
 ### Settings
