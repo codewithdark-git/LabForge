@@ -3,15 +3,15 @@
 //! A skill is a folder with a SKILL.md (Agent Skills format: YAML front matter with `name` and
 //! `description`, then Markdown instructions; optional scripts/, references/, assets/). Only
 //! the name and description go into the agent prompt; the body is loaded with `use_skill`
-//! when the task needs it (progressive disclosure). Skills are instructions only: LabForge never
+//! when the task needs it (progressive disclosure). Skills are instructions only: Labmoss never
 //! runs a skill's scripts by itself.
 //!
-//! Locations: global `<data>/skills/<name>/`, project `<project>/.labforge/skills/<name>/`.
+//! Locations: global `<data>/skills/<name>/`, project `<project>/.labmoss/skills/<name>/`.
 //! A project skill with the same name overrides the global one. Disabled names live in setting
 //! "skills.disabled". Bundled skills are copied to the global folder once ("skills.seeded").
 //!
 //! Custom sub-agents are Markdown files `<data>/agents/<name>.md` with front matter `name`,
-//! `description`, optional `tools` (comma separated), then the prompt. Where an agent runs (LabForge or an
+//! `description`, optional `tools` (comma separated), then the prompt. Where an agent runs (Labmoss or an
 //! installed CLI such as Pi) and with which model and tools is set per agent in setting "agents.roles".
 //!
 //! Skills and agents share one `/` menu, so a name belongs to one of them only.
@@ -35,7 +35,7 @@ const MAX_INSTALL_FILES: usize = 40;
 /// Characters of skill list in the prompt.
 const PROMPT_CAP: usize = 6000;
 
-/// (folder name, SKILL.md) shipped with LabForge.
+/// (folder name, SKILL.md) shipped with Labmoss.
 const BUNDLED: &[(&str, &str)] = &[
     ("smoke-test-first", include_str!("../../assets/skills/smoke-test-first/SKILL.md")),
     ("hf-finetune", include_str!("../../assets/skills/hf-finetune/SKILL.md")),
@@ -65,9 +65,9 @@ pub struct AgentDef {
     pub prompt: String,
     pub path: String,
     pub builtin: bool,
-    /// An installed agent CLI ("pi", "codex", "claude", "opencode"); None = LabForge itself.
+    /// An installed agent CLI ("pi", "codex", "claude", "opencode"); None = Labmoss itself.
     pub runs_on: Option<String>,
-    /// LabForge provider for this agent; None = the chat's.
+    /// Labmoss provider for this agent; None = the chat's.
     pub provider_id: Option<String>,
     /// Model; None = the chat's (or the CLI's own default).
     pub model: Option<String>,
@@ -157,7 +157,12 @@ fn agents_dir(st: &AppState) -> PathBuf {
 }
 
 fn project_dir(project: &Project) -> PathBuf {
-    PathBuf::from(&project.path).join(".labforge").join("skills")
+    let dir = |name: &str| PathBuf::from(&project.path).join(name).join("skills");
+    // Projects from before the rename keep their folder.
+    if dir(".labforge").is_dir() && !dir(".labmoss").is_dir() {
+        return dir(".labforge");
+    }
+    dir(".labmoss")
 }
 
 /// Copy bundled skills into the global folder the first time each one is seen.
@@ -714,9 +719,9 @@ pub fn delete_skill(state: State<'_, SharedState>, path: String) -> CmdResult<()
     let gl = global_dir(st);
     let inside_global = dir.parent() == Some(gl.as_path());
     let inside_project = dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "skills")
-        && dir.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).is_some_and(|n| n == ".labforge");
+        && dir.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).is_some_and(|n| n == ".labmoss" || n == ".labforge");
     if !md.ends_with("SKILL.md") || !(inside_global || inside_project) {
-        return Err("not a LabForge skill folder".into());
+        return Err("not a Labmoss skill folder".into());
     }
     std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
 }
