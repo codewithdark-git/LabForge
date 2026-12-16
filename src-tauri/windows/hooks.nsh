@@ -13,7 +13,7 @@
   ${If} $R8 != ""
   ${AndIf} ${FileExists} "$R8\uninstall.exe"
     ; Asks before it closes a running app, like any update does.
-    !insertmacro CheckIfAppIsRunning "${OLD_EXE}" "${OLD_NAME}"
+    !insertmacro CheckIfAppIsRunning "$R8\${OLD_EXE}" "${OLD_NAME}"
     DetailPrint "Removing ${OLD_NAME}"
     ; _?= makes the uninstaller run in place, so ExecWait really waits; it then cannot delete itself.
     ExecWait '"$R8\uninstall.exe" /S _?=$R8'
