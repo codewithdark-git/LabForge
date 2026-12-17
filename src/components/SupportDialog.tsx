@@ -10,7 +10,7 @@ import { MenuItem, Popover } from "./PermissionPicker";
 
 /** The contribution section of the studio's support page. */
 export const SUPPORT_URL = "https://xcollab.pages.dev/support#contribute";
-export const REPO_URL = "https://github.com/codewithdark-git/LabForge";
+export const REPO_URL = "https://github.com/codewithdark-git/Labmoss";
 
 export function SupportDialog({ onClose }: { onClose: () => void }) {
   return (
