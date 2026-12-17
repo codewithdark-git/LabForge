@@ -6,7 +6,7 @@
 
 ![Labmoss: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
 
-**[Download Labmoss →](https://github.com/codewithdark-git/LabForge/releases/latest)** for Windows 10 and 11.
+**[Download Labmoss →](https://github.com/codewithdark-git/Labmoss/releases/latest)** for Windows 10 and 11.
 
 *Labmoss was called LabForge until version 0.5.0. Installing it replaces LabForge and keeps your projects, chats and keys.*
 
