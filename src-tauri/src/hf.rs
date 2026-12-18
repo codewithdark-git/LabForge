@@ -1,5 +1,5 @@
 //! Hugging Face Hub: account (token in Credential Manager), Hub search for the agent, and
-//! pushing a run (code snapshot, run card, metrics, log and outputs/checkpoints) to a repo.
+//! pushing a run (run card, metrics, log and outputs/checkpoints; never the code) to a repo.
 //!
 //! The token lives only in the credential store under "hf.token"; the username in setting
 //! "hf.user". Uploads run `huggingface_hub` in the user's Python with HF_TOKEN in the
@@ -183,7 +183,7 @@ fn dir_size(p: &Path) -> u64 {
 }
 
 /// Model card (README.md) of one run folder.
-fn run_card(st: &SharedState, run: &Run, project: &Project) -> String {
+fn run_card(run: &Run, project: &Project) -> String {
     let metrics = if run.metrics.is_empty() {
         "(none)".to_string()
     } else {
@@ -195,11 +195,7 @@ fn run_card(st: &SharedState, run: &Run, project: &Project) -> String {
         (Some(a), Some(b)) if b > a => format!("{:.1} min", (b - a) as f64 / 60000.0),
         _ => "-".into(),
     };
-    let reproduce = if compute::snapshot_path(st, &run.id).is_some() {
-        format!("```bash\nunzip code.zip -d code && cd code\n{}\n```", run.command)
-    } else {
-        format!("This run was launched before Labmoss kept code snapshots, so `code.zip` is missing. Command:\n\n```bash\n{}\n```", run.command)
-    };
+    let reproduce = format!("Run in the project folder:\n\n```bash\n{}\n```", run.command);
     format!(
         "# {project} · {id}\n\n{label}\n\n| | |\n|---|---|\n| Status | {status} |\n| Backend | {backend} ({acc}) |\n| Command | `{cmd}` |\n| Duration | {dur} |\n| Labmoss | v{ver} |\n\n## Metrics (last values)\n\n| metric | value |\n|---|---|\n{metrics}\n\n## Reproduce\n\n{reproduce}\n\n`metrics.jsonl` has every `::lf::` metric line, `run.log` the full log, and `outputs/` the files the run wrote to `$LF_OUT` (checkpoints).\n",
         project = project.name,
@@ -211,13 +207,14 @@ fn run_card(st: &SharedState, run: &Run, project: &Project) -> String {
     )
 }
 
-/// Builds `runs/<id>/` in a staging folder: README.md, run.json, code.zip, metrics.jsonl, run.log, outputs/.
+/// Builds `runs/<id>/` in a staging folder: README.md, run.json, metrics.jsonl, run.log, outputs/ (models and
+/// checkpoints). The project's code is never uploaded.
 fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> anyhow::Result<PathBuf> {
     let dir = compute::run_dir(st, &run.id);
     let stage = dir.join("hf").join("stage");
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage)?;
-    std::fs::write(stage.join("README.md"), run_card(st, run, project))?;
+    std::fs::write(stage.join("README.md"), run_card(run, project))?;
     let meta = json!({
         "run_id": run.id, "project": project.name, "backend": run.backend, "command": run.command,
         "status": run.status, "exit_code": run.exit_code, "gpu": run.gpu, "accelerator": compute::run_accelerator(run),
@@ -225,9 +222,6 @@ fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> 
         "started_at": run.started_at, "ended_at": run.ended_at, "labmoss": env!("CARGO_PKG_VERSION"),
     });
     std::fs::write(stage.join("run.json"), serde_json::to_string_pretty(&meta)?)?;
-    if let Some(snap) = compute::snapshot_path(st, &run.id) {
-        std::fs::copy(&snap, stage.join("code.zip")).context("could not copy the code snapshot")?;
-    }
     for (src, dst) in [("metrics.jsonl", "metrics.jsonl"), ("run.log", "run.log")] {
         let p = dir.join(src);
         if p.is_file() {

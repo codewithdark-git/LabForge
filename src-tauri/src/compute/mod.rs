@@ -481,6 +481,74 @@ pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
     Ok((n, total))
 }
 
+/// Files a code snapshot keeps (by extension); data, checkpoints and media stay out.
+const CODE_EXT: &[&str] = &[
+    "py", "pyi", "ipynb", "yaml", "yml", "json", "toml", "cfg", "ini", "txt", "md", "rst", "sh", "bat", "ps1", "cmd",
+    "c", "cc", "cpp", "h", "hpp", "cu", "cuh", "rs", "js", "ts", "r", "jl", "sql", "lock", "env.example",
+];
+/// Folders that hold data or outputs, never code.
+const DATA_DIRS: &[&str] = &[
+    "data", "datasets", "dataset", "runs", "outputs", "output", "checkpoints", "ckpt", "logs", "lightning_logs",
+    "mlruns", "artifacts", "results", "cache", ".cache", "models", "weights",
+];
+const CODE_MAX_FILE: u64 = 2 * 1024 * 1024;
+const CODE_MAX_TOTAL: u64 = 50 * 1024 * 1024;
+const CODE_MAX_ENTRIES: usize = 50_000;
+const CODE_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Zip the project's code (not its data) into `dest`, for a local run's record. Never refuses a
+/// big project: it keeps what fits the limits. Returns (files, bytes, what was left out).
+pub fn make_code_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64, Option<String>)> {
+    use zip::write::SimpleFileOptions;
+    if !project_dir.is_dir() {
+        bail!("project folder {} does not exist", project_dir.display());
+    }
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let started = std::time::Instant::now();
+    let mut zw = zip::ZipWriter::new(std::fs::File::create(dest)?);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let (mut n, mut total, mut seen) = (0usize, 0u64, 0usize);
+    let mut left_out = None;
+    let walker = walkdir::WalkDir::new(project_dir).into_iter().filter_entry(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        !(e.depth() > 0 && e.file_type().is_dir() && (SKIP_DIRS.contains(&name.as_str()) || DATA_DIRS.contains(&name.as_str())))
+    });
+    for entry in walker.flatten() {
+        seen += 1;
+        if seen > CODE_MAX_ENTRIES || started.elapsed() > CODE_MAX_TIME {
+            left_out = Some("the project has too many files to look through quickly; part of the code is not in the snapshot".to_string());
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let keep = CODE_EXT.contains(&ext) || matches!(name.as_str(), "dockerfile" | "makefile" | "requirements.txt" | "license");
+        if !keep {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > CODE_MAX_FILE {
+            continue;
+        }
+        if total + len > CODE_MAX_TOTAL {
+            left_out = Some(format!("the code is over {} MB; the rest is not in the snapshot", CODE_MAX_TOTAL / 1024 / 1024));
+            break;
+        }
+        let rel = entry.path().strip_prefix(project_dir)?.to_string_lossy().replace('\\', "/");
+        let Ok(mut f) = std::fs::File::open(entry.path()) else { continue };
+        zw.start_file(rel, opts)?;
+        std::io::copy(&mut f, &mut zw)?;
+        total += len;
+        n += 1;
+    }
+    zw.finish()?;
+    Ok((n, total, left_out))
+}
+
 /// The shared remote runner (Kaggle, Colab). See assets/lf_runner.py.
 pub const RUNNER_PY: &str = include_str!("../../assets/lf_runner.py");
 

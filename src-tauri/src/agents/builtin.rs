@@ -46,6 +46,57 @@ const KNOWN_RUNS_MAX: usize = 10;
 const SHELL_DEFAULT_TIMEOUT: u64 = 120;
 const SHELL_MAX_TIMEOUT: u64 = 1800;
 const SHELL_MAX_CAPTURE: usize = 4 * 1024 * 1024;
+const SETUP_ENV_PY: &str = include_str!("../../assets/lf_setup_env.py");
+/// A command that prints nothing new and uses almost no CPU for this long is reported as stuck
+/// (it keeps running in the background); sooner when its last line asks for typed input.
+const STALL_QUIET: Duration = Duration::from_secs(30);
+const STALL_PROMPT: Duration = Duration::from_secs(8);
+const STALL_LOOK: Duration = Duration::from_secs(3);
+/// Percent of one core, summed over the process tree, below which it counts as idle.
+const STALL_CPU: f64 = 0.5;
+
+/// The output ends with a question for someone at a keyboard.
+fn asks_for_input(buf: &[u8]) -> bool {
+    let tail = String::from_utf8_lossy(&buf[buf.len().saturating_sub(400)..]).into_owned();
+    let last = tail.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("");
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(password|passphrase|token|api key|username|login|user name|\(y/n\)|\[y/n\]|continue\?|press (any key|enter)|paste[^\n]{0,40}|enter [^\n]{0,50}|input[^\n]{0,40})\s*[:?>.)\]]?\s*$").unwrap()
+    });
+    RE.is_match(last)
+}
+
+/// Milliseconds the drive of `dir` takes to list it; None when it does not answer within 5 s.
+async fn disk_answers(dir: &Path) -> Option<u128> {
+    let d = dir.to_path_buf();
+    let t = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || std::fs::read_dir(&d).map(|rd| rd.take(50).flatten().for_each(|e| drop(e.metadata())))),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .ok()?;
+    Some(t.elapsed().as_millis())
+}
+
+/// Why a quiet, idle command is stuck, for the agent.
+fn stall_reason(prompt: bool, quiet_from_start: bool, names: &[String]) -> String {
+    let shells = ["powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "sh.exe"];
+    let only_shell = !names.is_empty() && names.iter().all(|n| shells.iter().any(|s| n.eq_ignore_ascii_case(s)));
+    if prompt {
+        "It is waiting for typed input (a login or a question), which commands started here cannot get. Use a \
+         non-interactive form (a flag, or a token in an environment variable), or ask the user to run it in their own terminal."
+            .into()
+    } else if only_shell && quiet_from_start {
+        "Only the shell is running and it has printed nothing, so the shell itself did not get going on this PC \
+         (security software or a stuck Windows process can do this). Try another way: shell \"cmd\" for a program call, \
+         a Python script, or read_file / list_files to look at files."
+            .into()
+    } else {
+        "It may be waiting for a lock, the network, or input it cannot get.".into()
+    }
+}
 const READ_DEFAULT_LINES: usize = 400;
 const READ_MAX_LINES: usize = 2000;
 const READ_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -54,7 +105,8 @@ const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
-pub(crate) const GATED: &[&str] = &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset"];
+pub(crate) const GATED: &[&str] =
+    &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset", "setup_python_env"];
 
 /// Tool steps per turn for each effort level.
 fn max_steps(effort: &str) -> usize {
@@ -130,7 +182,9 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
   never write one into code. Check the real columns before writing code. If access is refused, say exactly what the user must do.
 - save_paper saves a paper that matters for this project to its Literature page (title, url, a one-line note on why). Save the papers you rely on.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
-run id, then end your turn with one line saying you will report back. run_status is throttled to once per 45 s per run.
+run id, then end your turn with a short update for the user in plain words (2 to 4 sentences): what is running and why,
+what you learned so far (including anything that failed and its cause), what you expect and roughly how long it takes,
+and what you will do with the result. Never end with only "I'll report back". run_status is throttled to once per 45 s per run.
 When a run or command fails:
 1. Tell the user in two or three sentences what happened, the line that shows it and the likely cause, in plain words.
 2. Find your own way around it: look at the code and the log, then make ONE real change that addresses the cause.
@@ -151,9 +205,15 @@ on something only the user can decide or provide.
 
 const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the project folder (quick checks, pip installs, short scripts).
   The shell is picked from the syntax: cmd.exe for plain program calls, Windows PowerShell 5.1 for PowerShell syntax,
-  python -c '...' and multi-line commands; pass shell to force one. There is no bash: use python, findstr, Select-String,
-  Get-Content -Tail. For more than a few lines of Python, write a .py file and run it. Commands and runs use the same
-  Python, so a package installed with python -m pip install is there for launch_run.
+  and the bash of Git for Windows for Linux-style commands (grep, tail, ls -la, 2>/dev/null) when it is installed; a
+  multi-line python -c runs from a .py file. Pass shell to force one. To look at files, prefer read_file and list_files
+  over shell commands. For more than a few lines of Python, write a .py file and run it.
+  Everything runs in the project folder with the project's own .venv first on PATH (already active: never call
+  activate). Commands and runs use the same Python, so a package installed with python -m pip install is there for
+  launch_run. Use setup_python_env to create the .venv and install the requirements and the CUDA build of PyTorch.
+  Never run interactive commands (huggingface-cli login, modal setup, wizards, anything waiting for a key): nothing
+  can type into them. Hugging Face and Kaggle accounts already reach tracked runs; for other services ask the user.
+  A command that goes quiet with no CPU use is reported as stuck within about 30 s: read the reason, then try another way.
   Nothing runs as administrator. If a command truly needs that, give the user the exact command and the reason.
   Long training jobs belong in launch_run, not run_shell. A command that outlives its timeout is not killed: it keeps
   running in the background as a tracked local run, and you are notified when it ends.
@@ -429,7 +489,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             let said = res.as_ref().map(|c| !c.content.trim().is_empty()).unwrap_or(false);
             if !said {
-                ctx.sink.text_delta(&format!("I'll report back when run {run_id} finishes."));
+                let what = compute::get_run(&st, run_id).ok().and_then(|r| compute::run_label(&r)).unwrap_or_else(|| run_id.clone());
+                ctx.sink.text_delta(&format!("Waiting for run {run_id} ({what}). I'll explain the results when it finishes."));
             }
             ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
             ctx.sink.flush(true);
@@ -1736,7 +1797,7 @@ fn schemas_for(project: &Project, plan: bool) -> Vec<Value> {
         v.push(propose_plan_schema());
     }
     if let Some(env) = remote_env(project) {
-        v.retain(|t| t["function"]["name"] != "run_shell");
+        v.retain(|t| t["function"]["name"] != "run_shell" && t["function"]["name"] != "setup_python_env");
         for t in v.iter_mut() {
             if t["function"]["name"] == "launch_run" {
                 t["function"]["parameters"]["properties"]["backend"]["enum"] = json!([env]);
@@ -1807,7 +1868,12 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
           }, "required": ["title"]})),
         f("fetch_url", "Fetch a web page (http/https) and return its readable text (truncated to 20k characters).",
           json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]})),
-        f("launch_run", "Launch a tracked experiment run from a snapshot of the project folder. Metrics printed as `::lf:: {json}` lines are charted.",
+        f("setup_python_env", "Set up the project's Python environment in the project folder, as a tracked run: uses .venv (creates it when missing), installs the CUDA build of PyTorch when this PC has an NVIDIA GPU and the project uses PyTorch, then requirements.txt and the project itself (pyproject.toml / setup.py), and checks that PyTorch sees the GPU. Use it before the first run of a project, when packages are missing, or when PyTorch runs on the CPU on a GPU PC.",
+          json!({"type": "object", "properties": {
+              "gpu": {"type": "boolean", "description": "Install the CUDA build of PyTorch when there is an NVIDIA GPU (default true)"},
+              "recreate": {"type": "boolean", "description": "Delete the existing .venv and build it again (only when it is broken)"}
+          }})),
+        f("launch_run", "Launch a tracked experiment run in the project folder. Metrics printed as `::lf:: {json}` lines are charted.",
           json!({"type": "object", "properties": {
               "backend": {"type": "string", "enum": crate::compute::enabled_backends(), "description": "Compute backend (default: the project's default)"},
               "command": {"type": "string", "description": "Command to run (default: the project's run command)"},
@@ -1860,7 +1926,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "include": {"type": "array", "items": {"type": "string"}, "description": "Only files matching these patterns, e.g. data/train-*.parquet (default: everything)"},
               "allow_large": {"type": "boolean", "description": "Needed above 5 GB; the user is asked first"}
           }, "required": ["dataset"]})),
-        f("hub_push", "Push a finished run to the project's Hugging Face repo under runs/<run_id>/: code snapshot, run card, metrics, log and the files the run saved to $LF_OUT (checkpoints).",
+        f("hub_push", "Push a finished run to the project's Hugging Face repo under runs/<run_id>/: run card, metrics, log and the files the run saved to $LF_OUT (checkpoints).",
           json!({"type": "object", "properties": {
               "run_id": {"type": "string"},
               "outputs": {"type": "boolean", "description": "Include the run's output files (default true)"}
@@ -2185,6 +2251,7 @@ impl Tools {
             "web_search" => crate::websearch::tool(&self.st, require(args, "query")?, arg_u64(args, "max").unwrap_or(8) as usize).await.map_err(|e| format!("{e:#}")),
             "fetch_url" => self.fetch_url(args).await,
             "launch_run" => self.launch_run(args).await,
+            "setup_python_env" => self.setup_python_env(args).await,
             "run_status" => self.run_status(args),
             "stop_run" => self.stop_run(args).await,
             "update_plan" => update_plan_text(args),
@@ -2422,7 +2489,7 @@ impl Tools {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("Failed to start the shell: {e}"))?;
+        let mut child = crate::shell::spawn(&mut cmd, plan.shell).await?;
         let started_at = db::now_ms();
         let pid = child.id();
         crate::proc::tie_to_app(pid);
@@ -2455,6 +2522,12 @@ impl Tools {
         let mut rx_open = true;
         let mut shown = 0usize;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
+        // Stuck-command check: new output, and the CPU the process tree uses.
+        let mut watch = compute::local::watch_tree(pid.unwrap_or(0), STALL_LOOK);
+        let mut watch_open = timeout > STALL_QUIET.as_secs();
+        let mut last_out = Instant::now();
+        let mut idle_since: Option<Instant> = None;
+        let mut stall: Option<String> = None;
         let end = loop {
             tokio::select! {
                 _ = tick.tick() => if buf.len() > shown {
@@ -2462,8 +2535,39 @@ impl Tools {
                     let _ = self.live.send(crate::secrets::mask(&live_tail(&buf)).into_owned());
                 },
                 chunk = rx.recv(), if rx_open => match chunk {
-                    Some((_, b)) => push(&mut buf, &b),
+                    Some((_, b)) => {
+                        push(&mut buf, &b);
+                        last_out = Instant::now();
+                    }
                     None => rx_open = false,
+                },
+                w = watch.recv(), if watch_open => match w {
+                    Some((cpu, names)) => {
+                        if cpu < STALL_CPU {
+                            let now = Instant::now();
+                            idle_since.get_or_insert(now.checked_sub(STALL_LOOK).unwrap_or(now));
+                        } else {
+                            idle_since = None;
+                        }
+                        let prompt = !buf.is_empty() && asks_for_input(&buf);
+                        let need = if prompt { STALL_PROMPT } else { STALL_QUIET };
+                        let idle = idle_since.map(|t| t.elapsed()).unwrap_or_default();
+                        if last_out.elapsed() >= need && idle >= need {
+                            let secs = last_out.elapsed().as_secs().min(idle.as_secs());
+                            let disk = match disk_answers(&self.root_plain).await {
+                                Some(ms) if ms < 2000 => String::new(),
+                                Some(ms) => format!(" The project's drive took {:.1} s to list its folder, so it is overloaded.", ms as f64 / 1000.0),
+                                None => " The project's drive did not even list its folder within 5 s: it is stalled or overloaded, which makes every program that reads files there hang. Tell the user (check Task Manager → Performance → the disk's active time, an antivirus scan, or move the project to a faster drive).".to_string(),
+                            };
+                            stall = Some(format!(
+                                "no new output and no CPU use for {secs} s: the command is either waiting on purpose (a sleep) or stuck. {}{disk} Processes: {}.",
+                                stall_reason(prompt, buf.is_empty(), &names),
+                                if names.is_empty() { "unknown".to_string() } else { names.join(", ") }
+                            ));
+                            break End::TimedOut;
+                        }
+                    }
+                    None => watch_open = false,
                 },
                 s = child.wait() => break match s {
                     Ok(s) => End::Exited(s.code()),
@@ -2485,11 +2589,18 @@ impl Tools {
             return match compute::local::adopt_background(
                 &self.app, &self.st, &self.project, &self.chat_id, &command, child, rx, readers, started_at, &so_far,
             ) {
-                Ok(run) => Ok(format!(
-                    "{body}\n[still running after {timeout} s: it continues in the background as run {id}; I'll be notified when it finishes. \
-                     Call wait_for_run with run_id \"{id}\" if there is nothing else to do now.]",
-                    id = run.id
-                )),
+                Ok(run) => Ok(match &stall {
+                    Some(why) => format!(
+                        "{body}\n[{why} It keeps running in the background as run {id}; stop it with stop_run if it should have \
+                         finished by now, then try another way.]",
+                        id = run.id
+                    ),
+                    None => format!(
+                        "{body}\n[still running after {timeout} s: it continues in the background as run {id}; I'll be notified when it finishes. \
+                         Call wait_for_run with run_id \"{id}\" if there is nothing else to do now.]",
+                        id = run.id
+                    ),
+                }),
                 Err(e) => Err(format!("{body}\n[timed out after {timeout} s and could not continue in the background ({e:#}); the process tree was stopped.]")),
             };
         }
@@ -2657,6 +2768,46 @@ impl Tools {
         Ok(out)
     }
 
+    /// setup_python_env: the bundled setup script as a tracked local run in the project folder.
+    async fn setup_python_env(&self, args: &Value) -> Result<String, String> {
+        let dir = self.st.data_dir.join("tools");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let script = dir.join("lf_setup_env.py");
+        std::fs::write(&script, SETUP_ENV_PY).map_err(|e| format!("Could not write {}: {e}", script.display()))?;
+        let st = self.st.clone();
+        let base = tokio::task::spawn_blocking(move || crate::system::local_python(&st)).await.ok().flatten().ok_or(
+            "No Python was found on this PC. Ask the user to install Python 3.10 or newer from python.org (with \"Add python.exe to PATH\" ticked) or to set it in Settings, then try again.",
+        )?;
+        let mut command = format!(
+            "\"{}\" \"{}\" --gpu {}",
+            base.display(),
+            script.display(),
+            if arg_bool(args, "gpu") == Some(false) { 0 } else { 1 }
+        );
+        if arg_bool(args, "recreate") == Some(true) {
+            command.push_str(" --recreate");
+        }
+        let input = compute::LaunchInput {
+            project_id: self.project.id.clone(),
+            backend: Some("local".into()),
+            command: Some(command),
+            chat_id: Some(self.chat_id.clone()),
+            gpu: Some(true),
+            note: Some("Set up the Python environment".into()),
+            shell: Some("cmd".into()),
+            ..Default::default()
+        };
+        let run = compute::launch_run(self.app.clone(), self.st.clone(), input).await.map_err(|e| format!("{e:#}"))?;
+        if run.status == "failed" {
+            return Err(format!("The setup could not start.\n{}", compute::describe(&self.st, &run)));
+        }
+        Ok(format!(
+            "Started the environment setup as run {id} (it can take several minutes: PyTorch with CUDA is about 2.5 GB). \
+             Call wait_for_run with run_id \"{id}\" and end your turn with a short note to the user about what is being installed and why.",
+            id = run.id
+        ))
+    }
+
     /// stop_run: stop a live run of this project through the same path as the Stop button.
     async fn stop_run(&self, args: &Value) -> Result<String, String> {
         let id = require(args, "run_id")?.trim();
@@ -2694,7 +2845,8 @@ impl Tools {
         }
         let text = format!(
             "Waiting for run {} ({}, status {}). Labmoss will start a new turn in this chat with the results when it finishes. \
-             End this turn now with one short line such as \"I'll report back when it finishes.\" Do not call more tools.",
+             End this turn now with a short update for the user in plain words (2 to 4 sentences): what is running and why, \
+             what you found so far, what you expect and roughly how long it takes. Do not call more tools.",
             run.id, run.backend, run.status
         );
         Ok(WaitOutcome::Parked { run_id: run.id, backend: run.backend, text })
@@ -3450,5 +3602,16 @@ mod tests {
         let ids: Vec<&str> = props["accelerator"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(ids, ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"]);
         assert!(props["gpu"]["description"].as_str().unwrap().contains("default: the project setting"));
+    }
+
+    #[test]
+    fn stuck_commands_are_explained() {
+        assert!(asks_for_input(b"To login, paste a token.\nEnter your token (input will not be visible):"));
+        assert!(asks_for_input(b"Proceed (y/n)? "));
+        assert!(!asks_for_input(b"step 10 loss 0.5\n"));
+        let shell_only = stall_reason(false, true, &["powershell.exe".into()]);
+        assert!(shell_only.contains("shell itself"), "{shell_only}");
+        assert!(stall_reason(true, false, &["python.exe".into()]).contains("typed input"));
+        assert!(stall_reason(false, true, &["python.exe".into()]).contains("lock"));
     }
 }

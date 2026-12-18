@@ -226,6 +226,15 @@ fn find_nvidia_smi() -> Option<PathBuf> {
     })
 }
 
+/// The latest reading of the first NVIDIA GPU, at most 10 s old (for a run's own samples).
+pub fn latest_gpu() -> Option<GpuSample> {
+    let g = GPU.lock().unwrap();
+    if !g.nvidia || g.at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        return None;
+    }
+    g.gpus.first().cloned()
+}
+
 fn gpu_snapshot() -> GpuState {
     GPU.lock().unwrap().clone()
 }

@@ -248,10 +248,10 @@ let localRunId = null;
 if (ONLY.includes("local")) {
   const { dir } = makeProject("local");
   const p = await newProject("local", dir, "local");
-  await check("local", "local run succeeds with metrics and a code snapshot", async () => {
+  await check("local", "local run succeeds with metrics, in the project folder", async () => {
     const r = await launch(p.id, "local");
     await expectSuccess(r.id);
-    assert(existsSync(join(DATA_DIR, "runs", r.id, "snapshot.zip")), "snapshot.zip was not kept");
+    assert(!existsSync(join(DATA_DIR, "runs", r.id, "snapshot.zip")), "a plain run should not copy the code");
     localRunId = r.id;
   });
 }

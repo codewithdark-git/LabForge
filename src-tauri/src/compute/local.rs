@@ -47,17 +47,20 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     }
     let dir = compute::run_dir(&st, &run.id);
 
-    // Archive the code as it is at launch (the run itself works in the project folder), so the
-    // run can be pushed to the Hub with its code and AutoResearch can restore it later. A failed
-    // snapshot does not stop the run.
-    let (proj_dir, snap) = (cwd.clone(), dir.join("snapshot.zip"));
-    match tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            let _ = std::fs::remove_file(dir.join("snapshot.zip"));
-            compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e:#}\n"));
+    // The run works in the project folder itself. Only an AutoResearch chat keeps a copy of the
+    // code (code files only, into the run's record) so it can put back the best version later.
+    if wants_code_copy(&st, &run) {
+        compute::append_log(&app, &st, &run.id, "[labmoss] AutoResearch: saving a copy of the code so this version can be restored\n");
+        let (proj_dir, snap) = (cwd.clone(), dir.join("snapshot.zip"));
+        match tokio::task::spawn_blocking(move || compute::make_code_snapshot(&proj_dir, &snap)).await {
+            Ok(Ok((_, _, None))) => {}
+            Ok(Ok((_, _, Some(note)))) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy: {note}\n")),
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(dir.join("snapshot.zip"));
+                compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy skipped: {e:#}\n"));
+            }
+            Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy skipped: {e}\n")),
         }
-        Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code snapshot skipped: {e}\n")),
     }
 
     let Some(ahead) = gpu_run_ahead(&st, &run) else {
@@ -106,6 +109,11 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
     Ok(())
 }
 
+/// A copy of the code is kept only for runs of an AutoResearch chat (to restore the best code).
+fn wants_code_copy(st: &SharedState, run: &Run) -> bool {
+    run.chat_id.as_deref().and_then(|id| db::get_chat(st, id).ok()).is_some_and(|c| c.autoresearch)
+}
+
 /// The earlier local run that has the GPU, if `run` needs it too. Background commands do not
 /// count (a server left running would block every run), nor does a PC without an NVIDIA GPU.
 fn gpu_run_ahead(st: &SharedState, run: &Run) -> Option<String> {
@@ -130,6 +138,8 @@ fn first_ahead<'a>(active: &'a [Run], run: &Run) -> Option<&'a Run> {
 }
 
 const CHECK_PY: &str = include_str!("../../assets/lf_check.py");
+/// The checks before a run never hold it up longer than this.
+const PREFLIGHT_SECS: u64 = 30;
 
 /// Problems worth knowing before a local run starts (missing packages, a CPU-only PyTorch,
 /// little free GPU memory or disk). Only reported: the run starts anyway.
@@ -167,7 +177,7 @@ async fn preflight(st: &SharedState, run: &Run, cwd: &Path, dir: &Path) -> Vec<S
             }
         }
     }
-    if let Some(free) = free_disk(cwd).filter(|f| *f < 5 * 1024 * 1024 * 1024) {
+    if let Some(free) = free_disk_async(cwd).await.filter(|f| *f < 5 * 1024 * 1024 * 1024) {
         out.push(format!("only {:.1} GB free on the project's disk", free as f64 / 1_073_741_824.0));
     }
     out
@@ -188,9 +198,24 @@ fn python_script(command: &str) -> Option<String> {
     words.find(|w| !w.starts_with('-')).filter(|w| w.ends_with(".py")).map(str::to_string)
 }
 
-/// Free bytes on the disk that holds `path`.
+/// Free bytes on the disk that holds `path`. Asks about that one disk only: listing every drive
+/// can hang for minutes on a sleeping or disconnected drive.
+#[cfg(windows)]
 pub fn free_disk(path: &Path) -> Option<u64> {
-    let p = path.to_string_lossy().trim_start_matches(r"\\?\").to_ascii_lowercase();
+    use std::os::windows::ffi::OsStrExt;
+    // The nearest folder that exists (a datasets folder may not be made yet).
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free: u64 = 0;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+pub fn free_disk(path: &Path) -> Option<u64> {
+    let p = path.to_string_lossy().to_ascii_lowercase();
     sysinfo::Disks::new_with_refreshed_list()
         .iter()
         .filter(|d| p.starts_with(&d.mount_point().to_string_lossy().to_ascii_lowercase()))
@@ -198,12 +223,29 @@ pub fn free_disk(path: &Path) -> Option<u64> {
         .map(|d| d.available_space())
 }
 
+/// `free_disk` off the async threads, given up after a few seconds.
+pub async fn free_disk_async(path: &Path) -> Option<u64> {
+    let p = path.to_path_buf();
+    tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || free_disk(&p))).await.ok()?.ok()?
+}
+
 /// Start the process and hand it to the supervisor.
 async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
     let cwd = PathBuf::from(&project.path);
     let dir = compute::run_dir(&st, &run.id);
-    for w in preflight(&st, &run, &cwd, &dir).await {
-        compute::append_log(&app, &st, &run.id, &format!("[labmoss] check: {w}\n"));
+    compute::append_log(&app, &st, &run.id, "[labmoss] checking this PC (Python, packages, GPU, free disk)\n");
+    match tokio::time::timeout(Duration::from_secs(PREFLIGHT_SECS), preflight(&st, &run, &cwd, &dir)).await {
+        Ok(warnings) => {
+            for w in warnings {
+                compute::append_log(&app, &st, &run.id, &format!("[labmoss] check: {w}\n"));
+            }
+        }
+        Err(_) => compute::append_log(
+            &app,
+            &st,
+            &run.id,
+            &format!("[labmoss] the checks took over {PREFLIGHT_SECS} s, so they were skipped; starting the run anyway\n"),
+        ),
     }
     let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
     let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
@@ -239,7 +281,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
         return Ok(());
     }
-    let mut child = cmd.spawn().with_context(|| format!("could not start {} for this run", plan.shell.label()))?;
+    let mut child = shell::spawn(&mut cmd, plan.shell).await.map_err(|e| anyhow::anyhow!(e))?;
     let pid = child.id().unwrap_or(0);
     proc::tie_to_app(Some(pid));
     let started_at = db::now_ms();
@@ -468,6 +510,8 @@ fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_
         let kind = ProcessRefreshKind::new().with_cpu().with_memory();
         let mut sys = System::new();
         let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1) as f64;
+        // A run that may use the GPU also records it (the whole GPU: Windows cannot split it by process).
+        let gpu_run = compute::get_run(&st, &run_id).map(|r| r.gpu).unwrap_or(false);
         // CPU usage is a delta: the first refresh only sets the baseline.
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         loop {
@@ -499,13 +543,22 @@ fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_
             if flag.load(Ordering::SeqCst) {
                 return;
             }
-            let sample = resources::ResourceSample {
+            let mut sample = resources::ResourceSample {
                 t: db::now_ms(),
                 source: "local".into(),
                 cpu_pct: Some(round1((cpu / ncpu).clamp(0.0, 100.0))),
                 ram_mb: Some(round1(mem as f64 / 1_048_576.0)),
                 ..Default::default()
             };
+            if let Some(g) = gpu_run.then(compute::telemetry::latest_gpu).flatten() {
+                sample.gpu_index = Some(0);
+                sample.gpu_name = Some(g.name);
+                sample.gpu_util = g.util_pct;
+                sample.gpu_mem_mb = g.mem_used_mb;
+                sample.gpu_mem_total_mb = g.mem_total_mb;
+                sample.power_w = g.power_w;
+                sample.temp_c = g.temp_c;
+            }
             resources::append_samples(&app, &st, &run_id, &[sample]);
         }
     });
@@ -513,6 +566,57 @@ fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_
         stop.store(true, Ordering::SeqCst);
     }
     stop
+}
+
+/// Watches a process tree from a blocking thread: every `every`, the CPU it used since the
+/// previous look (percent of one core, summed over the tree) and the names in it. Ends when the
+/// receiver is dropped or the tree is gone.
+pub fn watch_tree(root_pid: u32, every: Duration) -> mpsc::UnboundedReceiver<(f64, Vec<String>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    if root_pid == 0 {
+        return rx;
+    }
+    let _ = std::thread::Builder::new().name(format!("lf-watch-{root_pid}")).spawn(move || {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let kind = ProcessRefreshKind::new().with_cpu();
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        loop {
+            let until = Instant::now() + every;
+            while Instant::now() < until {
+                if tx.is_closed() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            let procs: Vec<ProcInfo> = sys
+                .processes()
+                .iter()
+                .map(|(pid, p)| ProcInfo {
+                    pid: pid.as_u32(),
+                    parent: p.parent().map(Pid::as_u32),
+                    start: p.start_time(),
+                    cpu: p.cpu_usage() as f64,
+                    mem: 0,
+                })
+                .collect();
+            let tree = process_tree(&procs, root_pid);
+            if tree.is_empty() {
+                return;
+            }
+            let cpu = tree.iter().map(|p| p.cpu).sum::<f64>();
+            let names = tree
+                .iter()
+                .filter_map(|p| sys.process(Pid::from_u32(p.pid)).map(|x| x.name().to_string_lossy().into_owned()))
+                .filter(|n| !n.eq_ignore_ascii_case("conhost.exe"))
+                .collect();
+            if tx.send((cpu, names)).is_err() {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 #[derive(Debug, Clone)]

@@ -615,7 +615,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
                   </Button>
                 </Tooltip>
               ) : !live && (
-                <Tooltip content="Upload the code snapshot, run card, metrics, log and outputs to the project's Hugging Face repo" side="bottom" align="end">
+                <Tooltip content="Upload the run card, metrics, log and outputs (models, checkpoints) to the project's Hugging Face repo" side="bottom" align="end">
                   <Button
                     size="sm"
                     loading={busy === "push"}
