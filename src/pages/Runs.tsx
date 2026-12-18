@@ -533,7 +533,8 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
       .finally(() => setMetricsLoaded(true));
   }, [run.id]);
 
-  useEffect(() => { loadMetrics(); }, [loadMetrics, run.status, run.metrics]);
+  // New points arrive through the throttled run-log reload below, not on every run update.
+  useEffect(() => { loadMetrics(); }, [loadMetrics, run.status]);
   useEffect(() => {
     const un = events.onRunLog(({ runId }) => {
       if (runId !== run.id || metricsTimer.current) return;

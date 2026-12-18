@@ -336,29 +336,41 @@ pub fn of_run(st: &SharedState, r: &Run) -> Option<Failure> {
 }
 
 /// A fingerprint of the project's source files. Outputs and data are left out, because a run
-/// may write them into the project folder.
+/// may write them into the project folder. Uses the code snapshot's folder filter and limits, and
+/// stops after a few seconds: a cut-short walk only makes a relaunch look like new code.
+/// Blocking file I/O: call it off the async runtime.
 pub fn code_hash(dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     const EXT: &[&str] = &["py", "ipynb", "toml", "yaml", "yml", "cfg", "ini", "sh", "ps1", "bat", "cmd", "r", "jl", "cpp", "c", "h", "rs"];
-    let mut files: Vec<_> = walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_entry(|e| !(e.file_type().is_dir() && compute::SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())))
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| {
-            let ext = e.path().extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            EXT.contains(&ext.as_str()) || e.file_name().to_string_lossy().starts_with("requirements")
-        })
-        .take(5000)
-        .map(|e| e.into_path())
-        .collect();
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let mut files = Vec::new();
+    let walker = walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| !compute::is_data_or_skipped_dir(e));
+    for (seen, e) in walker.flatten().enumerate() {
+        if seen >= compute::CODE_MAX_ENTRIES || files.len() >= 5000 || started.elapsed() > BUDGET {
+            break;
+        }
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        let ext = e.path().extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if EXT.contains(&ext.as_str()) || name.starts_with("requirements") {
+            files.push(e.into_path());
+        }
+    }
     files.sort();
     let mut h = Sha256::new();
+    let mut read = 0u64;
     for p in files {
         h.update(p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().as_bytes());
         h.update([0]);
         match std::fs::metadata(&p).map(|m| m.len()) {
-            Ok(n) if n <= 2_000_000 => h.update(std::fs::read(&p).unwrap_or_default()),
+            // Past the time or size budget only the size counts.
+            Ok(n) if n <= compute::CODE_MAX_FILE && read + n <= compute::CODE_MAX_TOTAL && started.elapsed() <= BUDGET => {
+                h.update(std::fs::read(&p).unwrap_or_default());
+                read += n;
+            }
             Ok(n) => h.update(n.to_le_bytes()),
             Err(_) => {}
         }
@@ -484,6 +496,12 @@ mod tests {
         std::fs::write(d.join("train.py"), "a = 1").unwrap();
         let a = code_hash(&d);
         std::fs::write(d.join("metrics.csv"), "1,2").unwrap();
+        assert_eq!(code_hash(&d), a);
+        // Data and output folders are not looked at, whatever their case.
+        for sub in ["data", "Outputs", ".venv"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            std::fs::write(d.join(sub).join("prep.py"), "b = 1").unwrap();
+        }
         assert_eq!(code_hash(&d), a);
         std::fs::write(d.join("train.py"), "a = 2").unwrap();
         assert_ne!(code_hash(&d), a);

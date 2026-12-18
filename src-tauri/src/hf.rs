@@ -292,8 +292,14 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
         .flatten()
         .ok_or_else(|| anyhow!("Python was not found; Hub uploads use huggingface_hub in your Python."))?;
     let (st3, run3, proj3) = (st.clone(), run.clone(), project.clone());
-    let staged = tokio::task::spawn_blocking(move || stage(&st3, &run3, &proj3, with_outputs)).await??;
-    let size = dir_size(&staged);
+    // Staging and sizing walk the run folder: both stay off the async runtime.
+    let (staged, size) = tokio::task::spawn_blocking(move || {
+        stage(&st3, &run3, &proj3, with_outputs).map(|staged| {
+            let size = dir_size(&staged);
+            (staged, size)
+        })
+    })
+    .await??;
     let path_in_repo = format!("runs/{}", run.id);
     compute::append_log(app, st, &run.id, &format!("[labmoss] pushing to huggingface.co/{repo}/{path_in_repo} ({})\n", human_size(size)));
     let private = db::get_setting::<bool>(st, "hf.private").unwrap_or(true);
@@ -345,7 +351,12 @@ pub fn maybe_auto_push(app: &AppHandle, st: &SharedState, run: &Run) {
     tauri::async_runtime::spawn(async move {
         // Remote backends download outputs right before they mark the run ended; give them a moment.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let big = compute::get_run(&st, &id).map(|r| dir_size(&outputs_dir(&st, &r)) > AUTO_PUSH_MAX_BYTES).unwrap_or(false);
+        let (st2, id2) = (st.clone(), id.clone());
+        let big = tokio::task::spawn_blocking(move || {
+            compute::get_run(&st2, &id2).map(|r| dir_size(&outputs_dir(&st2, &r)) > AUTO_PUSH_MAX_BYTES).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
         if let Err(e) = push_run(&app, &st, &id, !big).await {
             compute::append_log(&app, &st, &id, &format!("[labmoss] automatic Hub push failed: {e:#}\n"));
         }

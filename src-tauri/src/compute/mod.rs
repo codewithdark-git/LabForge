@@ -399,13 +399,54 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
     let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
 }
 
+/// Parsed metrics per run: (bytes of metrics.jsonl already parsed, points). A poll parses only
+/// the lines added since. Few runs are open at once, so the cache is kept small.
+static METRICS_CACHE: std::sync::Mutex<Vec<(String, u64, Vec<MetricPoint>)>> = std::sync::Mutex::new(Vec::new());
+const METRICS_CACHE_RUNS: usize = 8;
+
+/// Parse the complete lines of `bytes`. Returns the points and how many bytes were used
+/// (a last line without its newline is left for the next read).
+fn parse_metrics_tail(bytes: &[u8]) -> (Vec<MetricPoint>, usize) {
+    let used = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let points = String::from_utf8_lossy(&bytes[..used]).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    (points, used)
+}
+
+/// Every metric point of a run. Blocking file I/O: call it off the async runtime.
 pub fn read_metrics(st: &SharedState, run_id: &str) -> Vec<MetricPoint> {
+    use std::io::{Read, Seek, SeekFrom};
     let p = run_dir(st, run_id).join("metrics.jsonl");
-    std::fs::read_to_string(p)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    let Ok(mut f) = std::fs::File::open(&p) else {
+        forget_metrics(run_id);
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut cache = METRICS_CACHE.lock().unwrap();
+    let pos = cache.iter().position(|(id, _, _)| id == run_id);
+    let (mut done, mut points) = match pos.map(|i| cache.remove(i)) {
+        // A shorter file was rewritten: start over.
+        Some((_, done, points)) if done <= len => (done, points),
+        _ => (0, Vec::new()),
+    };
+    if len > done && f.seek(SeekFrom::Start(done)).is_ok() {
+        let mut buf = Vec::new();
+        if f.take(len - done).read_to_end(&mut buf).is_ok() {
+            let (more, used) = parse_metrics_tail(&buf);
+            points.extend(more);
+            done += used as u64;
+        }
+    }
+    let out = points.clone();
+    cache.push((run_id.to_string(), done, points));
+    if cache.len() > METRICS_CACHE_RUNS {
+        cache.remove(0);
+    }
+    out
+}
+
+/// Drop a run's cached metrics (run deleted or file gone).
+pub fn forget_metrics(run_id: &str) {
+    METRICS_CACHE.lock().unwrap().retain(|(id, _, _)| id != run_id);
 }
 
 /// Read log bytes from `offset`; returns (text, new_offset, total_size).
@@ -487,13 +528,21 @@ const CODE_EXT: &[&str] = &[
     "c", "cc", "cpp", "h", "hpp", "cu", "cuh", "rs", "js", "ts", "r", "jl", "sql", "lock", "env.example",
 ];
 /// Folders that hold data or outputs, never code.
-const DATA_DIRS: &[&str] = &[
+pub(crate) const DATA_DIRS: &[&str] = &[
     "data", "datasets", "dataset", "runs", "outputs", "output", "checkpoints", "ckpt", "logs", "lightning_logs",
     "mlruns", "artifacts", "results", "cache", ".cache", "models", "weights",
 ];
-const CODE_MAX_FILE: u64 = 2 * 1024 * 1024;
-const CODE_MAX_TOTAL: u64 = 50 * 1024 * 1024;
-const CODE_MAX_ENTRIES: usize = 50_000;
+/// A folder below the walk's root that never holds code (tools, environments, data, outputs).
+pub(crate) fn is_data_or_skipped_dir(e: &walkdir::DirEntry) -> bool {
+    if e.depth() == 0 || !e.file_type().is_dir() {
+        return false;
+    }
+    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+    SKIP_DIRS.contains(&name.as_str()) || DATA_DIRS.contains(&name.as_str())
+}
+pub(crate) const CODE_MAX_FILE: u64 = 2 * 1024 * 1024;
+pub(crate) const CODE_MAX_TOTAL: u64 = 50 * 1024 * 1024;
+pub(crate) const CODE_MAX_ENTRIES: usize = 50_000;
 const CODE_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Zip the project's code (not its data) into `dest`, for a local run's record. Never refuses a
@@ -511,10 +560,7 @@ pub fn make_code_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let (mut n, mut total, mut seen) = (0usize, 0u64, 0usize);
     let mut left_out = None;
-    let walker = walkdir::WalkDir::new(project_dir).into_iter().filter_entry(|e| {
-        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        !(e.depth() > 0 && e.file_type().is_dir() && (SKIP_DIRS.contains(&name.as_str()) || DATA_DIRS.contains(&name.as_str())))
-    });
+    let walker = walkdir::WalkDir::new(project_dir).into_iter().filter_entry(|e| !is_data_or_skipped_dir(e));
     for entry in walker.flatten() {
         seen += 1;
         if seen > CODE_MAX_ENTRIES || started.elapsed() > CODE_MAX_TIME {
@@ -833,8 +879,16 @@ pub fn delete_run(st: &SharedState, id: &str) -> Result<()> {
         let db = st.db.lock().unwrap();
         db.execute("DELETE FROM runs WHERE id=?1", [id])?;
     }
-    let _ = std::fs::remove_dir_all(st.run_dir(id));
     resources::forget(id);
+    forget_metrics(id);
+    // Move the folder aside first so a new run can never meet a half-deleted one, then remove it
+    // in the background: a big run folder can take long to delete.
+    let dir = st.run_dir(id);
+    let trash = st.runs_dir().join(format!(".deleted-{id}-{}", db::now_ms()));
+    let target = if std::fs::rename(&dir, &trash).is_ok() { trash } else { dir };
+    std::thread::spawn(move || {
+        let _ = std::fs::remove_dir_all(target);
+    });
     Ok(())
 }
 
@@ -883,6 +937,19 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_tail_keeps_a_partial_last_line() {
+        let a = r#"{"step":1,"key":"loss","value":2.0,"t":5}"#;
+        let b = r#"{"step":null,"key":"acc","value":0.5,"t":6}"#;
+        let text = format!("{a}\n{b}\n{{\"step\":2,\"ke");
+        let (points, used) = parse_metrics_tail(text.as_bytes());
+        assert_eq!(points.len(), 2);
+        assert_eq!(used, a.len() + b.len() + 2);
+        assert!(points[1].step.is_nan() && points[1].key == "acc");
+        // Nothing complete yet: nothing used.
+        assert_eq!(parse_metrics_tail(b"{\"step\"").1, 0);
+    }
 
     fn project(backend: &str, kaggle_gpu: bool, acc: Option<&str>) -> db::Project {
         db::Project {

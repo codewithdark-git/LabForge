@@ -25,6 +25,9 @@ pub fn set_setting(state: State<'_, SharedState>, key: String, value: serde_json
     if key == "hf.private" {
         crate::agents::builtin::HUB_PRIVATE.store(value.as_bool().unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
     }
+    if key.starts_with("python") {
+        crate::system::forget_detected_python();
+    }
     db::set_setting(&state, &key, &value).map_err(err)
 }
 
@@ -286,12 +289,17 @@ pub fn get_messages(state: State<'_, SharedState>, chat_id: String) -> CmdResult
     db::list_messages(&state, &chat_id).map_err(err)
 }
 
+/// Async: starting a turn loads the chat history from the DB, which must not block the UI thread.
 #[tauri::command]
-pub fn send_message(app: AppHandle, state: State<'_, SharedState>, chat_id: String, text: String) -> CmdResult<String> {
+pub async fn send_message(app: AppHandle, state: State<'_, SharedState>, chat_id: String, text: String) -> CmdResult<String> {
     if text.trim().is_empty() {
         return Err("Message is empty".into());
     }
-    crate::chats::start_turn(app, state.inner().clone(), &chat_id, text).map_err(|e| format!("{e:#}"))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || crate::chats::start_turn(app, st, &chat_id, text))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -351,9 +359,11 @@ pub fn get_run_log(state: State<'_, SharedState>, id: String, offset: u64) -> Cm
     Ok(LogChunk { text, offset, size })
 }
 
+/// Async: reads the metrics file off the UI thread (only the new lines are parsed).
 #[tauri::command]
-pub fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<Vec<MetricPoint>> {
-    Ok(compute::read_metrics(&state, &id))
+pub async fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<Vec<MetricPoint>> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::read_metrics(&st, &id)).await.map_err(err)
 }
 
 #[tauri::command]
@@ -366,14 +376,18 @@ pub async fn cancel_run(app: AppHandle, state: State<'_, SharedState>, id: Strin
     compute::cancel_run(app, state.inner().clone(), &id).await.map_err(|e| format!("{e:#}"))
 }
 
+/// Async: ending a run builds its notice (log tails, run list) off the UI thread.
 #[tauri::command]
-pub fn abandon_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
-    compute::abandon_run(&app, &state, &id).map_err(err)
+pub async fn abandon_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::abandon_run(&app, &st, &id)).await.map_err(err)?.map_err(err)
 }
 
+/// Async: removing the run's folder is file work that must not block the UI thread.
 #[tauri::command]
-pub fn delete_run(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
-    compute::delete_run(&state, &id).map_err(err)
+pub async fn delete_run(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::delete_run(&st, &id)).await.map_err(err)?.map_err(err)
 }
 
 #[tauri::command]
