@@ -106,13 +106,15 @@ function rememberAr(chatId: string) {
 }
 
 export default function EffortPicker({
-  chatId, value, onChange, autoresearch, onAutoresearch, planMode, disabled,
+  chatId, value, onChange, autoresearch, onAutoresearch, planMode, disabled, hideAutoresearch,
 }: {
   chatId: string; value?: string | null; onChange: (e: Effort) => void;
   autoresearch: boolean; onAutoresearch: (on: boolean) => void;
   /** Plan mode ignores AutoResearch; the switch is shown but disabled. */
   planMode?: boolean;
   disabled?: boolean;
+  /** Local agents have effort but no AutoResearch. */
+  hideAutoresearch?: boolean;
 }) {
   const saved = normalizeEffort(value);
   // The slider moves at once (optimistic); the save goes out after the pointer settles, so dragging
@@ -209,7 +211,7 @@ export default function EffortPicker({
               <div className="mb-1.5 text-xs font-medium text-fg-subtle">Effort</div>
               <EffortSlider value={effort} onChange={pick} disabled={disabled} />
             </div>
-            <div className="flex w-[112px] shrink-0 flex-col gap-1.5">
+            {!hideAutoresearch && <div className="flex w-[112px] shrink-0 flex-col gap-1.5">
               <Tooltip content={AUTORESEARCH_HINT} side="bottom" align="end" suppress={planMode} className="self-start">
                 <span className="text-xs font-medium text-fg-subtle">AutoResearch</span>
               </Tooltip>
@@ -217,7 +219,7 @@ export default function EffortPicker({
                 <Toggle checked={arOn} onChange={toggleAr} label="AutoResearch" disabled={disabled || planMode} />
                 <span className={cn("text-xs", arOn ? "font-medium text-fg" : "text-fg-subtle")}>{arOn ? "On" : "Off"}</span>
               </label>
-            </div>
+            </div>}
           </div>
           <p className="mt-3.5 text-xs leading-snug text-fg-muted">{EFFORT_INFO[effort].hint}</p>
           {planMode && <p className="mt-1.5 text-xs leading-snug text-fg-subtle">AutoResearch is paused in Plan mode.</p>}

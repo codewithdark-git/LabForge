@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use rusqlite::{params, OptionalExtension};
@@ -52,6 +52,18 @@ const NOISE_LINES: usize = 6;
 /// Windows command lines are limited to 32767 UTF-16 units; keep a margin.
 const MAX_CMDLINE: usize = 30_000;
 const PRIOR_CONTEXT_CHARS: usize = 12_000;
+/// A tool that has printed nothing for this long gets a "still running" note.
+const QUIET_NOTE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// An agent that has printed nothing at all (stdout or stderr) for this long is stopped.
+/// Generous on purpose: a silent training step or install can legitimately take a while.
+const SILENCE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How often the watchdog looks.
+const WATCH_TICK: Duration = Duration::from_secs(15);
+/// Live output of a running tool is sent at most this often.
+const PARTIAL_EVERY: Duration = Duration::from_millis(500);
+
+/// Sets the chat status shown in the UI: (state, message).
+type StatusFn = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Agent catalog
@@ -179,9 +191,8 @@ fn claude_auto_tools(run_command: &str) -> String {
         "Bash(git status:*)".into(), "Bash(git diff:*)".into(), "Bash(git log:*)".into(),
         "Bash(ls:*)".into(), "Bash(dir:*)".into(), "Bash(nvidia-smi:*)".into(),
     ];
-    let cmd = run_command.trim();
     // Only a simple single command; anything with shell operators is not pre-approved.
-    if !cmd.is_empty() && !cmd.contains(['&', '|', ';', '>', '<', '`', '$', '\n', ')', '(']) {
+    if let Some(cmd) = simple_run_command(run_command) {
         tools.push(format!("Bash({cmd}:*)"));
     }
     tools.join(",")
@@ -225,6 +236,11 @@ fn load_config(st: &SharedState, id: &str) -> anyhow::Result<AgentConfig> {
         provider_id: non_empty(provider),
         permission_mode: perm.as_deref().and_then(norm_perm).unwrap_or("ask").to_string(),
     })
+}
+
+/// The permission mode set for a local agent in Settings → Local agents ("ask" if unset).
+pub fn configured_permission(st: &SharedState, id: &str) -> String {
+    load_config(st, id).map(|c| c.permission_mode).unwrap_or_else(|_| "ask".into())
 }
 
 fn store_config(st: &SharedState, id: &str, c: &AgentConfig) -> anyhow::Result<()> {
@@ -661,6 +677,98 @@ struct Inputs<'a> {
     provider: Option<RoutedProvider>,
     /// One task for a sub-agent: no saved session, and only the tools its access needs.
     once: Option<Once>,
+    /// The chat's effort ("low" … "ultra"), passed to CLIs that have a real flag for it.
+    effort: Option<&'a str>,
+}
+
+/// Pi tools for a permission mode. Pi has no approval channel in `-p` mode and no
+/// allowlist for bash, so only Full access gets the shell. `None` keeps Pi's defaults.
+fn pi_tools(perm: &str, once: Option<Once>) -> Option<&'static str> {
+    const READ: &str = "read,grep,find,ls";
+    const EDIT: &str = "read,grep,find,ls,edit,write";
+    match once.map(|o| o.access) {
+        // Bash can write files anyway, so the edit tools grant nothing extra.
+        Some(Access::Run) => Some("read,grep,find,ls,bash,edit,write"),
+        Some(Access::Write) => Some(EDIT),
+        Some(Access::Read) => Some(READ),
+        None => match perm {
+            "plan" => Some(READ),
+            "full" => None,
+            // ask and auto: edits, no shell.
+            _ => Some(EDIT),
+        },
+    }
+}
+
+/// Labmoss effort → Pi `--thinking` level (off, minimal, low, medium, high, xhigh, max).
+fn pi_thinking(effort: &str) -> &'static str {
+    match effort {
+        "low" => "low",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "ultra" => "max",
+        _ => "medium",
+    }
+}
+
+/// Labmoss effort → Codex `model_reasoning_effort`.
+fn codex_effort(effort: &str) -> &'static str {
+    match effort {
+        "low" => "low",
+        "high" => "high",
+        "xhigh" | "ultra" => "xhigh",
+        _ => "medium",
+    }
+}
+
+/// Labmoss effort → Claude Code `--effort` (low, medium, high, xhigh, max).
+fn claude_effort(effort: &str) -> &'static str {
+    match effort {
+        "low" => "low",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "ultra" => "max",
+        _ => "medium",
+    }
+}
+
+/// The user's extra arguments already set one of these flags (as `--x v` or `--x=v`).
+fn has_flag(extra: &[String], names: &[&str]) -> bool {
+    extra.iter().any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))))
+}
+
+/// A Pi model pattern can carry its own thinking level (`provider/id:high`).
+fn model_has_thinking(model: Option<&str>) -> bool {
+    const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    model.and_then(|m| m.rsplit_once(':')).map(|(_, l)| LEVELS.contains(&l)).unwrap_or(false)
+}
+
+/// The project's run command when it is one simple command (no shell operators), for allowlists.
+fn simple_run_command(run_command: &str) -> Option<&str> {
+    let cmd = run_command.trim();
+    (!cmd.is_empty() && !cmd.contains(['&', '|', ';', '>', '<', '`', '$', '\n', ')', '('])).then_some(cmd)
+}
+
+/// OpenCode `permission` config for a chat mode. `opencode run` is headless, so a rule of
+/// "ask" would only stall: what needs approval is denied instead. Full access sets nothing.
+fn opencode_permission(perm: &str, run_command: &str) -> Option<Value> {
+    match perm {
+        "ask" => Some(json!({ "edit": "allow", "bash": "deny", "webfetch": "allow" })),
+        "auto" => {
+            // Last matching rule wins, so the catch-all comes first.
+            let mut bash = serde_json::Map::new();
+            bash.insert("*".into(), json!("deny"));
+            for p in ["git status*", "git diff*", "git log*", "ls*", "dir*", "nvidia-smi*"] {
+                bash.insert(p.into(), json!("allow"));
+            }
+            if let Some(cmd) = simple_run_command(run_command) {
+                bash.insert(format!("{cmd}*"), json!("allow"));
+            }
+            Some(json!({ "edit": "allow", "bash": Value::Object(bash), "webfetch": "allow" }))
+        }
+        "plan" => Some(json!({ "edit": "deny", "bash": "deny", "webfetch": "allow" })),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -691,6 +799,9 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             args.extend([s("--append-system-prompt"), i.playbook.to_string()]);
             if let Some(m) = &i.model {
                 args.extend([s("--model"), m.clone()]);
+            }
+            if let Some(e) = i.effort.filter(|_| !has_flag(&i.extra, &["--effort"])) {
+                args.extend([s("--effort"), s(claude_effort(e))]);
             }
             if let Some(sid) = &i.session {
                 args.extend([s("--resume"), sid.clone()]);
@@ -740,8 +851,18 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                     _ => args.extend([s("-s"), s("workspace-write")]),
                 }
             }
+            // Ask: anything beyond the workspace sandbox is a request for approval, which
+            // `codex exec` cannot show, so it is refused. Auto: Codex is told it works alone.
+            match i.perm {
+                "ask" => args.extend([s("-c"), s("approval_policy=\"on-request\"")]),
+                "auto" => args.extend([s("-c"), s("approval_policy=\"never\"")]),
+                _ => {}
+            }
             if let Some(m) = &i.model {
                 args.extend([s("-m"), m.clone()]);
+            }
+            if let Some(e) = i.effort.filter(|_| !i.extra.iter().any(|a| a.contains("model_reasoning_effort"))) {
+                args.extend([s("-c"), format!("model_reasoning_effort=\"{}\"", codex_effort(e))]);
             }
             if let Some(p) = &i.provider {
                 // Codex only speaks the OpenAI Responses API to custom providers
@@ -794,14 +915,20 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
             if let Some(m) = &i.model {
                 args.extend([s("--model"), m.clone()]);
             }
-            match i.once.map(|o| o.access) {
-                Some(Access::Run) => args.extend([s("--tools"), s("read,grep,find,ls,bash")]),
-                Some(Access::Write) => args.extend([s("--tools"), s("read,grep,find,ls,edit,write")]),
-                _ if i.perm == "plan" => args.extend([s("--tools"), s("read,grep,find,ls")]),
-                _ => {}
+            let thinking_set = has_flag(&i.extra, &["--thinking"]) || model_has_thinking(i.model.as_deref());
+            if let Some(e) = i.effort.filter(|_| !thinking_set) {
+                args.extend([s("--thinking"), s(pi_thinking(e))]);
+            }
+            let tools_set = has_flag(&i.extra, &["--tools", "-t", "--no-tools", "-nt"]);
+            if let Some(t) = pi_tools(i.perm, i.once).filter(|_| !tools_set) {
+                args.extend([s("--tools"), s(t)]);
             }
             args.extend(i.extra.iter().cloned());
-            args.push(guard_dash(i.text.clone()));
+            if cmdline_len(&args) + i.text.len() > MAX_CMDLINE {
+                stdin = Some(i.text.clone()); // `pi -p` reads the prompt from piped stdin
+            } else {
+                args.push(guard_dash(i.text.clone()));
+            }
         }
         Kind::OpenCode => {
             args.extend([s("run"), s("--format"), s("json"), s("--thinking"), s("--dir"), i.project.path.clone()]);
@@ -814,6 +941,9 @@ fn build_plan(i: &Inputs<'_>) -> anyhow::Result<Plan> {
                     "bash": allow(o.access == Access::Run),
                     "webfetch": allow(o.web),
                 });
+            } else if let Some(p) = opencode_permission(i.perm, &i.project.run_command) {
+                // Its modes alone do not stop the shell either, so chats get explicit rules too.
+                cfg["permission"] = p;
             }
             if let Some(p) = &i.provider {
                 let model = i.model.clone().ok_or_else(|| anyhow!("no model"))?;
@@ -879,6 +1009,62 @@ fn pi_provider(p: &RoutedProvider) -> Option<(&'static str, &'static str)> {
         "openai" if p.base_url.contains("api.openai.com") => Some(("openai", "OPENAI_API_KEY")),
         _ => None,
     }
+}
+
+/// Extra playbook lines for Pi: which tools this mode leaves it, and how to keep long commands bounded.
+fn pi_hint(perm: &str, extra: &[String]) -> String {
+    let custom_tools = has_flag(extra, &["--tools", "-t", "--no-tools", "-nt"]);
+    match perm {
+        _ if custom_tools => String::new(),
+        "plan" => "\nThis chat is in Plan mode: you can read and search files but not edit them or run commands.".into(),
+        "full" => "\nWhen a bash command may take long (training, installs, servers), pass a `timeout` in seconds so a stuck command cannot hang the turn.".into(),
+        _ => "\nIn this chat you can read, search and edit files but have no shell (bash): the user has not given full access. \
+              If a command must run, say which one and ask the user to run it or switch Pi to Full access in Settings → Local agents."
+            .into(),
+    }
+}
+
+/// Pi's session folder name for a project folder (its `getDefaultSessionDirPath`).
+fn pi_session_folder(cwd: &str) -> String {
+    let mut p = cwd.trim().to_string();
+    if cfg!(windows) {
+        p = p.replace('/', "\\");
+    }
+    while p.len() > 1 && (p.ends_with('\\') || p.ends_with('/')) && !p.ends_with(":\\") {
+        p.pop();
+    }
+    let p = p.strip_prefix(['/', '\\']).unwrap_or(&p);
+    format!("--{}--", p.replace(['/', '\\', ':'], "-"))
+}
+
+/// Whether Pi still has the saved session `sid` for this project folder. `None` when that
+/// cannot be told (a custom agent or session folder): Pi then decides alone.
+fn pi_session_found(cwd: &str, sid: &str, env: &[(String, String)], extra: &[String]) -> Option<bool> {
+    if has_flag(extra, &["--session-dir"]) {
+        return None;
+    }
+    const DIR_VAR: &str = "PI_CODING_AGENT_DIR";
+    let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    let agent_dir = match env.iter().find(|(k, _)| k == DIR_VAR).map(|(_, v)| v.clone()).or_else(|| std::env::var(DIR_VAR).ok()) {
+        Some(d) if d.starts_with('~') => home()?.join(d.trim_start_matches(['~', '/', '\\'])),
+        Some(d) => PathBuf::from(d),
+        None => home()?.join(".pi").join("agent"),
+    };
+    // A sessionDir setting (global or project) moves the sessions elsewhere.
+    for settings in [agent_dir.join("settings.json"), Path::new(cwd).join(".pi").join("settings.json")] {
+        let custom = std::fs::read_to_string(settings)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| v.get("sessionDir").and_then(|d| d.as_str()).is_some_and(|d| !d.trim().is_empty()))
+            .unwrap_or(false);
+        if custom {
+            return None;
+        }
+    }
+    let dir = agent_dir.join("sessions").join(pi_session_folder(cwd));
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Some(false) };
+    let suffix = format!("_{sid}.jsonl");
+    Some(entries.flatten().any(|e| e.file_name().to_string_lossy().ends_with(&suffix)))
 }
 
 pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
@@ -972,6 +1158,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         ),
         None => "You are running as a local CLI agent; edit files directly in the project folder.".to_string(),
     };
+    let hint = if def.kind == Kind::Pi { hint + &pi_hint(perm, &extra) } else { hint };
     let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project);
     let mut env = config_env(def.id, &cfg);
 
@@ -980,7 +1167,26 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         Some(c) => format!("{c}{text}"),
         None => text.to_string(),
     };
-    let text = if session.is_some() { ctx.user_text.clone() } else { fresh_text(&ctx.history, &ctx.user_text) };
+    // Pi silently starts an empty session when its saved one is gone: check first, and
+    // carry the transcript instead (the same id is reused, so later turns resume it).
+    let mut pi_lost = false;
+    if def.kind == Kind::Pi {
+        if let Some(sid) = &session {
+            if pi_session_found(&ctx.project.path, sid, &env, &extra) == Some(false) {
+                pi_lost = true;
+                ctx.sink.reasoning_delta(
+                    "Note: Pi's saved session for this chat was not found, so it starts a new one with the recent conversation as context.\n",
+                );
+            }
+        }
+    }
+    let text = if session.is_some() && !pi_lost { ctx.user_text.clone() } else { fresh_text(&ctx.history, &ctx.user_text) };
+
+    let (app, st, chat_id) = (ctx.app.clone(), ctx.state.clone(), ctx.chat.id.clone());
+    let status = move || -> StatusFn {
+        let (app, st, chat_id) = (app.clone(), st.clone(), chat_id.clone());
+        Box::new(move |s: &str, m: &str| crate::chats::emit_status(&app, &st, &chat_id, s, m))
+    };
 
     let mut inputs = Inputs {
         def,
@@ -993,6 +1199,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         extra,
         provider,
         once: None,
+        effort: Some(ctx.chat.effort.as_str()),
     };
     let plan = match build_plan(&inputs) {
         Ok(p) => p,
@@ -1001,7 +1208,12 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     env.extend(plan.env.iter().cloned());
 
     let parts_before = ctx.sink.msg.parts.len();
-    let first = execute(&launch, def, &ctx.project.path, &plan, &env, &mut ctx.sink, &ctx.cancel).await;
+    let first = execute(&launch, def, &ctx.project.path, &plan, &env, &mut ctx.sink, &ctx.cancel, Some(status())).await;
+    if let Ok(r) = &first {
+        if def.kind == Kind::Pi && plan.resuming && !pi_lost && r.stderr.contains("No project session found") {
+            reasoning_block(&mut ctx.sink, "Note: Pi could not find its saved session for this chat, so it did not see the earlier messages.");
+        }
+    }
     let res = match first {
         // A stale native session (deleted, or created in another folder): start fresh,
         // carrying the transcript as context.
@@ -1016,7 +1228,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             };
             let mut env2 = config_env(def.id, &cfg);
             env2.extend(plan2.env.iter().cloned());
-            execute(&launch, def, &ctx.project.path, &plan2, &env2, &mut ctx.sink, &ctx.cancel)
+            execute(&launch, def, &ctx.project.path, &plan2, &env2, &mut ctx.sink, &ctx.cancel, Some(status()))
                 .await
                 .map(|mut r| {
                     if r.session.is_none() {
@@ -1086,12 +1298,20 @@ pub async fn run_task(
             Some(r)
         }
     };
+    let has = |t: &str| agent.tools.iter().any(|x| x == t);
+    let web = has("web_search") || has("fetch_url");
+    // Pi has no web tools at all: say so, to the log and to Pi, instead of dropping it silently.
+    let no_web = if def.kind == Kind::Pi && web {
+        eprintln!("[agents] sub-agent \"{}\" runs on Pi, which has no web tools: its web access is not available there.", agent.name);
+        "\n\nYou have no web access in this run. If the task needs the web, say so in your answer instead of guessing."
+    } else {
+        ""
+    };
     let playbook = format!(
         "{}\n\nYou are the \"{}\" agent inside Labmoss, working for its main agent on the project \"{}\". Work on the task alone and \
-         finish with your final answer only: it is returned word for word to the main agent, so make it complete and cite sources.",
+         finish with your final answer only: it is returned word for word to the main agent, so make it complete and cite sources.{no_web}",
         agent.prompt, agent.name, project.name
     );
-    let has = |t: &str| agent.tools.iter().any(|x| x == t);
     let inputs = Inputs {
         def,
         project,
@@ -1108,21 +1328,29 @@ pub async fn run_task(
         // lift the limits of a sub-agent.
         extra: vec![],
         provider,
-        once: Some(Once { access: agent.access(), web: has("web_search") || has("fetch_url") }),
+        once: Some(Once { access: agent.access(), web }),
+        effort: None,
     };
     let plan = build_plan(&inputs).map_err(|e| format!("{e:#}"))?;
     let mut env = config_env(def.id, &cfg);
     env.extend(plan.env.iter().cloned());
     let mut sink = TurnSink::detached(app.clone(), st.clone(), move |m| progress(steps_log(&m.parts)));
-    let r = execute(&launch, def, &project.path, &plan, &env, &mut sink, cancel).await.map_err(|e| format!("{e:#}"))?;
+    let r = execute(&launch, def, &project.path, &plan, &env, &mut sink, cancel, None).await.map_err(|e| format!("{e:#}"))?;
     if r.cancelled {
         return Err("Cancelled".into());
     }
-    let error = sink.msg.parts.iter().rev().find_map(|p| if let Part::Error { text } = p { Some(text.clone()) } else { None });
-    match (final_answer(&sink.msg.parts), error) {
-        (Some(a), None) => Ok(a),
-        (_, Some(e)) => Err(with_sign_in_hint(e, def.name)),
-        (None, None) => Err(format!("{} finished without an answer.", def.name)),
+    task_result(&sink.msg.parts, def.name)
+}
+
+/// A sub-agent's answer, or its error. An answer that came after the last error wins
+/// (the agent recovered from it, for example by retrying).
+fn task_result(parts: &[Part], name: &str) -> Result<String, String> {
+    match parts.iter().rposition(|p| matches!(p, Part::Error { .. })) {
+        None => final_answer(parts).ok_or_else(|| format!("{name} finished without an answer.")),
+        Some(i) => final_answer(&parts[i + 1..]).ok_or_else(|| {
+            let Part::Error { text } = &parts[i] else { unreachable!() };
+            with_sign_in_hint(text.clone(), name)
+        }),
     }
 }
 
@@ -1218,8 +1446,11 @@ struct RunResult {
     /// Nothing useful came out; the turn should be reported as failed.
     fatal: bool,
     error_summary: Option<String>,
+    /// The cleaned stderr tail.
+    stderr: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     launch: &Launch,
     def: &AgentDef,
@@ -1228,6 +1459,7 @@ async fn execute(
     env: &[(String, String)],
     sink: &mut TurnSink,
     cancel: &tokio_util::sync::CancellationToken,
+    status: Option<StatusFn>,
 ) -> anyhow::Result<RunResult> {
     let mut cmd = proc::command_for(launch);
     cmd.args(&plan.args)
@@ -1254,14 +1486,18 @@ async fn execute(
     }
 
     let tail = Arc::new(Mutex::new(String::new()));
+    // Last time the agent printed anything (stdout or stderr), for the watchdog.
+    let last_output = Arc::new(Mutex::new(Instant::now()));
     let stderr_task = child.stderr.take().map(|mut err| {
         let tail = tail.clone();
+        let last_output = last_output.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
                 match err.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        *last_output.lock().unwrap() = Instant::now();
                         let mut t = tail.lock().unwrap();
                         t.push_str(&String::from_utf8_lossy(&buf[..n]));
                         if t.len() > STDERR_TAIL * 2 {
@@ -1283,7 +1519,11 @@ async fn execute(
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut parser = Parser::new(def.kind);
+    parser.status = status;
+    parser.set_status("thinking", "Thinking");
     let mut cancelled = false;
+    let mut timed_out = false;
+    let mut quiet_noted = false;
     let mut exited: Option<std::process::ExitStatus> = None;
     loop {
         tokio::select! {
@@ -1304,12 +1544,36 @@ async fn execute(
                     break;
                 }
                 Ok(_) => {
+                    *last_output.lock().unwrap() = Instant::now();
+                    quiet_noted = false;
                     let l = String::from_utf8_lossy(&buf).into_owned();
                     buf.clear();
                     parser.line(&l, sink);
                 }
                 Err(_) => break,
             },
+            // Watchdog: note a tool that has gone quiet; stop an agent silent for too long.
+            _ = tokio::time::sleep(WATCH_TICK), if exited.is_none() => {
+                let quiet = last_output.lock().unwrap().elapsed();
+                match watchdog(quiet, !parser.running.is_empty(), quiet_noted) {
+                    Watch::Stop => {
+                        timed_out = true;
+                        break;
+                    }
+                    Watch::Note => {
+                        quiet_noted = true;
+                        let mins = quiet.as_secs() / 60;
+                        let what = parser.running_names.last().cloned().unwrap_or_else(|| "A tool".into());
+                        parser.set_status("running_tools", &format!("{what}: no output for {mins} min"));
+                        reasoning_block(sink, &format!(
+                            "Note: {what} has printed nothing for {mins} minutes. It may be a long step or it may be stuck; press Stop to end it. \
+                             Labmoss stops the agent after {} minutes with no output at all.\n",
+                            SILENCE_LIMIT.as_secs() / 60
+                        ));
+                    }
+                    Watch::Wait => {}
+                }
+            }
             // The agent has exited but a background process it started (a training
             // run, a dev server) still holds the stdout pipe: drain what is buffered,
             // then finish the turn instead of waiting for that process.
@@ -1322,7 +1586,7 @@ async fn execute(
             }
         }
     }
-    if cancelled {
+    if cancelled || timed_out {
         if let Some(pid) = pid {
             let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
         }
@@ -1331,7 +1595,7 @@ async fn execute(
 
     let status = match exited {
         Some(s) => Some(s),
-        None => match tokio::time::timeout(Duration::from_secs(if cancelled { 5 } else { 30 }), child.wait()).await {
+        None => match tokio::time::timeout(Duration::from_secs(if cancelled || timed_out { 5 } else { 30 }), child.wait()).await {
             Ok(Ok(s)) => Some(s),
             _ => {
                 if let Some(pid) = pid {
@@ -1367,6 +1631,25 @@ async fn execute(
             failed: false,
             fatal: false,
             error_summary: None,
+            stderr: stderr_tail,
+        });
+    }
+    if timed_out {
+        let mins = SILENCE_LIMIT.as_secs() / 60;
+        parser.close_running_tools(sink, "error", &format!("Stopped: no output for {mins} minutes"));
+        let head = format!("{} printed nothing for {mins} minutes, so Labmoss stopped it.", def.name);
+        let detail = if stderr_tail.is_empty() { String::new() } else { format!("\n\nLast messages from {}:\n{stderr_tail}", def.name) };
+        sink.error(&format!(
+            "{head} The last step may be stuck (for example a command waiting for input or a login). Send a message to continue, or run the step yourself in a terminal.{detail}"
+        ));
+        return Ok(RunResult {
+            session: parser.session,
+            produced: parser.produced,
+            cancelled: false,
+            failed: true,
+            fatal: !parser.produced,
+            error_summary: Some(head),
+            stderr: stderr_tail,
         });
     }
 
@@ -1414,7 +1697,26 @@ async fn execute(
             text_block(sink, &format!("({} finished without a reply.)", def.name));
         }
     }
-    Ok(RunResult { session: parser.session, produced: parser.produced, cancelled: false, failed, fatal, error_summary: summary })
+    Ok(RunResult { session: parser.session, produced: parser.produced, cancelled: false, failed, fatal, error_summary: summary, stderr: stderr_tail })
+}
+
+#[derive(Debug, PartialEq)]
+enum Watch {
+    Wait,
+    /// A tool has been quiet long enough to tell the user (once per quiet stretch).
+    Note,
+    /// Silent past the limit: stop the agent.
+    Stop,
+}
+
+fn watchdog(quiet: Duration, tool_running: bool, noted: bool) -> Watch {
+    if quiet >= SILENCE_LIMIT {
+        Watch::Stop
+    } else if tool_running && !noted && quiet >= QUIET_NOTE_AFTER {
+        Watch::Note
+    } else {
+        Watch::Wait
+    }
 }
 
 /// Drop well-known harmless noise (extension bridges, update banners) from stderr.
@@ -1439,10 +1741,19 @@ fn failure_hint(def: &AgentDef, detail: &str) -> String {
     if d.contains("model") && (d.contains("not found") || d.contains("unknown") || d.contains("invalid") || d.contains("not supported")) {
         return " Check the model name in the chat or in Settings → Local agents.".into();
     }
-    if def.kind == Kind::Pi && d.contains("bash") {
-        return " Pi needs a bash shell on Windows; install Git for Windows.".into();
+    if def.kind == Kind::Pi && needs_git_bash(&d) {
+        return format!(" {GIT_BASH_HINT}");
     }
     String::new()
+}
+
+const GIT_BASH_HINT: &str =
+    "Pi needs a bash shell on Windows: install Git for Windows (https://git-scm.com/download/win), then restart Labmoss.";
+
+/// Pi's error when it finds no bash to run commands with (it ships none on Windows).
+fn needs_git_bash(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("no bash shell found") || t.contains("bash: not found") || t.contains("'bash' is not recognized")
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,9 +1837,20 @@ struct Parser {
     noise: VecDeque<String>,
     /// Tool ids started but not yet finished (closed on exit).
     running: Vec<String>,
+    /// Names of the running tools, in start order (for status lines).
+    running_names: Vec<String>,
     /// Claude: final result text, shown if no assistant text arrived.
     result_text: Option<String>,
     saw_text: bool,
+    /// Pi: an error it may still retry. Reported only if nothing good follows.
+    pending_error: Option<String>,
+    /// When live tool output was last sent.
+    last_partial: Option<Instant>,
+    /// Chat status updates (None for sub-agents, which have no chat status of their own).
+    status: Option<StatusFn>,
+    last_status: String,
+    /// The Git for Windows hint was shown.
+    git_hint: bool,
 }
 
 impl Parser {
@@ -1542,9 +1864,51 @@ impl Parser {
             last_error: None,
             noise: VecDeque::new(),
             running: vec![],
+            running_names: vec![],
             result_text: None,
             saw_text: false,
+            pending_error: None,
+            last_partial: None,
+            status: None,
+            last_status: String::new(),
+            git_hint: false,
         }
+    }
+
+    /// Set the chat status, skipping repeats.
+    fn set_status(&mut self, state: &str, message: &str) {
+        let key = format!("{state}\u{0}{message}");
+        if key == self.last_status {
+            return;
+        }
+        if let Some(f) = &self.status {
+            f(state, message);
+        }
+        self.last_status = key;
+    }
+
+    /// Pi: an error it may still retry. Held until a later answer, a retry result or the end.
+    fn hold_error(&mut self, msg: String) {
+        self.failed = true;
+        self.pending_error = Some(msg);
+    }
+
+    /// Pi: a retry worked, so the held error is dropped.
+    fn recovered(&mut self) {
+        if self.pending_error.take().is_some() && !self.reported_error {
+            self.failed = false;
+        }
+    }
+
+    /// Pi: retrying failed; the error to report.
+    fn retries_failed(&mut self, final_error: Option<&str>) -> String {
+        let held = self.pending_error.take();
+        final_error.map(String::from).or(held).unwrap_or_else(|| "Pi gave up after retrying.".into())
+    }
+
+    /// A note for the user that does not count as the agent's output.
+    fn note(&mut self, sink: &mut TurnSink, s: &str) {
+        reasoning_block(sink, &format!("{}\n", s.trim_end()));
     }
 
     fn line(&mut self, raw: &str, sink: &mut TurnSink) {
@@ -1574,7 +1938,15 @@ impl Parser {
         if !s.trim().is_empty() {
             self.produced = true;
             self.saw_text = true;
+            self.writing();
             text_block(sink, s);
+        }
+    }
+
+    /// Status while the agent writes its answer.
+    fn writing(&mut self) {
+        if self.running.is_empty() {
+            self.set_status("thinking", "Writing");
         }
     }
 
@@ -1589,14 +1961,42 @@ impl Parser {
         self.produced = true;
         if !self.running.iter().any(|r| r == id) {
             self.running.push(id.to_string());
+            self.running_names.push(name.to_string());
+            self.set_status("running_tools", &format!("Running {name}"));
         }
         sink.tool_start(id, name, input);
     }
 
+    /// Live output of a running tool, at most every PARTIAL_EVERY.
+    fn tool_partial(&mut self, sink: &mut TurnSink, id: &str, output: &str) {
+        if !self.running.iter().any(|r| r == id) || output.is_empty() {
+            return;
+        }
+        if self.last_partial.is_some_and(|t| t.elapsed() < PARTIAL_EVERY) {
+            return;
+        }
+        self.last_partial = Some(Instant::now());
+        sink.tool_update(id, "running", Some(output));
+    }
+
     fn tool_end(&mut self, sink: &mut TurnSink, id: &str, status: &str, output: Option<&str>) {
         self.produced = true;
-        self.running.retain(|r| r != id);
         sink.tool_update(id, status, output);
+        self.forget_running(id);
+    }
+
+    /// A tool finished: drop it from the running list and update the status.
+    fn forget_running(&mut self, id: &str) {
+        if let Some(i) = self.running.iter().position(|r| r == id) {
+            self.running.remove(i);
+            if i < self.running_names.len() {
+                self.running_names.remove(i);
+            }
+        }
+        match self.running_names.last().cloned() {
+            Some(name) => self.set_status("running_tools", &format!("Running {name}")),
+            None => self.set_status("thinking", "Thinking"),
+        }
     }
 
     fn error(&mut self, sink: &mut TurnSink, msg: &str) {
@@ -1607,12 +2007,17 @@ impl Parser {
     }
 
     fn close_running_tools(&mut self, sink: &mut TurnSink, status: &str, note: &str) {
+        self.running_names.clear();
         for id in std::mem::take(&mut self.running) {
             sink.tool_update(&id, status, if note.is_empty() { None } else { Some(note) });
         }
     }
 
     fn finish(&mut self, sink: &mut TurnSink) {
+        // An error Pi was still retrying when it stopped is real after all.
+        if let Some(e) = self.pending_error.take() {
+            self.error(sink, &e);
+        }
         if !self.saw_text {
             if let Some(t) = self.result_text.take() {
                 self.text(sink, &t);
@@ -1791,7 +2196,7 @@ impl Parser {
                 self.tool_start(sink, &id, "todo", "{}");
                 sink.tool_update(&id, if done { "done" } else { "running" }, Some(&list));
                 if done {
-                    self.running.retain(|r| r != &id);
+                    self.forget_running(&id);
                 }
             }
             "error" if done => {
@@ -1825,6 +2230,7 @@ impl Parser {
                     "text_delta" if !delta.is_empty() => {
                         self.produced = true;
                         self.saw_text = true;
+                        self.writing();
                         sink.text_delta(delta);
                     }
                     "thinking_delta" if !delta.is_empty() => {
@@ -1844,11 +2250,20 @@ impl Parser {
                 let name = str_of(v, "toolName").unwrap_or("tool").to_string();
                 self.tool_start(sink, &id, &name, &json_input(v.get("args")));
             }
+            "tool_execution_update" => {
+                let id = str_of(v, "toolCallId").unwrap_or("tool").to_string();
+                let out = v.get("partialResult").map(content_text).unwrap_or_default();
+                self.tool_partial(sink, &id, &out);
+            }
             "tool_execution_end" => {
                 let id = str_of(v, "toolCallId").unwrap_or("tool").to_string();
                 let err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
                 let out = v.get("result").map(content_text).unwrap_or_default();
                 self.tool_end(sink, &id, if err { "error" } else { "done" }, Some(&out));
+                if err && !self.git_hint && needs_git_bash(&out) {
+                    self.git_hint = true;
+                    self.note(sink, &format!("Note: {GIT_BASH_HINT}"));
+                }
             }
             "message_end" => {
                 let Some(m) = v.get("message") else { return };
@@ -1861,11 +2276,43 @@ impl Parser {
                             .map(String::from)
                             .or_else(|| self.last_error.clone())
                             .unwrap_or_else(|| "Pi reported an error.".into());
-                        self.error(sink, &msg);
+                        self.hold_error(msg);
                     }
-                    Some("length") => self.reasoning(sink, "Note: the response hit the model's output limit."),
-                    _ => {}
+                    Some("aborted") => {}
+                    other => {
+                        // A good answer after an error: Pi recovered.
+                        self.recovered();
+                        if other == Some("length") {
+                            self.reasoning(sink, "Note: the response hit the model's output limit.");
+                        }
+                    }
                 }
+            }
+            "auto_retry_start" => {
+                let attempt = v.get("attempt").and_then(|x| x.as_u64()).unwrap_or(1);
+                let max = v.get("maxAttempts").and_then(|x| x.as_u64()).unwrap_or(attempt);
+                let secs = v.get("delayMs").and_then(|x| x.as_u64()).unwrap_or(0).div_ceil(1000);
+                let why = str_of(v, "errorMessage").unwrap_or("an error");
+                self.set_status("thinking", &format!("Retrying ({attempt}/{max})"));
+                self.note(sink, &format!("Retrying in {secs} s (attempt {attempt} of {max}) after: {}", why.lines().next().unwrap_or(why)));
+            }
+            "auto_retry_end" => {
+                if v.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    self.recovered();
+                } else {
+                    let e = self.retries_failed(str_of(v, "finalError"));
+                    self.error(sink, &e);
+                }
+            }
+            "compaction_start" => {
+                self.set_status("thinking", "Compacting context");
+                self.note(sink, "Pi is compacting the conversation to fit the model's context…");
+            }
+            "compaction_end" => {
+                if let Some(e) = str_of(v, "errorMessage") {
+                    self.note(sink, &format!("Warning: {e}"));
+                }
+                self.set_status("thinking", "Thinking");
             }
             _ => {}
         }
@@ -1963,5 +2410,188 @@ mod tests {
         assert_eq!(norm_perm("bypassPermissions"), None);
         assert_eq!(norm_perm("yolo"), Some("full"));
         assert_eq!(norm_perm("weird"), None);
+    }
+
+    fn project(run: &str) -> Project {
+        serde_json::from_value(json!({
+            "id": "p", "name": "P", "path": "C:\\proj", "runCommand": run, "defaultBackend": "local", "createdAt": 0
+        }))
+        .unwrap()
+    }
+
+    fn plan_for(id: &str, perm: &'static str, effort: Option<&str>, extra: &[&str], once: Option<Once>, model: Option<&str>) -> Plan {
+        let p = project("python train.py");
+        let i = Inputs {
+            def: agent_def(id).unwrap(),
+            project: &p,
+            playbook: "PB",
+            model: model.map(String::from),
+            perm,
+            session: None,
+            text: "hello".into(),
+            extra: extra.iter().map(|s| s.to_string()).collect(),
+            provider: None,
+            once,
+            effort,
+        };
+        build_plan(&i).unwrap()
+    }
+
+    fn flag<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).map(String::as_str)
+    }
+
+    #[test]
+    fn pi_tools_follow_the_mode() {
+        assert_eq!(flag(&plan_for("pi", "plan", None, &[], None, None).args, "--tools"), Some("read,grep,find,ls"));
+        assert_eq!(flag(&plan_for("pi", "ask", None, &[], None, None).args, "--tools"), Some("read,grep,find,ls,edit,write"));
+        assert_eq!(flag(&plan_for("pi", "auto", None, &[], None, None).args, "--tools"), Some("read,grep,find,ls,edit,write"));
+        assert_eq!(flag(&plan_for("pi", "full", None, &[], None, None).args, "--tools"), None);
+        // The user's own --tools wins.
+        let a = plan_for("pi", "ask", None, &["--tools", "read"], None, None).args;
+        assert_eq!(a.iter().filter(|x| *x == "--tools").count(), 1);
+        assert_eq!(flag(&a, "--tools"), Some("read"));
+        // Sub-agents: Run keeps the edit tools.
+        let run = Once { access: Access::Run, web: false };
+        assert_eq!(flag(&plan_for("pi", "auto", None, &[], Some(run), None).args, "--tools"), Some("read,grep,find,ls,bash,edit,write"));
+        let read = Once { access: Access::Read, web: false };
+        assert_eq!(flag(&plan_for("pi", "plan", None, &[], Some(read), None).args, "--tools"), Some("read,grep,find,ls"));
+    }
+
+    #[test]
+    fn pi_thinking_from_effort() {
+        assert_eq!(flag(&plan_for("pi", "ask", Some("low"), &[], None, None).args, "--thinking"), Some("low"));
+        assert_eq!(flag(&plan_for("pi", "ask", Some("ultra"), &[], None, None).args, "--thinking"), Some("max"));
+        assert_eq!(flag(&plan_for("pi", "ask", None, &[], None, None).args, "--thinking"), None);
+        let a = plan_for("pi", "ask", Some("high"), &["--thinking", "off"], None, None).args;
+        assert_eq!(flag(&a, "--thinking"), Some("off"));
+        assert_eq!(flag(&plan_for("pi", "ask", Some("high"), &[], None, Some("openai/gpt-5:low")).args, "--thinking"), None);
+        assert!(!model_has_thinking(Some("ollama/llama3:8b")));
+    }
+
+    #[test]
+    fn pi_long_prompt_goes_to_stdin() {
+        let p = project("");
+        let mut i = Inputs {
+            def: agent_def("pi").unwrap(),
+            project: &p,
+            playbook: "PB",
+            model: None,
+            perm: "ask",
+            session: None,
+            text: "-x".repeat(MAX_CMDLINE),
+            extra: vec![],
+            provider: None,
+            once: None,
+            effort: None,
+        };
+        let plan = build_plan(&i).unwrap();
+        assert_eq!(plan.stdin.as_deref().map(str::len), Some(MAX_CMDLINE * 2));
+        assert!(!plan.args.iter().any(|a| a.contains("-x-x")));
+        i.text = "-short".into();
+        let plan = build_plan(&i).unwrap();
+        assert!(plan.stdin.is_none());
+        assert_eq!(plan.args.last().map(String::as_str), Some(" -short"));
+    }
+
+    #[test]
+    fn codex_modes_and_effort() {
+        let ask = plan_for("codex", "ask", Some("ultra"), &[], None, None).args;
+        assert!(ask.contains(&"approval_policy=\"on-request\"".to_string()));
+        assert!(ask.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
+        assert_eq!(flag(&ask, "-s"), Some("workspace-write"));
+        let auto = plan_for("codex", "auto", Some("low"), &[], None, None).args;
+        assert!(auto.contains(&"approval_policy=\"never\"".to_string()));
+        assert!(auto.contains(&"model_reasoning_effort=\"low\"".to_string()));
+        let full = plan_for("codex", "full", None, &["-c", "model_reasoning_effort=\"high\""], None, None).args;
+        assert!(!full.iter().any(|a| a.starts_with("approval_policy")));
+        assert_eq!(full.iter().filter(|a| a.contains("model_reasoning_effort")).count(), 1);
+    }
+
+    #[test]
+    fn claude_effort_flag() {
+        assert_eq!(flag(&plan_for("claude", "ask", Some("ultra"), &[], None, None).args, "--effort"), Some("max"));
+        assert_eq!(flag(&plan_for("claude", "ask", Some("xhigh"), &[], None, None).args, "--effort"), Some("xhigh"));
+        assert_eq!(flag(&plan_for("claude", "ask", Some("high"), &["--effort=low"], None, None).args, "--effort"), None);
+    }
+
+    #[test]
+    fn opencode_chat_permissions() {
+        let cfg = |perm: &'static str| -> Value {
+            let plan = plan_for("opencode", perm, None, &[], None, None);
+            plan.env.iter().find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT").map(|(_, v)| serde_json::from_str(v).unwrap()).unwrap_or(Value::Null)
+        };
+        assert_eq!(cfg("ask")["permission"]["bash"], "deny");
+        assert_eq!(cfg("ask")["permission"]["edit"], "allow");
+        let auto = cfg("auto");
+        assert_eq!(auto["permission"]["bash"]["*"], "deny");
+        assert_eq!(auto["permission"]["bash"]["python train.py*"], "allow");
+        assert_eq!(cfg("plan")["permission"]["edit"], "deny");
+        assert_eq!(cfg("full"), Value::Null);
+        assert!(opencode_permission("auto", "python a.py && rm x").unwrap()["permission"].is_null());
+        assert_eq!(opencode_permission("auto", "python a.py && rm x").unwrap()["bash"].as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn pi_session_lookup() {
+        assert_eq!(pi_session_folder(r"D:\CodeBackground\HRM"), "--D--CodeBackground-HRM--");
+        assert_eq!(pi_session_folder(r"D:\CodeBackground\HRM\"), "--D--CodeBackground-HRM--");
+        let root = std::env::temp_dir().join(format!("lf-pi-test-{}", uuid::Uuid::new_v4()));
+        let env = vec![("PI_CODING_AGENT_DIR".to_string(), root.to_string_lossy().into_owned())];
+        let cwd = r"D:\Some\Proj";
+        assert_eq!(pi_session_found(cwd, "abc", &env, &[]), Some(false));
+        let dir = root.join("sessions").join(pi_session_folder(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2026-01-01T00-00-00-000Z_abc.jsonl"), "{}").unwrap();
+        assert_eq!(pi_session_found(cwd, "abc", &env, &[]), Some(true));
+        assert_eq!(pi_session_found(cwd, "abd", &env, &[]), Some(false));
+        assert_eq!(pi_session_found(cwd, "abd", &env, &["--session-dir".into(), "x".into()]), None);
+        std::fs::write(root.join("settings.json"), r#"{"sessionDir":"E:\\s"}"#).unwrap();
+        assert_eq!(pi_session_found(cwd, "abd", &env, &[]), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watchdog_notes_then_stops() {
+        let m = |s: u64| Duration::from_secs(s * 60);
+        assert_eq!(watchdog(m(1), true, false), Watch::Wait);
+        assert_eq!(watchdog(m(6), true, false), Watch::Note);
+        assert_eq!(watchdog(m(6), true, true), Watch::Wait);
+        assert_eq!(watchdog(m(6), false, false), Watch::Wait);
+        assert_eq!(watchdog(m(31), false, true), Watch::Stop);
+    }
+
+    #[test]
+    fn pi_retried_errors_are_held() {
+        let mut p = Parser::new(Kind::Pi);
+        p.hold_error("overloaded".into());
+        assert!(p.failed);
+        p.recovered();
+        assert!(!p.failed && p.pending_error.is_none());
+        p.hold_error("overloaded".into());
+        assert_eq!(p.retries_failed(None), "overloaded");
+        p.hold_error("overloaded".into());
+        assert_eq!(p.retries_failed(Some("rate limit")), "rate limit");
+        assert!(p.pending_error.is_none());
+    }
+
+    #[test]
+    fn task_answer_after_error_wins() {
+        let err = Part::Error { text: "boom".into() };
+        let txt = |t: &str| Part::Text { text: t.into() };
+        assert_eq!(task_result(&[err.clone(), txt("done")], "Pi"), Ok("done".into()));
+        assert_eq!(task_result(&[txt("early"), err.clone()], "Pi"), Err("boom".into()));
+        assert!(task_result(&[], "Pi").unwrap_err().contains("without an answer"));
+    }
+
+    #[test]
+    fn git_bash_hint() {
+        assert!(needs_git_bash("Error: No bash shell found. Options:\n..."));
+        assert!(!needs_git_bash("bash exited with code 1"));
+        let pi = agent_def("pi").unwrap();
+        assert!(failure_hint(pi, "No bash shell found").contains("Git for Windows"));
+        assert!(pi_hint("ask", &[]).contains("no shell"));
+        assert!(pi_hint("full", &[]).contains("timeout"));
+        assert!(pi_hint("ask", &["--tools".into(), "bash".into()]).is_empty());
     }
 }

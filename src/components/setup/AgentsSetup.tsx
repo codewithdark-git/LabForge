@@ -15,8 +15,8 @@ const MASK = "••••••";
 const ROUTABLE: ExternalAgentId[] = ["opencode", "codex", "pi"];
 
 const PERMISSION_MODES = [
-  { id: "ask", label: "Manual", hint: "File edits go ahead; other actions ask first." },
-  { id: "auto", label: "Auto", hint: "Runs in the agent's sandbox or allowlist without asking." },
+  { id: "ask", label: "Manual", hint: "File edits go ahead; other actions ask first, or are blocked where the agent cannot ask (Pi gets no shell)." },
+  { id: "auto", label: "Auto", hint: "Runs in the agent's sandbox or allowlist without asking (Pi: file edits, no shell)." },
   { id: "full", label: "Full access", hint: "No sandbox and no approvals. Only for projects you trust." },
   { id: "plan", label: "Plan", hint: "Read-only: the agent looks and proposes, and changes nothing." },
 ] as const;

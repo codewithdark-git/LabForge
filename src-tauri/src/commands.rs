@@ -150,6 +150,34 @@ pub fn list_chats(state: State<'_, SharedState>, project_id: String) -> CmdResul
     db::list_chats(&state, &project_id).map_err(err)
 }
 
+/// The permission mode a saved chat gets.
+/// A local agent's mode is set in Settings → Local agents, so a chat created on one or switched to
+/// one takes that mode, never the project default or the previous agent's mode. A chat switched
+/// from a local agent back to a built-in one starts from the project default, so a local agent's
+/// Full access never turns into YOLO. `existing` is the saved chat's (agent, mode).
+fn chat_permission(
+    requested: Option<String>,
+    existing: Option<(&str, &str)>,
+    agent: &str,
+    project_default: impl FnOnce() -> Option<String>,
+    agent_configured: impl FnOnce() -> String,
+) -> String {
+    use crate::agents::is_builtin;
+    let fallback = |d: Option<String>| d.unwrap_or_else(|| "ask".into());
+    match existing {
+        _ if !is_builtin(agent) && existing.map(|(a, _)| a != agent).unwrap_or(true) => agent_configured(),
+        None => requested.or_else(project_default).unwrap_or_else(|| "ask".into()),
+        Some((old_agent, old_mode)) if old_agent == agent || is_builtin(old_agent) => {
+            requested.unwrap_or_else(|| old_mode.to_string())
+        }
+        // Local agent → built-in: the old mode echoed back by the UI does not count.
+        Some((_, old_mode)) => match requested.filter(|m| m != old_mode) {
+            Some(m) => m,
+            None => fallback(project_default()),
+        },
+    }
+}
+
 #[tauri::command]
 pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<Chat> {
     let existing = input.id.as_deref().and_then(|id| db::get_chat(&state, id).ok());
@@ -163,11 +191,16 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
     };
     let provider_id = input.provider_id.or_else(|| proj_settings.default_provider_id.clone());
     let model = input.model.or_else(|| proj_settings.default_model.clone());
-    let permission_mode = input
-        .permission_mode
-        .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
-        .or_else(|| proj_settings.default_permission.clone())
-        .unwrap_or_else(|| "ask".into());
+    let permission_mode = chat_permission(
+        input.permission_mode,
+        existing.as_ref().map(|c| (c.agent.as_str(), c.permission_mode.as_str())),
+        &input.agent,
+        || match &existing {
+            None => proj_settings.default_permission.clone(),
+            Some(_) => db::get_project(&state, &input.project_id).ok().and_then(|p| p.settings.default_permission),
+        },
+        || crate::agents::external::configured_permission(&state, &input.agent),
+    );
     let builtin = crate::agents::is_builtin(&input.agent);
     let legacy_ar = builtin && is_legacy_autoresearch(&permission_mode);
     let permission_mode = if builtin { normalize_permission(&permission_mode) } else { permission_mode };
@@ -204,6 +237,42 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
     };
     db::upsert_chat(&state, &c).map_err(err)?;
     Ok(c)
+}
+
+#[cfg(test)]
+mod chat_permission_tests {
+    use super::chat_permission;
+
+    fn perm(requested: Option<&str>, existing: Option<(&str, &str)>, agent: &str) -> String {
+        chat_permission(requested.map(String::from), existing, agent, || Some("yolo".into()), || "plan".into())
+    }
+
+    #[test]
+    fn local_agents_take_their_configured_mode() {
+        // New chat on a local agent: neither the request nor the project default (yolo).
+        assert_eq!(perm(Some("ask"), None, "pi"), "plan");
+        assert_eq!(perm(None, None, "codex"), "plan");
+        // Switched from the built-in agent or from another local agent.
+        assert_eq!(perm(Some("yolo"), Some(("builtin", "yolo")), "pi"), "plan");
+        assert_eq!(perm(None, Some(("claude", "full")), "pi"), "plan");
+        // Same agent: the chat keeps its mode.
+        assert_eq!(perm(None, Some(("pi", "auto")), "pi"), "auto");
+    }
+
+    #[test]
+    fn builtin_chats() {
+        assert_eq!(perm(None, None, "builtin"), "yolo");
+        assert_eq!(perm(Some("plan"), None, "builtin"), "plan");
+        assert_eq!(perm(None, Some(("builtin", "auto")), "builtin"), "auto");
+        assert_eq!(perm(None, Some(("mlintern", "auto")), "builtin"), "auto");
+        // Back from a local agent: its Full access is not carried over.
+        assert_eq!(perm(Some("full"), Some(("pi", "full")), "builtin"), "yolo");
+        assert_eq!(
+            chat_permission(None, Some(("pi", "full")), "builtin", || None, || "plan".into()),
+            "ask"
+        );
+        assert_eq!(perm(Some("plan"), Some(("pi", "full")), "builtin"), "plan");
+    }
 }
 
 #[tauri::command]
