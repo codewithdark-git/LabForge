@@ -121,6 +121,8 @@ export default function Composer({
   const [saving, setSaving] = useState(false);
   const approvalPending = pending.length > 0;
   const builtin = isBuiltinAgent(chat.agent);
+  // Local agents with a real effort setting (Claude Code --effort, Codex reasoning effort, Pi --thinking).
+  const effortAgent = builtin || chat.agent === "claude" || chat.agent === "codex" || chat.agent === "pi";
   const planMode = builtin && normalizePermission(chat.permissionMode) === "plan";
   const autoresearch = builtin && !planMode && (!!chat.autoresearch || chat.permissionMode === "autoresearch");
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -400,7 +402,7 @@ export default function Composer({
                 </span>
               </Tooltip>
             )}
-            {builtin && (
+            {effortAgent && (
               <EffortPicker
                 chatId={chat.id}
                 value={chat.effort}
@@ -408,6 +410,7 @@ export default function Composer({
                 autoresearch={autoresearch}
                 onAutoresearch={(on) => save({ autoresearch: on, ...(chat.permissionMode === "autoresearch" ? { permissionMode: "auto" } : {}) })}
                 planMode={planMode}
+                hideAutoresearch={!builtin}
               />
             )}
             <PermissionPicker

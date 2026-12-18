@@ -19,7 +19,9 @@ const BULK_DIRS: &[&str] = &[
 const TREE_DEPTH: usize = 3;
 const DIR_SHOWN: usize = 14;
 const TREE_LINES: usize = 120;
-const COUNT_CAP: usize = 20_000;
+const COUNT_CAP: usize = 2_000;
+/// The whole map is built within this time; past it, the tree is shortened.
+const WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 const README_CHARS: usize = 1500;
 const CONFIG_CHARS: usize = 600;
 const PDF_LIMIT: usize = 6;
@@ -51,6 +53,7 @@ struct Walk {
     dirs: usize,
     truncated: bool,
     pdfs: Vec<String>,
+    until: std::time::Instant,
 }
 
 fn sorted_children(dir: &Path) -> Vec<(String, bool, u64)> {
@@ -73,10 +76,13 @@ fn sorted_children(dir: &Path) -> Vec<(String, bool, u64)> {
 }
 
 /// Files under `dir` (recursively), stopping at COUNT_CAP.
-fn count_files(dir: &Path) -> (usize, u64, bool) {
+fn count_files(dir: &Path, until: std::time::Instant) -> (usize, u64, bool) {
     let mut n = 0;
     let mut bytes = 0;
     for e in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if std::time::Instant::now() > until {
+            return (n, bytes, true);
+        }
         if e.file_type().is_file() {
             n += 1;
             bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -100,6 +106,10 @@ fn size(b: u64) -> String {
 }
 
 fn walk(root: &Path, rel: &str, depth: usize, w: &mut Walk) {
+    if std::time::Instant::now() > w.until {
+        w.truncated = true;
+        return;
+    }
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
     let kids = sorted_children(&dir);
     let indent = "  ".repeat(depth);
@@ -143,7 +153,7 @@ fn walk(root: &Path, rel: &str, depth: usize, w: &mut Walk) {
         if *is_dir {
             let bulk = BULK_DIRS.contains(&name.to_lowercase().as_str());
             if bulk || depth + 1 >= TREE_DEPTH {
-                let (n, bytes, capped) = count_files(&dir.join(name));
+                let (n, bytes, capped) = count_files(&dir.join(name), w.until);
                 w.files += n;
                 w.truncated |= capped;
                 let plus = if capped { "+" } else { "" };
@@ -178,7 +188,7 @@ fn read_head(path: &Path, max_chars: usize) -> Option<String> {
 
 /// Build the map. `pdf_text` adds the first lines of each PDF (slower on first sight of a big file).
 pub fn build(root: &Path, pdf_text: bool) -> ContextMap {
-    let mut w = Walk { lines: Vec::new(), files: 0, dirs: 0, truncated: false, pdfs: Vec::new() };
+    let mut w = Walk { lines: Vec::new(), files: 0, dirs: 0, truncated: false, pdfs: Vec::new(), until: std::time::Instant::now() + WALK_BUDGET };
     walk(root, "", 0, &mut w);
 
     let mut text = String::from("\n## Project map\nBuilt from the project folder at the start of this turn. Use it to orient; read a file before relying on its contents.\n");
@@ -235,9 +245,38 @@ pub fn build(root: &Path, pdf_text: bool) -> ContextMap {
     ContextMap { text, files: w.files, dirs: w.dirs, readme, configs, pdfs: w.pdfs, truncated: w.truncated }
 }
 
-/// Built off the async runtime (it walks the folder and may parse PDFs).
+/// Maps built in the last minute, by folder: an agent turn every few seconds does not walk a big
+/// project again each time.
+static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (std::time::Instant, ContextMap)>>> =
+    std::sync::LazyLock::new(Default::default);
+const CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// A folder that does not answer in this time gets no map (the drive may be stalled).
+const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Built off the async runtime (it walks the folder and may parse PDFs), reused for a minute,
+/// and never waited for longer than BUILD_TIMEOUT.
 pub async fn build_async(root: std::path::PathBuf) -> ContextMap {
-    tokio::task::spawn_blocking(move || build(&root, true)).await.unwrap_or_default()
+    if let Some((at, m)) = CACHE.lock().unwrap().get(&root) {
+        if at.elapsed() < CACHE_FOR {
+            return m.clone();
+        }
+    }
+    let r = root.clone();
+    match tokio::time::timeout(BUILD_TIMEOUT, tokio::task::spawn_blocking(move || build(&r, true))).await {
+        Ok(Ok(m)) => {
+            CACHE.lock().unwrap().insert(root, (std::time::Instant::now(), m.clone()));
+            m
+        }
+        Ok(Err(_)) => ContextMap::default(),
+        Err(_) => ContextMap {
+            text: format!(
+                "\n## Project map\nNot available: reading the project folder took over {} s, so the drive that holds it may be slow or stalled. Commands that read files there may hang too; tell the user if they do.\n",
+                BUILD_TIMEOUT.as_secs()
+            ),
+            truncated: true,
+            ..Default::default()
+        },
+    }
 }
 
 #[tauri::command]

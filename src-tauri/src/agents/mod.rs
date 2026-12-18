@@ -6,7 +6,8 @@ pub mod research;
 pub mod skills;
 pub mod sub;
 
-/// Agents that run inside Labmoss (OpenAI-compatible providers): the research agent and ML Intern.
+/// Agents that run inside Labmoss (OpenAI-compatible providers). Since v0.6 both ids are one unified
+/// agent, shown as "Labmoss"; "mlintern" stays for older chats and always gets the ML workflow.
 pub fn is_builtin(agent: &str) -> bool {
     matches!(agent, "builtin" | "mlintern")
 }

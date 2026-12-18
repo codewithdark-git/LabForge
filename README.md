@@ -71,7 +71,7 @@
 - The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
 
 ### Hugging Face
-- Connect a token to search Hub models, datasets and papers, and push each run (code snapshot, run card, metrics, log, checkpoints) to a repo, by hand or automatically when a run succeeds.
+- Connect a token to search Hub models, datasets and papers, and push each run (run card, metrics, log, checkpoints; never your code) to a repo, by hand or automatically when a run succeeds.
 
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.

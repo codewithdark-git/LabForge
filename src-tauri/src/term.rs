@@ -14,7 +14,9 @@ use crate::state::SharedState;
 
 struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Keystrokes go to a writer thread, in order: a pipe write that blocks never holds the
+    /// sessions lock or the UI thread.
+    input: std::sync::mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -52,9 +54,18 @@ pub async fn term_open(app: AppHandle, state: State<'_, SharedState>, project_id
     crate::proc::tie_to_app(child.process_id());
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| format!("{e:#}"))?;
-    let writer = pair.master.take_writer().map_err(|e| format!("{e:#}"))?;
+    let mut writer = pair.master.take_writer().map_err(|e| format!("{e:#}"))?;
+    let (input, keys) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Ends when the session is removed (its sender dropped) or the pipe breaks.
+    std::thread::spawn(move || {
+        for data in keys {
+            if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                break;
+            }
+        }
+    });
     let id = format!("term_{}", uuid::Uuid::new_v4().simple());
-    SESSIONS.lock().unwrap().insert(id.clone(), Session { master: pair.master, writer, child });
+    SESSIONS.lock().unwrap().insert(id.clone(), Session { master: pair.master, input, child });
 
     let tid = id.clone();
     std::thread::spawn(move || {
@@ -84,9 +95,8 @@ pub async fn term_open(app: AppHandle, state: State<'_, SharedState>, project_id
 
 #[tauri::command]
 pub fn term_write(id: String, data: String) -> CmdResult<()> {
-    let mut map = SESSIONS.lock().unwrap();
-    let s = map.get_mut(&id).ok_or("This terminal has closed.")?;
-    s.writer.write_all(data.as_bytes()).and_then(|_| s.writer.flush()).map_err(|e| e.to_string())
+    let input = SESSIONS.lock().unwrap().get(&id).map(|s| s.input.clone()).ok_or("This terminal has closed.")?;
+    input.send(data.into_bytes()).map_err(|_| "This terminal has closed.".to_string())
 }
 
 #[tauri::command]

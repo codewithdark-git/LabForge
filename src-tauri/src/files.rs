@@ -123,19 +123,34 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// How long one search may walk, and how many entries it may look at; a big project gives partial hits.
+const FIND_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
+const FIND_ENTRIES: usize = 20_000;
+/// Bumped by each new search; an older one sees the change and stops.
+static FIND_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Files whose relative path contains every word of `query` (case-insensitive), ignored folders skipped.
 pub fn find(root: &Path, query: &str, limit: usize) -> Vec<Entry> {
+    find_within(root, query, limit, FIND_ENTRIES, FIND_TIME, &|| false)
+}
+
+/// `find` with a walk budget. Stops early when `stale` says a newer search has started.
+fn find_within(root: &Path, query: &str, limit: usize, max_entries: usize, max_time: std::time::Duration, stale: &dyn Fn() -> bool) -> Vec<Entry> {
     let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase().replace('\\', "/")).collect();
     if words.is_empty() {
         return Vec::new();
     }
+    let started = std::time::Instant::now();
     let walker = walkdir::WalkDir::new(root)
         .min_depth(1)
         .max_depth(12)
         .into_iter()
         .filter_entry(|e| !(e.file_type().is_dir() && IGNORED_DIRS.contains(&e.file_name().to_string_lossy().as_ref())));
     let mut out = Vec::new();
-    for e in walker.filter_map(|e| e.ok()) {
+    for (seen, e) in walker.filter_map(|e| e.ok()).enumerate() {
+        if seen >= max_entries || (seen % 256 == 0 && (started.elapsed() > max_time || stale())) {
+            break;
+        }
         let rel = rel_of(root, e.path());
         let low = rel.to_lowercase();
         if !words.iter().all(|w| low.contains(w.as_str())) {
@@ -285,7 +300,10 @@ pub async fn list_dir(state: State<'_, SharedState>, project_id: String, path: O
 #[tauri::command]
 pub async fn find_files(state: State<'_, SharedState>, project_id: String, query: String) -> CmdResult<Vec<Entry>> {
     let root = project_root(state.inner(), &project_id).map_err(|e| format!("{e:#}"))?;
-    blocking(move || Ok(find(&root, &query, 200))).await
+    use std::sync::atomic::Ordering;
+    let gen = FIND_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let stale = move || FIND_GENERATION.load(Ordering::SeqCst) != gen;
+    blocking(move || Ok(find_within(&root, &query, 200, FIND_ENTRIES, FIND_TIME, &stale))).await
 }
 
 #[tauri::command]
@@ -364,6 +382,20 @@ mod tests {
         let hits = find(&root, "src A.PY", 10);
         assert_eq!(hits.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["src/a.py"]);
         assert!(find(&root, "  ", 10).is_empty());
+    }
+
+    #[test]
+    fn find_stops_at_its_budget() {
+        let root = tmp();
+        for i in 0..600 {
+            std::fs::write(root.join(format!("f{i}.txt")), "").unwrap();
+        }
+        let all = find_within(&root, "f", 10_000, FIND_ENTRIES, FIND_TIME, &|| false);
+        assert!(all.len() >= 600);
+        let few = find_within(&root, "f", 10_000, 50, FIND_TIME, &|| false);
+        assert!(few.len() <= 50, "{}", few.len());
+        // A newer search makes this one stop at its first check.
+        assert!(find_within(&root, "f", 10_000, FIND_ENTRIES, FIND_TIME, &|| true).is_empty());
     }
 
     #[test]

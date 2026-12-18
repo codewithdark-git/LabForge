@@ -448,7 +448,7 @@ function HubSection({ form, set, projectName, leave }: { form: Form; set: SetFor
       <SettingRow
         label="Repository"
         htmlFor="lf-hf-repo"
-        description={<>Code snapshot, run card, metrics, log and checkpoints go to <code className="font-mono">runs/&lt;run id&gt;/</code>. Empty uses <code className="font-mono">{fallback}</code>.</>}
+        description={<>The run card, metrics, log and checkpoints (never the code) go to <code className="font-mono">runs/&lt;run id&gt;/</code>. Empty uses <code className="font-mono">{fallback}</code>.</>}
         below={
           <Input id="lf-hf-repo" value={form.hfRepo} onChange={(e) => set({ hfRepo: e.target.value })} placeholder={fallback} spellCheck={false} className="font-mono text-xs" />
         }

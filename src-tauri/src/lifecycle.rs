@@ -189,8 +189,17 @@ fn paused_chats(st: &AppState) -> Vec<(String, String)> {
 }
 
 /// Whether the chat's latest turn was interrupted or held back (the next one resumes it).
+/// Reads only this chat's latest turn (indexed by turn_log_chat).
 pub fn is_paused(st: &AppState, chat_id: &str) -> bool {
-    paused_chats(st).iter().any(|(id, _)| id == chat_id)
+    let db = st.db.lock().unwrap();
+    let status: Option<String> = db
+        .query_row(
+            "SELECT status FROM turn_log WHERE chat_id=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [chat_id],
+            |r| r.get(0),
+        )
+        .ok();
+    matches!(status.as_deref(), Some("interrupted" | "paused"))
 }
 
 #[cfg(test)]

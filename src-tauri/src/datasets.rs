@@ -35,6 +35,8 @@ const MARKER: &str = ".labforge.json";
 const KAGGLE_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 const NO_ANSWER: &str = "Kaggle did not answer in time";
 const STALL: Duration = Duration::from_secs(60);
+/// How long a URL download waits for the server's first answer (connect and headers).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTEMPTS: u32 = 5;
 
 // ---------- references ----------
@@ -881,7 +883,11 @@ async fn url_get(r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn
     let mut hops = 0;
     let (client, head) = loop {
         let client = crate::agents::builtin::public_client(&url, local).await.map_err(|e| anyhow!(e))?;
-        let res = client.get(url.clone()).send().await.with_context(|| format!("could not reach {url}"))?;
+        // The probe waits for the headers only so long; the body has its own stall guard in fetch.
+        let res = tokio::time::timeout(PROBE_TIMEOUT, client.get(url.clone()).send())
+            .await
+            .map_err(|_| anyhow!("{url} did not answer within {} s", PROBE_TIMEOUT.as_secs()))?
+            .with_context(|| format!("could not reach {url}"))?;
         if res.status().is_redirection() {
             let loc = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("bad redirect from {url}"))?;
             hops += 1;
@@ -1176,11 +1182,17 @@ async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions
         }
         let job = kaggle_cli(st, &args, KAGGLE_TIMEOUT);
         tokio::pin!(job);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // Progress walks the folder, so it runs off the runtime and only every few seconds.
+        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 r = &mut job => { r?; break; }
-                _ = tick.tick() => progress(meter.line(local_files(dir).iter().map(|f| f.1).sum())),
+                _ = tick.tick() => {
+                    let d = dir.to_path_buf();
+                    let got = tokio::task::spawn_blocking(move || local_files(&d).iter().map(|f| f.1).sum()).await.unwrap_or(0);
+                    progress(meter.line(got));
+                }
             }
         }
     }
@@ -1194,7 +1206,8 @@ async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions
             unzip_here(&z, dir, o.allow_large).await?;
         }
     }
-    let files = local_files(dir);
+    let d = dir.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || local_files(&d)).await.unwrap_or_default();
     if files.is_empty() {
         bail!("Kaggle sent no files for {}", r.key());
     }

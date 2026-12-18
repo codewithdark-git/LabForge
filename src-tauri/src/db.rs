@@ -20,6 +20,7 @@ pub fn new_id(prefix: &str) -> String {
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS providers(
@@ -52,6 +53,7 @@ CREATE INDEX IF NOT EXISTS notices_pending ON notices(chat_id, delivered_turn_id
 CREATE TABLE IF NOT EXISTS turn_log(
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
   started_at INTEGER, ended_at INTEGER, error TEXT);
+CREATE INDEX IF NOT EXISTS turn_log_chat ON turn_log(chat_id, started_at);
 CREATE TABLE IF NOT EXISTS experiments(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, run_id TEXT,
   parent_id TEXT, chat_id TEXT, hypothesis TEXT NOT NULL DEFAULT '', change TEXT NOT NULL DEFAULT '',
@@ -422,14 +424,20 @@ pub fn list_messages(st: &AppState, chat_id: &str) -> Result<Vec<Message>> {
     Ok(v)
 }
 
+/// Insert or update a message and touch its chat, in one transaction.
+/// The parts are serialized before the DB lock is taken.
 pub fn save_message(st: &AppState, m: &Message) -> Result<()> {
+    let parts = serde_json::to_string(&m.parts)?;
+    let now = now_ms();
     let db = st.db.lock().unwrap();
-    db.execute(
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO messages(id,chat_id,role,parts_json,created_at,updated_at,hidden) VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(id) DO UPDATE SET parts_json=excluded.parts_json, updated_at=excluded.updated_at",
-        params![m.id, m.chat_id, m.role, serde_json::to_string(&m.parts)?, m.created_at, now_ms(), m.hidden as i64],
+        params![m.id, m.chat_id, m.role, parts, m.created_at, now, m.hidden as i64],
     )?;
-    db.execute("UPDATE chats SET updated_at=?2 WHERE id=?1", params![m.chat_id, now_ms()])?;
+    tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1", params![m.chat_id, now])?;
+    tx.commit()?;
     Ok(())
 }
 

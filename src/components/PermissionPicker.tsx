@@ -162,8 +162,8 @@ function rememberYolo(chatId: string) {
 // Modes of the local agent CLIs (agents/external.rs norm_perm). Shown read-only: they are not the
 // built-in agent's Manual / Auto / YOLO and must not be rewritten as those.
 const EXTERNAL_MODES: Record<string, { label: string; hint: string; icon: typeof Shield }> = {
-  ask: { label: "Ask first", hint: "File edits are allowed; other actions need approval.", icon: Shield },
-  auto: { label: "Sandboxed", hint: "Works on its own inside a sandbox or allowlist.", icon: ShieldCheck },
+  ask: { label: "Ask first", hint: "Reads and file edits; shell commands are blocked or need approval, depending on the agent.", icon: Shield },
+  auto: { label: "Sandboxed", hint: "Works on its own inside its sandbox or allowlist (Pi: reads and file edits, no shell).", icon: ShieldCheck },
   full: { label: "Full access", hint: "No sandbox and no approvals.", icon: Zap },
   plan: { label: "Plan only", hint: "Reads and plans; does not change files.", icon: Shield },
 };
@@ -178,7 +178,7 @@ function ExternalMode({ value }: { value: string }) {
   const I = info?.icon ?? Shield;
   const label = info?.label ?? (raw || "Default");
   return (
-    <Tooltip content={`Permissions: ${label}.${info ? ` ${info.hint}` : ""} Set by this chat's local agent.`} className="min-w-0">
+    <Tooltip content={`Permissions: ${label}.${info ? ` ${info.hint}` : ""} Change it in Settings → Local agents.`} className="min-w-0">
       <span className={cn("inline-flex h-7 min-w-0 items-center gap-1.5 px-2 text-xs text-fg-muted", key === "full" && "text-warn")}>
         <I className="size-3.5 shrink-0" />
         <span className="truncate">{label}</span>

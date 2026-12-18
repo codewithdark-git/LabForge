@@ -25,6 +25,9 @@ pub fn set_setting(state: State<'_, SharedState>, key: String, value: serde_json
     if key == "hf.private" {
         crate::agents::builtin::HUB_PRIVATE.store(value.as_bool().unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
     }
+    if key.starts_with("python") {
+        crate::system::forget_detected_python();
+    }
     db::set_setting(&state, &key, &value).map_err(err)
 }
 
@@ -150,6 +153,34 @@ pub fn list_chats(state: State<'_, SharedState>, project_id: String) -> CmdResul
     db::list_chats(&state, &project_id).map_err(err)
 }
 
+/// The permission mode a saved chat gets.
+/// A local agent's mode is set in Settings → Local agents, so a chat created on one or switched to
+/// one takes that mode, never the project default or the previous agent's mode. A chat switched
+/// from a local agent back to a built-in one starts from the project default, so a local agent's
+/// Full access never turns into YOLO. `existing` is the saved chat's (agent, mode).
+fn chat_permission(
+    requested: Option<String>,
+    existing: Option<(&str, &str)>,
+    agent: &str,
+    project_default: impl FnOnce() -> Option<String>,
+    agent_configured: impl FnOnce() -> String,
+) -> String {
+    use crate::agents::is_builtin;
+    let fallback = |d: Option<String>| d.unwrap_or_else(|| "ask".into());
+    match existing {
+        _ if !is_builtin(agent) && existing.map(|(a, _)| a != agent).unwrap_or(true) => agent_configured(),
+        None => requested.or_else(project_default).unwrap_or_else(|| "ask".into()),
+        Some((old_agent, old_mode)) if old_agent == agent || is_builtin(old_agent) => {
+            requested.unwrap_or_else(|| old_mode.to_string())
+        }
+        // Local agent → built-in: the old mode echoed back by the UI does not count.
+        Some((_, old_mode)) => match requested.filter(|m| m != old_mode) {
+            Some(m) => m,
+            None => fallback(project_default()),
+        },
+    }
+}
+
 #[tauri::command]
 pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<Chat> {
     let existing = input.id.as_deref().and_then(|id| db::get_chat(&state, id).ok());
@@ -163,11 +194,16 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
     };
     let provider_id = input.provider_id.or_else(|| proj_settings.default_provider_id.clone());
     let model = input.model.or_else(|| proj_settings.default_model.clone());
-    let permission_mode = input
-        .permission_mode
-        .or_else(|| existing.as_ref().map(|c| c.permission_mode.clone()))
-        .or_else(|| proj_settings.default_permission.clone())
-        .unwrap_or_else(|| "ask".into());
+    let permission_mode = chat_permission(
+        input.permission_mode,
+        existing.as_ref().map(|c| (c.agent.as_str(), c.permission_mode.as_str())),
+        &input.agent,
+        || match &existing {
+            None => proj_settings.default_permission.clone(),
+            Some(_) => db::get_project(&state, &input.project_id).ok().and_then(|p| p.settings.default_permission),
+        },
+        || crate::agents::external::configured_permission(&state, &input.agent),
+    );
     let builtin = crate::agents::is_builtin(&input.agent);
     let legacy_ar = builtin && is_legacy_autoresearch(&permission_mode);
     let permission_mode = if builtin { normalize_permission(&permission_mode) } else { permission_mode };
@@ -206,6 +242,42 @@ pub fn save_chat(state: State<'_, SharedState>, input: ChatInput) -> CmdResult<C
     Ok(c)
 }
 
+#[cfg(test)]
+mod chat_permission_tests {
+    use super::chat_permission;
+
+    fn perm(requested: Option<&str>, existing: Option<(&str, &str)>, agent: &str) -> String {
+        chat_permission(requested.map(String::from), existing, agent, || Some("yolo".into()), || "plan".into())
+    }
+
+    #[test]
+    fn local_agents_take_their_configured_mode() {
+        // New chat on a local agent: neither the request nor the project default (yolo).
+        assert_eq!(perm(Some("ask"), None, "pi"), "plan");
+        assert_eq!(perm(None, None, "codex"), "plan");
+        // Switched from the built-in agent or from another local agent.
+        assert_eq!(perm(Some("yolo"), Some(("builtin", "yolo")), "pi"), "plan");
+        assert_eq!(perm(None, Some(("claude", "full")), "pi"), "plan");
+        // Same agent: the chat keeps its mode.
+        assert_eq!(perm(None, Some(("pi", "auto")), "pi"), "auto");
+    }
+
+    #[test]
+    fn builtin_chats() {
+        assert_eq!(perm(None, None, "builtin"), "yolo");
+        assert_eq!(perm(Some("plan"), None, "builtin"), "plan");
+        assert_eq!(perm(None, Some(("builtin", "auto")), "builtin"), "auto");
+        assert_eq!(perm(None, Some(("mlintern", "auto")), "builtin"), "auto");
+        // Back from a local agent: its Full access is not carried over.
+        assert_eq!(perm(Some("full"), Some(("pi", "full")), "builtin"), "yolo");
+        assert_eq!(
+            chat_permission(None, Some(("pi", "full")), "builtin", || None, || "plan".into()),
+            "ask"
+        );
+        assert_eq!(perm(Some("plan"), Some(("pi", "full")), "builtin"), "plan");
+    }
+}
+
 #[tauri::command]
 pub fn delete_chat(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
     crate::chats::stop_turn(&state, &id);
@@ -217,12 +289,17 @@ pub fn get_messages(state: State<'_, SharedState>, chat_id: String) -> CmdResult
     db::list_messages(&state, &chat_id).map_err(err)
 }
 
+/// Async: starting a turn loads the chat history from the DB, which must not block the UI thread.
 #[tauri::command]
-pub fn send_message(app: AppHandle, state: State<'_, SharedState>, chat_id: String, text: String) -> CmdResult<String> {
+pub async fn send_message(app: AppHandle, state: State<'_, SharedState>, chat_id: String, text: String) -> CmdResult<String> {
     if text.trim().is_empty() {
         return Err("Message is empty".into());
     }
-    crate::chats::start_turn(app, state.inner().clone(), &chat_id, text).map_err(|e| format!("{e:#}"))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || crate::chats::start_turn(app, st, &chat_id, text))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -282,9 +359,11 @@ pub fn get_run_log(state: State<'_, SharedState>, id: String, offset: u64) -> Cm
     Ok(LogChunk { text, offset, size })
 }
 
+/// Async: reads the metrics file off the UI thread (only the new lines are parsed).
 #[tauri::command]
-pub fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<Vec<MetricPoint>> {
-    Ok(compute::read_metrics(&state, &id))
+pub async fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<Vec<MetricPoint>> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::read_metrics(&st, &id)).await.map_err(err)
 }
 
 #[tauri::command]
@@ -297,14 +376,18 @@ pub async fn cancel_run(app: AppHandle, state: State<'_, SharedState>, id: Strin
     compute::cancel_run(app, state.inner().clone(), &id).await.map_err(|e| format!("{e:#}"))
 }
 
+/// Async: ending a run builds its notice (log tails, run list) off the UI thread.
 #[tauri::command]
-pub fn abandon_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
-    compute::abandon_run(&app, &state, &id).map_err(err)
+pub async fn abandon_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::abandon_run(&app, &st, &id)).await.map_err(err)?.map_err(err)
 }
 
+/// Async: removing the run's folder is file work that must not block the UI thread.
 #[tauri::command]
-pub fn delete_run(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
-    compute::delete_run(&state, &id).map_err(err)
+pub async fn delete_run(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::delete_run(&st, &id)).await.map_err(err)?.map_err(err)
 }
 
 #[tauri::command]

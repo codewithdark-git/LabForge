@@ -197,8 +197,9 @@ fn sample(sys: &mut sysinfo::System, st: &SharedState) -> ComputeStatus {
     }
 }
 
+/// Only runs that have not ended are read (the SQL filters them), not the last 500 runs.
 fn active_runs(st: &SharedState) -> Vec<crate::compute::Run> {
-    crate::compute::list_runs(st, None).map(|v| v.into_iter().filter(|r| !r.is_terminal()).collect()).unwrap_or_default()
+    crate::compute::list_active_runs(st).unwrap_or_default()
 }
 
 /// A local run is live: this machine's CPU/RAM/GPU are what matter right now.
@@ -224,6 +225,15 @@ fn find_nvidia_smi() -> Option<PathBuf> {
         }
         cands.into_iter().find(|p| p.is_file())
     })
+}
+
+/// The latest reading of the first NVIDIA GPU, at most 10 s old (for a run's own samples).
+pub fn latest_gpu() -> Option<GpuSample> {
+    let g = GPU.lock().unwrap();
+    if !g.nvidia || g.at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        return None;
+    }
+    g.gpus.first().cloned()
 }
 
 fn gpu_snapshot() -> GpuState {

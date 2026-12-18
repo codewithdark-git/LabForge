@@ -84,6 +84,20 @@ fn tail(log: &str) -> Vec<String> {
     v
 }
 
+/// What a local run is doing before it starts: its latest Labmoss log line, in plain words.
+fn preparing_step(log: &str) -> String {
+    let last = log.lines().rev().find_map(|l| {
+        crate::compute::LOG_TAGS.iter().find_map(|t| l.trim().strip_prefix(t)).map(str::trim).filter(|s| !s.is_empty())
+    });
+    match last {
+        Some(s) => {
+            let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+        None => "Getting ready to start on this PC".to_string(),
+    }
+}
+
 pub fn of(run: &Run, log: &str, now: i64) -> Progress {
     // The note is the backend's own status text unless it still holds the name given at launch.
     let label = run.handle.get("label").and_then(|v| v.as_str()).map(str::trim);
@@ -97,7 +111,7 @@ pub fn of(run: &Run, log: &str, now: i64) -> Progress {
     };
     let reason = match stage {
         "preparing" if run.backend == "kaggle" => Some("Packing the code and sending it to Kaggle".to_string()),
-        "preparing" => Some("Copying the code and checking this PC".to_string()),
+        "preparing" => Some(preparing_step(log)),
         "queued" | "finishing" => note.map(str::to_string),
         _ => None,
     };

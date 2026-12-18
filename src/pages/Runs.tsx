@@ -533,7 +533,8 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
       .finally(() => setMetricsLoaded(true));
   }, [run.id]);
 
-  useEffect(() => { loadMetrics(); }, [loadMetrics, run.status, run.metrics]);
+  // New points arrive through the throttled run-log reload below, not on every run update.
+  useEffect(() => { loadMetrics(); }, [loadMetrics, run.status]);
   useEffect(() => {
     const un = events.onRunLog(({ runId }) => {
       if (runId !== run.id || metricsTimer.current) return;
@@ -615,7 +616,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
                   </Button>
                 </Tooltip>
               ) : !live && (
-                <Tooltip content="Upload the code snapshot, run card, metrics, log and outputs to the project's Hugging Face repo" side="bottom" align="end">
+                <Tooltip content="Upload the run card, metrics, log and outputs (models, checkpoints) to the project's Hugging Face repo" side="bottom" align="end">
                   <Button
                     size="sm"
                     loading={busy === "push"}

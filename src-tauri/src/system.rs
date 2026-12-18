@@ -46,8 +46,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TORCH_TIMEOUT: Duration = Duration::from_secs(60);
 const PIP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Auto-detected interpreter (only successful detections are cached).
-static DETECTED_PYTHON: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+/// Auto-detected interpreter: (when it was looked for, what was found). A Python that was found
+/// is kept while it exists; "not found" is kept for NO_PYTHON_TTL so each shell call does not probe again.
+static DETECTED_PYTHON: Lazy<Mutex<Option<(std::time::Instant, Option<PathBuf>)>>> = Lazy::new(|| Mutex::new(None));
+const NO_PYTHON_TTL: Duration = Duration::from_secs(60);
+
+/// Forget the detected Python (settings changed), so the next use looks again.
+pub fn forget_detected_python() {
+    *DETECTED_PYTHON.lock().unwrap() = None;
+}
 /// python exe → its per-user Scripts dir.
 static USER_SCRIPTS: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 /// python exe → `kaggle` package importable (only positive results are cached).
@@ -187,14 +194,14 @@ fn detect_python(st: &SharedState, refresh: bool) -> Option<PathBuf> {
         return Some(p);
     }
     if !refresh {
-        if let Some(p) = DETECTED_PYTHON.lock().unwrap().clone() {
-            if p.is_file() {
-                return Some(p);
-            }
+        match DETECTED_PYTHON.lock().unwrap().clone() {
+            Some((_, Some(p))) if p.is_file() => return Some(p),
+            Some((at, None)) if at.elapsed() < NO_PYTHON_TTL => return None,
+            _ => {}
         }
     }
     let found = detect_python_uncached();
-    *DETECTED_PYTHON.lock().unwrap() = found.clone();
+    *DETECTED_PYTHON.lock().unwrap() = Some((std::time::Instant::now(), found.clone()));
     found
 }
 

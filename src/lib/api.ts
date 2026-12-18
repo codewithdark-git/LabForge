@@ -35,11 +35,11 @@ export const AUTORESEARCH_HINT =
 /** How hard the agent works per turn. */
 export type Effort = "low" | "medium" | "high" | "xhigh" | "ultra";
 export const EFFORT_INFO: Record<Effort, { label: string; short: string; hint: string }> = {
-  low: { label: "Low", short: "Low", hint: "Quick answers, up to 15 tool steps, no plan." },
+  low: { label: "Low", short: "Low", hint: "Quick answers, up to 15 tool steps, no plan. Models that can think less do so." },
   medium: { label: "Medium", short: "Med", hint: "Balanced. Up to 40 tool steps." },
-  high: { label: "High", short: "High", hint: "Plans multi-step work and verifies results. Up to 80 steps." },
+  high: { label: "High", short: "High", hint: "Plans multi-step work and verifies results, with deeper model thinking where supported. Up to 80 steps." },
   xhigh: { label: "Extra high", short: "X-High", hint: "Plans, researches with a sub-agent and reviews code before every run. Up to 150 steps." },
-  ultra: { label: "Ultra", short: "Ultra", hint: "Everything: ML Intern workflow, research and reviewer sub-agents, skills, research memory and self-improvement across runs, Hub publishing. Up to 300 steps." },
+  ultra: { label: "Ultra", short: "Ultra", hint: "Everything: the full ML workflow, research and reviewer sub-agents, skills, research memory and self-improvement across runs, Hub publishing. Up to 300 steps." },
 };
 
 export interface ResearchGoal {
