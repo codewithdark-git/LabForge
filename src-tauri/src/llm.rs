@@ -451,6 +451,22 @@ pub async fn stream_chat_guarded(
     messages: &[Value],
     tools: &[Value],
     cancel: &CancellationToken,
+    on: impl FnMut(StreamEvent),
+) -> anyhow::Result<Completion> {
+    stream_chat_guarded_effort(st, provider, model, messages, tools, None, cancel, on).await
+}
+
+/// [`stream_chat_guarded`] at an effort level: providers and models that take a reasoning
+/// parameter get the matching one (see [`reasoning_param`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_guarded_effort(
+    st: &SharedState,
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    cancel: &CancellationToken,
     mut on: impl FnMut(StreamEvent),
 ) -> anyhow::Result<Completion> {
     use crate::llm_guard as g;
@@ -461,7 +477,7 @@ pub async fn stream_chat_guarded(
     let mut empty_reasked = false;
     let mut schema_reasked = false;
     loop {
-        let mut c = stream_chat(st, provider, model, &msgs, tools, cancel, &mut on).await?;
+        let mut c = stream_chat_effort(st, provider, model, &msgs, tools, effort, cancel, &mut on).await?;
         let mut repairs: Vec<&str> = Vec::new();
 
         // (1) tool calls leaked into content
@@ -570,6 +586,65 @@ enum TokenParam {
     Omit,
 }
 
+/// Where a provider's requests go, for the parameters only some APIs accept.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ApiKind {
+    OpenAi,
+    OpenRouter,
+    Nim,
+    Other,
+}
+
+fn api_kind(preset: &str, base_url: &str) -> ApiKind {
+    let base = base_url.to_ascii_lowercase();
+    if preset == "openrouter" || base.contains("openrouter.ai") {
+        ApiKind::OpenRouter
+    } else if preset == "openai" || base.contains("api.openai.com") {
+        ApiKind::OpenAi
+    } else if preset == "nim" || base.contains("integrate.api.nvidia.com") {
+        ApiKind::Nim
+    } else {
+        ApiKind::Other
+    }
+}
+
+/// OpenAI models that reason by default and take `reasoning_effort` (o-series, GPT-5, gpt-oss).
+fn openai_reasoner(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    ["o1", "o3", "o4", "gpt-5", "gpt-oss"].iter().any(|p| name.starts_with(p))
+}
+
+/// The request field that sets how hard the model thinks at this effort level, when the API and
+/// model are known to take one. Low asks for less thinking (faster answers), High and above for
+/// more. Medium and unknown levels send nothing, so the provider's default applies. Generic
+/// OpenAI-compatible endpoints (Ollama, LM Studio, vLLM, Groq, Together) get nothing.
+fn reasoning_param(preset: &str, base_url: &str, model: &str, effort: &str) -> Option<(&'static str, Value)> {
+    let high = match effort {
+        "low" => false,
+        "high" | "xhigh" | "ultra" => true,
+        _ => return None,
+    };
+    let level = if high { "high" } else { "low" };
+    let m = model.to_ascii_lowercase();
+    match api_kind(preset, base_url) {
+        // OpenRouter maps this to each model's own switch. Low is sent only to models that think by
+        // default: for the others it would turn thinking on.
+        ApiKind::OpenRouter => (high || openai_reasoner(&m)).then(|| ("reasoning", json!({ "effort": level }))),
+        ApiKind::OpenAi => openai_reasoner(&m).then(|| ("reasoning_effort", json!(level))),
+        // NIM serves these through vLLM chat templates; each family has its documented switch.
+        ApiKind::Nim if m.contains("gpt-oss") => Some(("reasoning_effort", json!(level))),
+        ApiKind::Nim if m.contains("qwen3") => Some(("chat_template_kwargs", json!({ "enable_thinking": high }))),
+        ApiKind::Nim if m.contains("deepseek-v3.1") || m.contains("deepseek-v3.2") => {
+            Some(("chat_template_kwargs", json!({ "thinking": high })))
+        }
+        _ => None,
+    }
+}
+
+/// "endpoint|model" pairs that refused the reasoning parameter in this session: never sent again.
+static NO_REASONING: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
 pub async fn stream_chat(
     st: &SharedState,
     provider: &Provider,
@@ -577,10 +652,32 @@ pub async fn stream_chat(
     messages: &[Value],
     tools: &[Value],
     cancel: &CancellationToken,
+    on: impl FnMut(StreamEvent),
+) -> anyhow::Result<Completion> {
+    stream_chat_effort(st, provider, model, messages, tools, None, cancel, on).await
+}
+
+/// One streamed request (with retries for rate limits and parameter quirks). `effort` adds the
+/// provider's reasoning parameter; a provider that rejects it is retried once without it, and the
+/// pair is remembered for the session.
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat_effort(
+    st: &SharedState,
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    cancel: &CancellationToken,
     mut on: impl FnMut(StreamEvent),
 ) -> anyhow::Result<Completion> {
     use crate::llm_guard as g;
     remember_state(st);
+    let reasoning_key = format!("{}|{model}", provider.base_url);
+    let mut reasoning = effort
+        .and_then(|e| reasoning_param(&provider.preset, &provider.base_url, model, e))
+        .filter(|_| !NO_REASONING.lock().map(|s| s.contains(&reasoning_key)).unwrap_or(false));
+    let mut reasoning_dropped = false;
     let mut use_tools = !tools.is_empty();
     let mut tools_unsupported = false;
     let max_out = model_limits_for(st, provider, model).max_output_tokens;
@@ -605,6 +702,9 @@ pub async fn stream_chat(
         if use_tools {
             body["tools"] = Value::Array(tools.to_vec());
             body["tool_choice"] = json!("auto");
+        }
+        if let Some((k, v)) = &reasoning {
+            body[*k] = v.clone();
         }
         g::acquire(st, cancel).await?;
         g::bump(&provider.base_url, model, g::Counter::Request);
@@ -660,6 +760,14 @@ pub async fn stream_chat(
                 bail!(msg);
             }
             let lower = text.to_lowercase();
+            // The reasoning parameter is an extra: an endpoint that names it in a refusal gets the
+            // request again without it.
+            let names_reasoning = ["reasoning", "thinking", "chat_template"].iter().any(|w| lower.contains(w));
+            if (code == 400 || code == 422) && reasoning.is_some() && names_reasoning {
+                reasoning = None;
+                reasoning_dropped = true;
+                continue;
+            }
             // Output-length parameter quirks: some endpoints want max_completion_tokens, some reject both.
             if (code == 400 || code == 422) && token_param != TokenParam::Omit {
                 if token_param == TokenParam::MaxTokens && lower.contains("max_completion_tokens") {
@@ -677,6 +785,12 @@ pub async fn stream_chat(
                 tools_unsupported = true;
                 continue;
             }
+            // Nothing else explains the refusal: try once more without the reasoning parameter.
+            if (code == 400 || code == 422) && reasoning.is_some() {
+                reasoning = None;
+                reasoning_dropped = true;
+                continue;
+            }
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
@@ -684,6 +798,12 @@ pub async fn stream_chat(
                 _ => {}
             }
             bail!(msg);
+        }
+        if reasoning_dropped {
+            eprintln!("[llm] {} / {model} refused the reasoning parameter; not sending it again this session", provider.name);
+            if let Ok(mut s) = NO_REASONING.lock() {
+                s.insert(reasoning_key.clone());
+            }
         }
         let mut c = read_completion(resp, cancel, &mut on).await?;
         c.tools_unsupported = tools_unsupported;
@@ -1132,6 +1252,54 @@ mod tests {
         assert_eq!((stats.requests, stats.http_429, stats.empty_stops, stats.leaked_calls_repaired, stats.schema_reasks), (4, 1, 1, 1, 1));
         let log = std::fs::read_to_string(st.data_dir.join("diagnostics").join("llm.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 3);
+    }
+
+    #[test]
+    fn reasoning_param_per_api_and_effort() {
+        let p = |preset: &str, base: &str, model: &str, effort: &str| reasoning_param(preset, base, model, effort);
+        let oai = "https://api.openai.com/v1";
+        assert_eq!(p("openai", oai, "o3-mini", "low"), Some(("reasoning_effort", json!("low"))));
+        assert_eq!(p("custom", oai, "gpt-5", "ultra"), Some(("reasoning_effort", json!("high"))));
+        assert_eq!(p("openai", oai, "gpt-4o", "high"), None);
+        assert_eq!(p("openai", oai, "o3", "medium"), None);
+        let or = "https://openrouter.ai/api/v1";
+        assert_eq!(p("openrouter", or, "anthropic/claude-sonnet-4", "xhigh"), Some(("reasoning", json!({"effort": "high"}))));
+        assert_eq!(p("openrouter", or, "anthropic/claude-sonnet-4", "low"), None);
+        assert_eq!(p("openrouter", or, "openai/o4-mini", "low"), Some(("reasoning", json!({"effort": "low"}))));
+        let nim = "https://integrate.api.nvidia.com/v1";
+        assert_eq!(p("nim", nim, "qwen/qwen3-235b-a22b", "low"), Some(("chat_template_kwargs", json!({"enable_thinking": false}))));
+        assert_eq!(p("nim", nim, "deepseek-ai/deepseek-v3.1", "high"), Some(("chat_template_kwargs", json!({"thinking": true}))));
+        assert_eq!(p("nim", nim, "openai/gpt-oss-120b", "low"), Some(("reasoning_effort", json!("low"))));
+        assert_eq!(p("nim", nim, "meta/llama-3.3-70b-instruct", "ultra"), None);
+        assert_eq!(p("ollama", "http://127.0.0.1:11434/v1", "qwen3:8b", "low"), None);
+        assert_eq!(p("groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-20b", "high"), None);
+    }
+
+    #[tokio::test]
+    async fn refused_reasoning_parameter_is_dropped_and_remembered() {
+        let script = vec![
+            (400, "", r#"{"error":{"message":"Unrecognized request argument supplied: reasoning"}}"#.to_string()),
+            (200, "", msg_body(json!("hi"), Value::Null, "stop")),
+            (200, "", msg_body(json!("again"), Value::Null, "stop")),
+        ];
+        let (base, seen) = mock_server(script).await;
+        let st = test_state();
+        let provider = Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "openrouter".into(), base_url: base,
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        };
+        let cancel = CancellationToken::new();
+        let msgs = vec![json!({"role":"user","content":"hi"})];
+        let model = format!("vendor/m-{}", uuid::Uuid::new_v4().simple());
+        let c = stream_chat_guarded_effort(&st, &provider, &model, &msgs, &[], Some("ultra"), &cancel, |_| {}).await.unwrap();
+        assert_eq!(c.content, "hi");
+        let c = stream_chat_guarded_effort(&st, &provider, &model, &msgs, &[], Some("ultra"), &cancel, |_| {}).await.unwrap();
+        assert_eq!(c.content, "again");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["reasoning"], json!({"effort": "high"}));
+        assert!(seen[1].get("reasoning").is_none());
+        assert!(seen[2].get("reasoning").is_none(), "remembered for the session");
     }
 
     #[tokio::test]

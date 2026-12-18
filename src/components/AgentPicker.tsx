@@ -7,9 +7,10 @@ import { useApp } from "../lib/store";
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from "./PermissionPicker";
 import { agentsCache } from "./setup/common";
 
+// One unified agent for new chats. Older "mlintern" chats keep working (and keep their badge): they are
+// the same agent with the full ML workflow.
 const OWN: { id: AgentId; label: string; hint: string }[] = [
-  { id: "builtin", label: "Labmoss", hint: "Research, code, runs and papers, on your model provider." },
-  { id: "mlintern", label: "ML Intern", hint: "The same agent with a strict training workflow." },
+  { id: "builtin", label: "Labmoss", hint: "Research, code, ML training and Hub, on your model provider." },
 ];
 
 export default function AgentPicker({ value, onChange, disabled }: { value: AgentId; onChange: (id: AgentId) => void; disabled?: boolean }) {

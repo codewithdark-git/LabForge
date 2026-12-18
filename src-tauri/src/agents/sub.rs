@@ -11,8 +11,16 @@ use super::skills::{Access, AgentDef};
 use crate::chats::TurnSink;
 use crate::llm::{self, Provider};
 
-/// Tool steps one sub-agent may take.
-const SUB_MAX_STEPS: usize = 14;
+/// Tool steps one sub-agent may take at the chat's effort level.
+fn sub_max_steps(effort: &str) -> usize {
+    match effort {
+        "low" => 8,
+        "high" => 20,
+        "xhigh" => 28,
+        "ultra" => 40,
+        _ => 14,
+    }
+}
 /// Characters of one tool result the sub-agent sees.
 const SUB_RESULT_CAP: usize = 12_000;
 /// Characters of the answer returned to the parent.
@@ -41,6 +49,7 @@ pub(crate) async fn run(
     gate: &Gate,
     provider: &Provider,
     model: &str,
+    effort: &str,
     def: &AgentDef,
     task: &str,
     cancel: &CancellationToken,
@@ -74,11 +83,12 @@ pub(crate) async fn run(
         _ => model.to_string(),
     };
     let (provider, model) = (own.as_ref().unwrap_or(provider), model.as_str());
+    let max_steps = sub_max_steps(effort);
     let schemas: Vec<Value> =
         tool_schemas().into_iter().filter(|t| def.tools.iter().any(|n| t["function"]["name"] == n.as_str())).collect();
     let system = format!(
         "{}\n\nYou are the \"{}\" sub-agent inside Labmoss, working for the main research agent on project \"{}\" \
-         (folder {}). {} Work efficiently (at most {SUB_MAX_STEPS} tool steps), \
+         (folder {}). {} Work efficiently (at most {max_steps} tool steps), \
          then reply with your final answer only: it is returned verbatim to the main agent, so make it self-contained \
          and cite sources (arXiv ids, Hub repo ids, file paths with line numbers).",
         def.prompt,
@@ -93,15 +103,15 @@ pub(crate) async fn run(
     );
     let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": task})];
     let mut log = String::new();
-    for step in 0..=SUB_MAX_STEPS {
+    for step in 0..=max_steps {
         if cancel.is_cancelled() {
             return Err("Cancelled".into());
         }
-        let tool_slice: &[Value] = if step < SUB_MAX_STEPS { &schemas } else { &[] };
-        if step == SUB_MAX_STEPS {
+        let tool_slice: &[Value] = if step < max_steps { &schemas } else { &[] };
+        if step == max_steps {
             messages.push(json!({"role": "user", "content": "Step limit reached. Write your final answer now from what you found."}));
         }
-        let c = llm::stream_chat_guarded(st, provider, model, &messages, tool_slice, cancel, |_| {})
+        let c = llm::stream_chat_guarded_effort(st, provider, model, &messages, tool_slice, Some(effort), cancel, |_| {})
             .await
             .map_err(|e| format!("{e:#}"))?;
         if c.tool_calls.is_empty() {
@@ -149,4 +159,16 @@ pub(crate) async fn run(
         }
     }
     Err("The sub-agent did not finish.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_limit_grows_with_effort() {
+        let steps: Vec<usize> = ["low", "medium", "high", "xhigh", "ultra"].iter().map(|e| sub_max_steps(e)).collect();
+        assert_eq!(steps, [8, 14, 20, 28, 40]);
+        assert_eq!(sub_max_steps(""), 14);
+    }
 }

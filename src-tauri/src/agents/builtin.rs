@@ -103,6 +103,16 @@ const READ_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const LIST_MAX_ENTRIES: usize = 400;
 const FETCH_MAX_CHARS: usize = 20_000;
 const FETCH_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// search_files: default and largest number of matches returned.
+const SEARCH_DEFAULT_RESULTS: usize = 100;
+const SEARCH_MAX_RESULTS: usize = 200;
+/// search_files skips files larger than this (data, checkpoints, minified bundles).
+const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// search_files stops after this many files or this long, and says the result is partial.
+const SEARCH_MAX_FILES: usize = 20_000;
+const SEARCH_TIME_LIMIT: Duration = Duration::from_secs(8);
+/// A file tool (list, read incl. PDF, write, edit, search, restore) is abandoned after this long.
+const FILE_TOOL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
 pub(crate) const GATED: &[&str] =
@@ -122,7 +132,9 @@ fn max_steps(effort: &str) -> usize {
 /// System-prompt section for the chat's effort level.
 fn effort_guidance(effort: &str) -> &'static str {
     match effort {
-        "low" => "\n## Effort: low\nBe quick. Answer directly, read only what you must, no plan, no sub-agents.\n",
+        "low" => "\n## Effort: low\nBe quick. Answer directly, read only what you must, no plan, no sub-agents, no literature \
+search unless asked. This overrides the planning and research steps of the workflows above for this turn; the ML safety \
+rules still hold (check real columns, smoke-test before long or GPU runs, never change what the user asked for without asking).\n",
         "high" => "\n## Effort: high\nFor any task with more than two steps, write a plan with update_plan first and keep it current \
 (one item in_progress). Verify results before you report them.\n",
         "xhigh" => "\n## Effort: extra high\nPlan with update_plan and keep it current. Ground ideas in literature: delegate to the \
@@ -141,15 +153,27 @@ record_experiment, build on the best branch, distill lessons with add_lesson. Ea
     }
 }
 
-/// ML Intern persona: an ML engineer working in the Hugging Face ecosystem.
-const ML_INTERN: &str = r#"
-## You are ML Intern
-You are an ML engineer that reads papers, finds models and datasets on the Hugging Face Hub, writes training code,
-validates it, trains it on Labmoss compute and ships the result to the Hub. Work like this:
-1. Understand the task, then write a plan with update_plan (one item in_progress at a time).
+/// The lean coding loop (after Pi): find, read only what is needed, make the smallest edit, check it.
+const CODING_LOOP: &str = r#"
+## Working on code
+- For a simple question or a small change, skip planning and just do it.
+- Locate before you read: search_files (regex over the project) and list_files, then read_file only the line ranges you need.
+- Make the smallest change that works with edit_file. Never rewrite a whole file when a snippet edit does it.
+- After a change, run one quick check (an import, a test, or a 1-2 step smoke run) and read its result before the next change.
+- For bulk code changes across many files you may delegate to the coder sub-agent; keep runs, data, papers and the Hub yourself.
+"#;
+
+/// The ML workflow's header: it applies to ML work only, so quick questions stay quick.
+const ML_HEAD: &str = "\n## ML workflow\nWhen the task is ML work (training, fine-tuning, evaluating or shipping a model), work like this:\n";
+
+/// Steps 1-2: plan and research before coding.
+const ML_PLAN_RESEARCH: &str = r#"1. Understand the task, then write a plan with update_plan (one item in_progress at a time).
 2. Research before coding: hf_search (papers, models, datasets) and the researcher sub-agent. Prefer a working
    reference implementation or official example over writing from scratch. Cite what you used.
-3. Inspect every dataset with inspect_dataset before using it: real split and column names, a few rows.
+"#;
+
+/// Steps 3-8: data checks, a fail-fast script, smoke test, one experiment, no silent downgrades, shipping.
+const ML_EXECUTE: &str = r#"3. Inspect every dataset with inspect_dataset before using it: real split and column names, a few rows.
 4. Write the script to fail fast: print package versions, assert the columns exist, no placeholder names, save
    checkpoints and the final model under $LF_OUT, print metrics as ::lf:: JSON lines.
 5. Smoke-test (1-2 steps, tiny subset) before any long or GPU run, then launch exactly the tested file.
@@ -161,7 +185,49 @@ validates it, trains it on Labmoss compute and ships the result to the Hub. Work
    the user has connected Hugging Face. End with the metrics, the Hub link and the next step.
 "#;
 
-/// Folders skipped by list_files.
+/// The safety rules alone (steps 3, 4, the smoke test of 5, and 7), for quick turns.
+const ML_SAFETY: &str = r#"- Check a dataset's real split and column names (inspect_dataset) before writing code for it.
+- Scripts fail fast (assert columns and files exist), save outputs under $LF_OUT and print metrics as ::lf:: JSON lines.
+- Smoke-test (1-2 steps, tiny subset) before any long or GPU run, then launch exactly the tested file.
+- Never "fix" a failure by changing what the user asked for (smaller model, LoRA, fewer classes) without asking.
+"#;
+
+/// How much of the ML workflow a turn gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MlLevel {
+    /// The safety rules only (Low effort).
+    Safety,
+    /// Steps 3-8, no plan or research (old ML Intern chats at Low effort).
+    Execute,
+    /// Steps 1-8.
+    Full,
+}
+
+/// The unified agent: "builtin" and old "mlintern" chats both get the whole workflow from Medium
+/// effort up; at Low, builtin keeps only the safety rules and ML Intern chats keep steps 3-8.
+fn ml_level(agent: &str, effort: &str) -> MlLevel {
+    match (agent, effort) {
+        ("mlintern", "low") => MlLevel::Execute,
+        (_, "low") => MlLevel::Safety,
+        _ => MlLevel::Full,
+    }
+}
+
+fn ml_workflow(level: MlLevel) -> String {
+    match level {
+        MlLevel::Safety => format!("{ML_HEAD}{ML_SAFETY}"),
+        MlLevel::Execute => format!("{ML_HEAD}{ML_EXECUTE}"),
+        MlLevel::Full => format!("{ML_HEAD}{ML_PLAN_RESEARCH}{ML_EXECUTE}"),
+    }
+}
+
+/// The agent-specific part of the system prompt: the coding loop, then the ML workflow at the
+/// level the agent and effort call for.
+fn agent_prompt(agent: &str, effort: &str) -> String {
+    format!("{CODING_LOOP}{}", ml_workflow(ml_level(agent, effort)))
+}
+
+/// Folders skipped by list_files and search_files.
 const SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ipynb_checkpoints",
     ".ruff_cache", ".tox", "target",
@@ -169,7 +235,8 @@ const SKIP_DIRS: &[&str] = &[
 
 const TOOL_GUIDANCE_TEMPLATE: &str = r#"
 Tools (all paths are relative to the project folder; you cannot touch files outside it):
-- list_files / read_file to inspect the project before changing it. read_file returns numbered lines.
+- search_files finds text or a regex in project files (path:line: text); list_files / read_file inspect the project before
+  changing it. read_file returns numbered lines: read the ranges you need, not whole large files.
 - write_file creates or overwrites a whole file; edit_file replaces one exact, unique snippet (include enough context).
 {SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - wait_for_run parks this chat on a live run: Labmoss starts a new turn here with the results when the run ends.
@@ -302,7 +369,7 @@ fn env_violation(name: &str, args: &Value, project: &Project) -> Option<String> 
 const PLAN_GUIDANCE: &str = r#"
 ## Plan mode
 The user wants a plan before anything changes. Explore and plan only:
-- Read the project (list_files, read_file), search papers and the web, inspect Hub datasets, and ask sub-agents.
+- Read the project (search_files, list_files, read_file), search papers and the web, inspect Hub datasets, and ask sub-agents.
 - run_shell runs only read-only commands (dir, type, git status/log/diff, pip show/list, python --version, nvidia-smi).
 - You cannot edit files, launch or stop runs, or push to the Hub. Do not ask for those; put them in the plan.
 - Finish by calling propose_plan once: goal, context you found, concrete steps, files to change,
@@ -385,13 +452,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let limits = llm::model_limits(&provider, &model);
     let mut system = format!("{}{}", crate::agents::playbook(&ctx.project, ""), tool_guidance(&ctx.project));
     let is_notice = matches!(ctx.origin, TurnOrigin::Notice { .. });
-    let effort = ctx.chat.effort.clone();
+    let mut effort = ctx.chat.effort.clone();
     let start_mode = effective_perm(&ctx.chat.permission_mode, ctx.chat.autoresearch);
     let ar_on = ctx.chat.autoresearch && start_mode != Perm::Plan;
-    let schemas = schemas_for(&ctx.project, start_mode == Perm::Plan);
-    if ctx.chat.agent == "mlintern" {
-        system.push_str(ML_INTERN);
-    }
+    // The mode the prompt and tools were last set up for; a switch mid-turn is applied at the next step.
+    let mut cur_mode = start_mode;
+    let mut schemas = schemas_for_turn(&ctx.project, start_mode == Perm::Plan, lean_tools(&effort, ar_on));
+    // One unified agent: "builtin" and old "mlintern" chats share the prompt, at the ML level the effort calls for.
+    system.push_str(&agent_prompt(&ctx.chat.agent, &effort));
     system.push_str(effort_guidance(&effort));
     if is_notice {
         system.push_str(if ar_on { AUTORESEARCH_NOTICE } else { NOTICE_GUIDANCE });
@@ -399,36 +467,33 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     if ctx.resuming {
         system.push_str(RESUME_GUIDANCE);
     }
-    system.push_str(&tools.project_memory());
-    let map = crate::context_map::build_async(std::path::PathBuf::from(&ctx.project.path)).await;
+    // Files and database reads (memory, research, skills, papers, datasets, runs) run off the async
+    // runtime, together with the context map.
+    let (blocks, map) = tokio::join!(
+        prompt_blocks(&st, &ctx.project, &ctx.chat.id, &ctx.user_text, history_blob(&ctx.history), ar_on, tools.fs.clone()),
+        crate::context_map::build_async(std::path::PathBuf::from(&ctx.project.path)),
+    );
+    system.push_str(&blocks.memory);
     system.push_str(&map.text);
-    system.push_str(&crate::agents::research::prompt_block(&st, &ctx.project));
-    system.push_str(&crate::agents::skills::prompt_block(&st, &ctx.project));
-    system.push_str(&crate::agents::skills::agents_block(&st));
-    system.push_str(&crate::agents::skills::mentions(&st, &ctx.project, &ctx.user_text));
-    system.push_str(&crate::papers::prompt_block(&st, &ctx.project.id));
-    system.push_str(&crate::datasets::prompt_block(&st, &ctx.project.id));
+    system.push_str(&blocks.context);
     if start_mode == Perm::Plan {
         system.push_str(PLAN_GUIDANCE);
     }
     if ar_on {
-        let used = crate::agents::research::used_in_chat(&st, &ctx.project.id, &ctx.chat.id);
-        system.push_str(&crate::agents::research::autoresearch_guidance(ctx.project.settings.goal.as_ref(), used));
+        system.push_str(&crate::agents::research::autoresearch_guidance(ctx.project.settings.goal.as_ref(), blocks.ar_used));
     }
     system.push_str(&crate::agents::project_instructions(&ctx.project));
-    if let Ok(runs) = compute::list_runs(&st, Some(&ctx.project.id)) {
-        if let Some(line) = known_runs_line(&runs, &ctx.chat.id, &history_blob(&ctx.history)) {
-            system.push_str("\n");
-            system.push_str(&line);
-            system.push('\n');
-        }
+    if let Some(line) = &blocks.known_runs {
+        system.push_str("\n");
+        system.push_str(line);
+        system.push('\n');
     }
     // Budget: everything sent must leave room for the completion and a safety margin.
     let window = limits
         .context_tokens
         .saturating_sub(limits.max_output_tokens as usize)
         .saturating_sub(SAFETY_TOKENS);
-    let schema_tokens = schemas.iter().map(msg_tokens).sum::<usize>();
+    let mut schema_tokens = schemas.iter().map(msg_tokens).sum::<usize>();
     let fixed = est_tokens(&system) + est_tokens(&ctx.user_text) + schema_tokens + 16;
     let mut messages: Vec<Value> = Vec::new();
     messages.push(json!({"role": "system", "content": system}));
@@ -458,7 +523,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let mut parked: Option<(String, String)> = None;
     let mut steps = 0usize;
     let mut iterations = 0usize;
-    let step_limit = max_steps(&effort);
+    let mut step_limit = max_steps(&effort);
     // Loop guard: signatures of recent tool calls (name + args).
     let mut recent_calls: Vec<String> = Vec::new();
     // Consecutive throttled run_status answers (reset by any other run_status answer).
@@ -471,11 +536,25 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         iterations += 1;
         if iterations > 1 && parked.is_none() {
             chats::emit_status(&app, &st, &chat_id, "thinking", "Thinking");
+            // A permission mode or effort change in the composer applies from the next step: the
+            // tools, the step limit and the reasoning level follow it, and the model is told.
+            // The system prompt itself is not rebuilt; the note supersedes its mode and effort parts.
+            if let Ok(c) = db::get_chat(&st, &chat_id) {
+                let now = TurnSettings::of(&c.permission_mode, c.autoresearch, &c.effort, &effort);
+                if let Some(change) = settings_change(cur_mode, &effort, &now) {
+                    cur_mode = now.mode;
+                    effort = now.effort;
+                    step_limit = max_steps(&effort);
+                    schemas = schemas_for_turn(&ctx.project, cur_mode == Perm::Plan, lean_tools(&effort, cur_mode == Perm::AutoResearch));
+                    schema_tokens = schemas.iter().map(msg_tokens).sum::<usize>();
+                    push_merged(&mut messages, "user", change);
+                }
+            }
         }
         fit_messages(&mut messages, window.saturating_sub(schema_tokens));
         let tool_slice: &[Value] = if tools_enabled && parked.is_none() { &schemas } else { &[] };
         let sink = &mut ctx.sink;
-        let res = llm::stream_chat_guarded(&st, &provider, &model, &messages, tool_slice, &cancel, |ev| match ev {
+        let res = llm::stream_chat_guarded_effort(&st, &provider, &model, &messages, tool_slice, Some(&effort), &cancel, |ev| match ev {
             StreamEvent::Text(t) => sink.text_delta(&t),
             StreamEvent::Reasoning(r) => sink.reasoning_delta(&r),
         })
@@ -628,7 +707,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                         };
                         chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Sub-agent {agent} working"));
                         match go {
-                            Ok(()) => crate::agents::sub::run(&tools, &gate, &provider, &model, def, &task, &cancel, &mut ctx.sink, &call.id).await,
+                            Ok(()) => {
+                                let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, &mut ctx.sink, &call.id).await;
+                                // An installed agent's edits are not steps here: count them for Auto's local-launch rule.
+                                if def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read {
+                                    note_project_edit(&ctx.project.id, true);
+                                }
+                                r
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -736,6 +822,141 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     }
 }
 
+/// The parts of the system prompt read from disk or the database.
+#[derive(Default)]
+struct PromptBlocks {
+    /// AGENTS.md and NOTES.md.
+    memory: String,
+    /// Research memory, skills, sub-agents, picked mentions, papers and datasets.
+    context: String,
+    /// AutoResearch experiments already used in this chat (only when AutoResearch is on).
+    ar_used: usize,
+    /// The pinned "Known runs" line.
+    known_runs: Option<String>,
+}
+
+/// Build [`PromptBlocks`] on a blocking thread, listing the project's runs once.
+async fn prompt_blocks(
+    st: &SharedState,
+    project: &Project,
+    chat_id: &str,
+    user_text: &str,
+    history_text: String,
+    ar_on: bool,
+    fs: Fs,
+) -> PromptBlocks {
+    let (st, project, chat_id, user_text) = (st.clone(), project.clone(), chat_id.to_string(), user_text.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut context = String::new();
+        context.push_str(&crate::agents::research::prompt_block(&st, &project));
+        context.push_str(&crate::agents::skills::prompt_block(&st, &project));
+        context.push_str(&crate::agents::skills::agents_block(&st));
+        context.push_str(&crate::agents::skills::mentions(&st, &project, &user_text));
+        context.push_str(&crate::papers::prompt_block(&st, &project.id));
+        context.push_str(&crate::datasets::prompt_block(&st, &project.id));
+        PromptBlocks {
+            memory: fs.project_memory(),
+            context,
+            ar_used: if ar_on { crate::agents::research::used_in_chat(&st, &project.id, &chat_id) } else { 0 },
+            known_runs: compute::list_runs(&st, Some(&project.id)).ok().and_then(|runs| known_runs_line(&runs, &chat_id, &history_text)),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// A chat's permission mode and effort, as read before a step.
+struct TurnSettings {
+    mode: Perm,
+    effort: String,
+}
+
+impl TurnSettings {
+    /// An empty stored effort keeps `fallback`.
+    fn of(mode: &str, autoresearch: bool, effort: &str, fallback: &str) -> Self {
+        let effort = if effort.trim().is_empty() { fallback } else { effort.trim() };
+        TurnSettings { mode: effective_perm(mode, autoresearch), effort: effort.to_string() }
+    }
+}
+
+/// The note that tells the model about a mode or effort change since the last step, or None.
+fn settings_change(mode: Perm, effort: &str, now: &TurnSettings) -> Option<String> {
+    let mut notes = Vec::new();
+    if now.mode != mode {
+        notes.push(mode_note(mode, now.mode));
+    }
+    if now.effort != effort {
+        let guidance = effort_guidance(&now.effort).trim().trim_start_matches("## ").replace('\n', " ");
+        notes.push(format!(
+            "[Labmoss] The user changed the effort to {} for the rest of this turn ({} tool steps).{}",
+            now.effort,
+            max_steps(&now.effort),
+            if guidance.is_empty() { String::new() } else { format!(" {guidance}") }
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+fn mode_note(from: Perm, to: Perm) -> String {
+    let now = match to {
+        Perm::Plan => "Plan mode: from now on you are read-only (no edits, runs, stops or Hub pushes; only read-only shell \
+                       commands). Explore, then finish by calling propose_plan."
+            .to_string(),
+        Perm::Ask => "Manual: file changes, commands and runs now wait for the user's approval.".into(),
+        Perm::Auto => "Auto: edits inside the project and runs of the project's command go ahead; shell commands still ask.".into(),
+        Perm::Yolo => "YOLO: nothing asks for approval.".into(),
+        Perm::AutoResearch => "Auto with AutoResearch on: continue the research loop (launch_run, wait_for_run, record_experiment) \
+                               within the experiment budget."
+            .into(),
+    };
+    let left_plan = if from == Perm::Plan { " Plan mode is over: you may now make the changes, within the new mode." } else { "" };
+    format!("[Labmoss] The user switched the permission mode to {now}{left_plan}")
+}
+
+/// Low effort sends a smaller tool list (fewer prompt tokens, faster first answer), unless the
+/// AutoResearch loop needs its research tools.
+fn lean_tools(effort: &str, autoresearch: bool) -> bool {
+    effort == "low" && !autoresearch
+}
+
+/// Tools sent at Low effort.
+const LEAN_TOOLS: &[&str] = &[
+    "list_files", "read_file", "search_files", "write_file", "edit_file", "run_shell", "run_status", "web_search", "fetch_url",
+    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan",
+];
+
+/// The tool list for one step: [`schemas_for`], cut to [`LEAN_TOOLS`] when `lean`.
+fn schemas_for_turn(project: &Project, plan: bool, lean: bool) -> Vec<Value> {
+    let mut v = schemas_for(project, plan);
+    if lean {
+        v.retain(|t| t["function"]["name"].as_str().is_some_and(|n| LEAN_TOOLS.contains(&n)));
+    }
+    v
+}
+
+/// Per project: whether the agent changed files since the last local launch that ran. Filled from
+/// the chat history once per session (off the runtime), then kept current as tools finish.
+static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
+
+/// Record an edit (true) or a local launch that ran (false) for the Auto local-launch rule.
+fn note_project_edit(project_id: &str, edited: bool) {
+    if let Ok(mut m) = EDITED_SINCE_LOCAL_LAUNCH.lock() {
+        m.insert(project_id.to_string(), edited);
+    }
+}
+
+/// [`agent_edited_since_local_launch`], from the session's record when there is one. The history
+/// scan (every message of every chat in the project) runs at most once per project and session.
+async fn edited_since_local_launch(st: &SharedState, project: &Project, current: &[Part]) -> bool {
+    if let Some(v) = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|m| m.get(&project.id).copied()) {
+        return v;
+    }
+    let (st2, p2, cur) = (st.clone(), project.clone(), current.to_vec());
+    let v = tokio::task::spawn_blocking(move || agent_edited_since_local_launch(&st2, &p2, &cur)).await.unwrap_or(true);
+    // An edit or launch noted while the scan ran is newer than the scan.
+    EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| *m.entry(project.id.clone()).or_insert(v)).unwrap_or(v)
+}
+
 /// Who is asking, for [`guarded`]: the chat a tool call belongs to and the mode it started in.
 pub(crate) struct Gate {
     app: AppHandle,
@@ -804,7 +1025,7 @@ pub(crate) async fn guarded(
     // approval, so a local launch asks again once the agent has changed files (in any
     // chat of this project) since the last local run that actually ran.
     if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
-        ask = agent_edited_since_local_launch(&g.st, &g.project, &sink.msg.parts);
+        ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
     // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
     if !ask && mode != Perm::Yolo && name == "launch_run" && effective_backend(args, &g.project) == "kaggle" {
@@ -840,6 +1061,13 @@ pub(crate) async fn guarded(
         Ok(o) => ("done", o),
         Err(e) => ("error", e),
     };
+    if status == "done" {
+        match name {
+            "write_file" | "edit_file" => note_project_edit(&g.project.id, true),
+            "launch_run" if effective_backend(args, &g.project) == "local" => note_project_edit(&g.project.id, false),
+            _ => {}
+        }
+    }
     let output = if output.trim().is_empty() { "(no output)".to_string() } else { output };
     sink.tool_update(id, status, Some(&output));
     Some(if status == "error" { format!("Error: {output}") } else { output })
@@ -887,7 +1115,7 @@ fn effective_perm(mode: &str, autoresearch: bool) -> Perm {
 /// Tools Plan mode allows: reading, searching and planning. run_shell is allowed only for
 /// read-only commands (see [`is_read_only_command`]).
 const PLAN_TOOLS: &[&str] = &[
-    "list_files", "read_file", "search_papers", "web_search", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
+    "list_files", "read_file", "search_files", "search_papers", "web_search", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
     "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper", "get_paper",
 ];
 
@@ -1824,6 +2052,14 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "offset": {"type": "integer", "description": "1-based line to start at (default 1)", "minimum": 1},
               "limit": {"type": "integer", "description": "Max lines to return (default 400, max 2000)", "minimum": 1}
           }, "required": ["path"]})),
+        f("search_files", "Search project files for a regular expression, like grep. Returns path:line: text for each matching line. Skips .git, node_modules, virtualenvs, caches, binary files and files over 1 MB.",
+          json!({"type": "object", "properties": {
+              "pattern": {"type": "string", "description": "Regular expression (Rust syntax), e.g. def train|lr\\s*="},
+              "path": {"type": "string", "description": "Folder or file relative to the project root (default: root)"},
+              "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.py or src/**/*.yaml"},
+              "ignore_case": {"type": "boolean", "description": "Default false"},
+              "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 100"}
+          }, "required": ["pattern"]})),
         f("write_file", "Create or overwrite a file in the project with the given content. Parent folders are created.",
           json!({"type": "object", "properties": {
               "path": {"type": "string", "description": "File path relative to the project root"},
@@ -1974,9 +2210,9 @@ pub(crate) struct Tools {
     st: SharedState,
     project: Project,
     chat_id: String,
-    /// Canonical project folder (may carry a `\\?\` prefix on Windows).
-    root: PathBuf,
-    /// `root` without the verbatim prefix: cmd.exe cannot use `\\?\` paths as its cwd.
+    /// File access inside the project folder; cheap to clone into blocking tasks.
+    fs: Fs,
+    /// The project folder without the verbatim prefix: cmd.exe cannot use `\\?\` paths as its cwd.
     root_plain: PathBuf,
     /// fetch_url may reach loopback/private hosts only when the LLM itself is local.
     allow_local_fetch: bool,
@@ -2005,8 +2241,9 @@ struct TreeGuard(Option<u32>);
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
+        // taskkill can take seconds: never on a runtime worker.
         if let Some(pid) = self.0.take() {
-            crate::proc::kill_tree(pid);
+            std::thread::spawn(move || crate::proc::kill_tree(pid));
         }
     }
 }
@@ -2163,86 +2400,24 @@ impl Tools {
             )
         })?;
         let root_plain = plain_path(&root);
-        Ok(Self { app, st, project, chat_id, root, root_plain, allow_local_fetch, live: tokio::sync::watch::channel(String::new()).0 })
+        let fs = Fs { root, project_path: project.path.clone() };
+        Ok(Self { app, st, project, chat_id, fs, root_plain, allow_local_fetch, live: tokio::sync::watch::channel(String::new()).0 })
     }
 
-    /// Resolve a user/model path to an absolute path inside the project folder.
     fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
-        let raw = raw.trim().trim_matches('"');
-        let input = Path::new(if raw.is_empty() { "." } else { raw });
-        let has_prefix = input.components().any(|c| matches!(c, Component::Prefix(_)));
-        if !input.is_absolute() && (input.has_root() || has_prefix) {
-            return Err(format!("Path \"{raw}\" is ambiguous; use a path relative to the project folder."));
-        }
-        // Never touch network shares or device paths (\\server\share, \\.\PhysicalDrive0):
-        // even an existence check on a UNC path can leak NTLM credentials to the server.
-        if let Some(Component::Prefix(p)) = input.components().next() {
-            use std::path::Prefix::*;
-            let root_is_unc = matches!(
-                self.root.components().next(),
-                Some(Component::Prefix(rp)) if matches!(rp.kind(), UNC(..) | VerbatimUNC(..))
-            );
-            let ok = match p.kind() {
-                Disk(_) | VerbatimDisk(_) => true,
-                UNC(..) | VerbatimUNC(..) => root_is_unc,
-                Verbatim(_) | DeviceNS(_) => false,
-            };
-            if !ok {
-                return Err(self.outside(raw));
-            }
-        }
-        let mut norm = if input.is_absolute() { PathBuf::new() } else { self.root.clone() };
-        for c in input.components() {
-            match c {
-                Component::Prefix(_) | Component::RootDir => norm.push(c.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !norm.pop() {
-                        return Err(self.outside(raw));
-                    }
-                }
-                Component::Normal(s) => norm.push(s),
-            }
-        }
-        // Resolve symlinks/junctions via the deepest existing ancestor. symlink_metadata (not
-        // exists()) so a dangling link counts as existing: canonicalize then fails instead of
-        // a later write following the link outside the project.
-        let mut existing = norm.clone();
-        let mut rest = Vec::new();
-        while std::fs::symlink_metadata(&existing).is_err() {
-            match existing.file_name() {
-                Some(n) => rest.push(n.to_os_string()),
-                None => return Err(self.outside(raw)),
-            }
-            if !existing.pop() {
-                return Err(self.outside(raw));
-            }
-        }
-        let mut full = existing.canonicalize().map_err(|e| format!("Cannot access \"{raw}\": {e}"))?;
-        for n in rest.into_iter().rev() {
-            full.push(n);
-        }
-        if !full.starts_with(&self.root) {
-            return Err(self.outside(raw));
-        }
-        Ok(full)
-    }
-
-    fn outside(&self, raw: &str) -> String {
-        format!("Path \"{raw}\" is outside the project folder. Only files inside {} can be accessed.", self.project.path)
+        self.fs.resolve(raw)
     }
 
     fn rel(&self, p: &Path) -> String {
-        let r = p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().replace('\\', "/");
-        if r.is_empty() { ".".into() } else { r }
+        self.fs.rel(p)
     }
 
     pub(crate) async fn execute(&self, name: &str, args: &Value, cancel: &CancellationToken) -> Result<String, String> {
         match name {
-            "list_files" => self.list_files(args),
-            "read_file" => self.read_file(args),
-            "write_file" => self.write_file(args),
-            "edit_file" => self.edit_file(args),
+            "list_files" | "read_file" | "write_file" | "edit_file" | "search_files" => {
+                let (fs, tool, args) = (self.fs.clone(), name.to_string(), args.clone());
+                blocking(name, move || fs.run(&tool, &args)).await
+            }
             "run_shell" => self.run_shell(args, cancel).await,
             "search_papers" => self.search_papers(args).await,
             "get_paper" => crate::scholar::tool_get(&self.st, &self.project, &self.chat_id, require(args, "paper")?, arg_str(args, "note").map(str::to_string))
@@ -2298,178 +2473,15 @@ impl Tools {
             "add_lesson" => crate::agents::research::add_lesson(&self.st, &self.project.id, require(args, "text")?, None)
                 .map(|_| "Lesson saved to the research memory.".to_string())
                 .map_err(|e| format!("{e:#}")),
-            "restore_code" => crate::agents::research::tool_restore(&self.st, &self.project, args).map_err(|e| format!("{e:#}")),
+            "restore_code" => {
+                let (st, project, args) = (self.st.clone(), self.project.clone(), args.clone());
+                blocking(name, move || crate::agents::research::tool_restore(&st, &project, &args).map_err(|e| format!("{e:#}"))).await
+            }
             "wait_for_run" => self.wait_for_run(args).map(|w| match w {
                 WaitOutcome::Parked { text, .. } | WaitOutcome::Finished(text) => text,
             }),
             other => Err(format!(
                 "Unknown tool '{other}'. Use one of the tools in your tool list."
-            )),
-        }
-    }
-
-    fn list_files(&self, args: &Value) -> Result<String, String> {
-        let dir = self.resolve(arg_str(args, "path").unwrap_or("."))?;
-        if !dir.is_dir() {
-            return Err(format!("\"{}\" is not a folder.", self.rel(&dir)));
-        }
-        let depth = arg_u64(args, "depth").unwrap_or(2).clamp(1, 4) as usize;
-        let mut lines = Vec::new();
-        let mut truncated = false;
-        let walker = walkdir::WalkDir::new(&dir)
-            .min_depth(1)
-            .max_depth(depth)
-            .sort_by(|a, b| {
-                b.file_type().is_dir().cmp(&a.file_type().is_dir()).then_with(|| a.file_name().cmp(b.file_name()))
-            })
-            .into_iter()
-            .filter_entry(|e| !(e.file_type().is_dir() && SKIP_DIRS.iter().any(|s| e.file_name() == *s)));
-        for entry in walker {
-            let Ok(entry) = entry else { continue };
-            if lines.len() >= LIST_MAX_ENTRIES {
-                truncated = true;
-                break;
-            }
-            let rel = self.rel(entry.path());
-            if entry.file_type().is_dir() {
-                lines.push(format!("{rel}/"));
-            } else {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                lines.push(format!("{rel}  ({})", human_size(size)));
-            }
-        }
-        if lines.is_empty() {
-            return Ok(format!("{} is empty.", self.rel(&dir)));
-        }
-        let mut out = lines.join("\n");
-        if truncated {
-            out.push_str(&format!("\n… (stopped at {LIST_MAX_ENTRIES} entries; list a subfolder or lower depth)"));
-        }
-        Ok(out)
-    }
-
-    fn read_file(&self, args: &Value) -> Result<String, String> {
-        let path = self.resolve(require(args, "path")?)?;
-        let meta = std::fs::metadata(&path).map_err(|_| format!("File \"{}\" does not exist.", self.rel(&path)))?;
-        if meta.is_dir() {
-            return Err(format!("\"{}\" is a folder; use list_files.", self.rel(&path)));
-        }
-        if crate::pdf::is_pdf(&path) {
-            return self.read_pdf(&path, args);
-        }
-        if crate::vision::is_image(&path) {
-            return Ok(format!("{}: {}.", self.rel(&path), crate::vision::describe(&path)));
-        }
-        if meta.len() > READ_MAX_BYTES {
-            return Err(format!("\"{}\" is {} — too large to read. Use run_shell to inspect parts of it.", self.rel(&path), human_size(meta.len())));
-        }
-        let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read \"{}\": {e}", self.rel(&path)))?;
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            return Err(format!("\"{}\" looks like a binary file ({}).", self.rel(&path), human_size(meta.len())));
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let all: Vec<&str> = text.lines().collect();
-        let total = all.len();
-        if total == 0 {
-            return Ok(format!("{} is empty.", self.rel(&path)));
-        }
-        let offset = arg_u64(args, "offset").unwrap_or(1).max(1) as usize;
-        let limit = arg_u64(args, "limit").unwrap_or(READ_DEFAULT_LINES as u64).clamp(1, READ_MAX_LINES as u64) as usize;
-        if offset > total {
-            return Err(format!("offset {offset} is past the end of the file ({total} lines)."));
-        }
-        let end = (offset - 1 + limit).min(total);
-        let mut out = String::new();
-        for (i, line) in all[offset - 1..end].iter().enumerate() {
-            let line = if line.chars().count() > 2000 {
-                format!("{}… [line truncated]", line.chars().take(2000).collect::<String>())
-            } else {
-                line.to_string()
-            };
-            out.push_str(&format!("{:>6}\t{}\n", offset + i, line));
-        }
-        if offset > 1 || end < total {
-            out.push_str(&format!("[lines {offset}-{end} of {total}; use offset/limit to read more]"));
-        }
-        Ok(out)
-    }
-
-    /// PDFs come back as page-marked text; `pages` ("3", "2-6") picks the range.
-    fn read_pdf(&self, path: &Path, args: &Value) -> Result<String, String> {
-        let rel = self.rel(path);
-        let pages = crate::pdf::pages(path).map_err(|e| format!("Cannot read \"{rel}\": {e}."))?;
-        let total = pages.len();
-        if total == 0 {
-            return Ok(format!("{rel} is a PDF with no pages."));
-        }
-        let spec = match args.get("pages") {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-            Some(Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        };
-        let (from, to) = match spec {
-            Some(s) => crate::pdf::parse_range(&s, total)?,
-            None => (1, crate::pdf::DEFAULT_PAGES.min(total)),
-        };
-        Ok(crate::pdf::render(&rel, &pages, from, to))
-    }
-
-    fn write_file(&self, args: &Value) -> Result<String, String> {
-        let path = self.resolve(require(args, "path")?)?;
-        let content = require(args, "content")?;
-        if path.is_dir() {
-            return Err(format!("\"{}\" is a folder.", self.rel(&path)));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder for \"{}\": {e}", self.rel(&path)))?;
-        }
-        let existed = path.exists();
-        std::fs::write(&path, content).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
-        Ok(format!(
-            "{} {} ({} lines, {}).",
-            if existed { "Overwrote" } else { "Created" },
-            self.rel(&path),
-            content.lines().count(),
-            human_size(content.len() as u64)
-        ))
-    }
-
-    fn edit_file(&self, args: &Value) -> Result<String, String> {
-        let path = self.resolve(require(args, "path")?)?;
-        let old = require(args, "old_text")?;
-        let new = require(args, "new_text")?;
-        if old.is_empty() {
-            return Err("old_text is empty. Use write_file to create a file.".into());
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read \"{}\" as UTF-8 text: {e}", self.rel(&path)))?;
-        let mut old_s = old.to_string();
-        let mut new_s = new.to_string();
-        let mut count = text.matches(&old_s).count();
-        // Tolerate LF-vs-CRLF differences.
-        if count == 0 && text.contains("\r\n") && !old.contains("\r\n") {
-            let alt = old.replace('\n', "\r\n");
-            let c = text.matches(&alt).count();
-            if c > 0 {
-                old_s = alt;
-                new_s = new.replace("\r\n", "\n").replace('\n', "\r\n");
-                count = c;
-            }
-        }
-        match count {
-            0 => Err(format!(
-                "old_text was not found in \"{}\". Read the file again and copy the exact text (whitespace matters).",
-                self.rel(&path)
-            )),
-            1 => {
-                let updated = text.replacen(&old_s, &new_s, 1);
-                std::fs::write(&path, &updated).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
-                let line = text[..text.find(&old_s).unwrap_or(0)].matches('\n').count() + 1;
-                Ok(format!("Edited {} at line {line} (-{} / +{} lines).", self.rel(&path), old_s.lines().count(), new_s.lines().count()))
-            }
-            n => Err(format!(
-                "old_text matches {n} places in \"{}\". Include more surrounding lines so it is unique.",
-                self.rel(&path)
             )),
         }
     }
@@ -2610,7 +2622,7 @@ impl Tools {
             guard.0 = None;
         } else {
             if let Some(pid) = guard.0.take() {
-                crate::proc::kill_tree(pid);
+                let _ = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || crate::proc::kill_tree(pid))).await;
             }
             let _ = child.kill().await;
         }
@@ -2875,12 +2887,6 @@ impl Tools {
         }
     }
 
-    /// AGENTS.md (32 KiB) and NOTES.md (8 KiB) from the project root, as a prompt block.
-    fn project_memory(&self) -> String {
-        let load = |name: &str, cap: u64| self.resolve(name).ok().and_then(|p| read_capped(&p, cap));
-        memory_block(load("AGENTS.md", AGENTS_MD_CAP), load("NOTES.md", NOTES_MD_CAP))
-    }
-
     fn run_status(&self, args: &Value) -> Result<String, String> {
         if let Some(id) = arg_str(args, "run_id").map(str::trim).filter(|s| !s.is_empty()) {
             let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found."))?;
@@ -2912,6 +2918,390 @@ impl Tools {
         }
         out.push_str("Pass run_id for details and the log tail.");
         Ok(out)
+    }
+}
+
+/// Run blocking file work on a blocking thread with a time limit. The turn's cancel select drops
+/// this future, so a slow disk, a huge folder or a PDF that does not parse never hangs the turn.
+async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    match tokio::time::timeout(FILE_TOOL_TIMEOUT, tokio::task::spawn_blocking(f)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(format!("{what} failed: {e}")),
+        Err(_) => Err(format!("{what} did not finish within {} s and was abandoned.", FILE_TOOL_TIMEOUT.as_secs())),
+    }
+}
+
+/// Folders search_files skips besides [`SKIP_DIRS`]: Labmoss's own data and experiment trackers.
+const SEARCH_SKIP_DIRS: &[&str] = &[".labmoss", ".labforge", "wandb", "mlruns", "lightning_logs", ".idea", ".vscode"];
+
+fn is_skipped_dir(name: &str) -> bool {
+    SKIP_DIRS.iter().chain(SEARCH_SKIP_DIRS).any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// A file glob as a regex over '/'-separated relative paths: `*` and `?` stay inside one folder,
+/// `**` crosses folders.
+fn glob_regex(glob: &str) -> Result<regex::Regex, String> {
+    let g = glob.replace('\\', "/");
+    let mut re = String::from("(?i)^");
+    let mut chars = g.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+                if chars.peek() == Some(&'/') {
+                    chars.next();
+                    re.push_str("(?:.*/)?");
+                } else {
+                    re.push_str(".*");
+                }
+            }
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push('$');
+    regex::Regex::new(&re).map_err(|e| format!("Invalid glob \"{glob}\": {e}"))
+}
+
+/// File access confined to the project folder.
+#[derive(Clone)]
+pub(crate) struct Fs {
+    /// Canonical project folder (may carry a `\\?\` prefix on Windows).
+    root: PathBuf,
+    /// The folder as the user set it, for messages.
+    project_path: String,
+}
+
+impl Fs {
+    /// The file tools, by name. Blocking: call through [`blocking`].
+    fn run(&self, name: &str, args: &Value) -> Result<String, String> {
+        match name {
+            "list_files" => self.list_files(args),
+            "read_file" => self.read_file(args),
+            "write_file" => self.write_file(args),
+            "edit_file" => self.edit_file(args),
+            "search_files" => self.search_files(args),
+            other => Err(format!("Unknown file tool '{other}'.")),
+        }
+    }
+
+    /// Resolve a user/model path to an absolute path inside the project folder.
+    fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
+        let raw = raw.trim().trim_matches('"');
+        let input = Path::new(if raw.is_empty() { "." } else { raw });
+        let has_prefix = input.components().any(|c| matches!(c, Component::Prefix(_)));
+        if !input.is_absolute() && (input.has_root() || has_prefix) {
+            return Err(format!("Path \"{raw}\" is ambiguous; use a path relative to the project folder."));
+        }
+        // Never touch network shares or device paths (\\server\share, \\.\PhysicalDrive0):
+        // even an existence check on a UNC path can leak NTLM credentials to the server.
+        if let Some(Component::Prefix(p)) = input.components().next() {
+            use std::path::Prefix::*;
+            let root_is_unc = matches!(
+                self.root.components().next(),
+                Some(Component::Prefix(rp)) if matches!(rp.kind(), UNC(..) | VerbatimUNC(..))
+            );
+            let ok = match p.kind() {
+                Disk(_) | VerbatimDisk(_) => true,
+                UNC(..) | VerbatimUNC(..) => root_is_unc,
+                Verbatim(_) | DeviceNS(_) => false,
+            };
+            if !ok {
+                return Err(self.outside(raw));
+            }
+        }
+        let mut norm = if input.is_absolute() { PathBuf::new() } else { self.root.clone() };
+        for c in input.components() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => norm.push(c.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !norm.pop() {
+                        return Err(self.outside(raw));
+                    }
+                }
+                Component::Normal(s) => norm.push(s),
+            }
+        }
+        // Resolve symlinks/junctions via the deepest existing ancestor. symlink_metadata (not
+        // exists()) so a dangling link counts as existing: canonicalize then fails instead of
+        // a later write following the link outside the project.
+        let mut existing = norm.clone();
+        let mut rest = Vec::new();
+        while std::fs::symlink_metadata(&existing).is_err() {
+            match existing.file_name() {
+                Some(n) => rest.push(n.to_os_string()),
+                None => return Err(self.outside(raw)),
+            }
+            if !existing.pop() {
+                return Err(self.outside(raw));
+            }
+        }
+        let mut full = existing.canonicalize().map_err(|e| format!("Cannot access \"{raw}\": {e}"))?;
+        for n in rest.into_iter().rev() {
+            full.push(n);
+        }
+        if !full.starts_with(&self.root) {
+            return Err(self.outside(raw));
+        }
+        Ok(full)
+    }
+
+    fn outside(&self, raw: &str) -> String {
+        format!("Path \"{raw}\" is outside the project folder. Only files inside {} can be accessed.", self.project_path)
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        let r = p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        if r.is_empty() { ".".into() } else { r }
+    }
+
+    fn list_files(&self, args: &Value) -> Result<String, String> {
+        let dir = self.resolve(arg_str(args, "path").unwrap_or("."))?;
+        if !dir.is_dir() {
+            return Err(format!("\"{}\" is not a folder.", self.rel(&dir)));
+        }
+        let depth = arg_u64(args, "depth").unwrap_or(2).clamp(1, 4) as usize;
+        let mut lines = Vec::new();
+        let mut truncated = false;
+        let walker = walkdir::WalkDir::new(&dir)
+            .min_depth(1)
+            .max_depth(depth)
+            .sort_by(|a, b| {
+                b.file_type().is_dir().cmp(&a.file_type().is_dir()).then_with(|| a.file_name().cmp(b.file_name()))
+            })
+            .into_iter()
+            .filter_entry(|e| !(e.file_type().is_dir() && SKIP_DIRS.iter().any(|s| e.file_name() == *s)));
+        for entry in walker {
+            let Ok(entry) = entry else { continue };
+            if lines.len() >= LIST_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let rel = self.rel(entry.path());
+            if entry.file_type().is_dir() {
+                lines.push(format!("{rel}/"));
+            } else {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                lines.push(format!("{rel}  ({})", human_size(size)));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(format!("{} is empty.", self.rel(&dir)));
+        }
+        let mut out = lines.join("\n");
+        if truncated {
+            out.push_str(&format!("\n… (stopped at {LIST_MAX_ENTRIES} entries; list a subfolder or lower depth)"));
+        }
+        Ok(out)
+    }
+
+    fn read_file(&self, args: &Value) -> Result<String, String> {
+        let path = self.resolve(require(args, "path")?)?;
+        let meta = std::fs::metadata(&path).map_err(|_| format!("File \"{}\" does not exist.", self.rel(&path)))?;
+        if meta.is_dir() {
+            return Err(format!("\"{}\" is a folder; use list_files.", self.rel(&path)));
+        }
+        if crate::pdf::is_pdf(&path) {
+            return self.read_pdf(&path, args);
+        }
+        if crate::vision::is_image(&path) {
+            return Ok(format!("{}: {}.", self.rel(&path), crate::vision::describe(&path)));
+        }
+        if meta.len() > READ_MAX_BYTES {
+            return Err(format!("\"{}\" is {} — too large to read. Use run_shell to inspect parts of it.", self.rel(&path), human_size(meta.len())));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read \"{}\": {e}", self.rel(&path)))?;
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            return Err(format!("\"{}\" looks like a binary file ({}).", self.rel(&path), human_size(meta.len())));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let all: Vec<&str> = text.lines().collect();
+        let total = all.len();
+        if total == 0 {
+            return Ok(format!("{} is empty.", self.rel(&path)));
+        }
+        let offset = arg_u64(args, "offset").unwrap_or(1).max(1) as usize;
+        let limit = arg_u64(args, "limit").unwrap_or(READ_DEFAULT_LINES as u64).clamp(1, READ_MAX_LINES as u64) as usize;
+        if offset > total {
+            return Err(format!("offset {offset} is past the end of the file ({total} lines)."));
+        }
+        let end = (offset - 1 + limit).min(total);
+        let mut out = String::new();
+        for (i, line) in all[offset - 1..end].iter().enumerate() {
+            let line = if line.chars().count() > 2000 {
+                format!("{}… [line truncated]", line.chars().take(2000).collect::<String>())
+            } else {
+                line.to_string()
+            };
+            out.push_str(&format!("{:>6}\t{}\n", offset + i, line));
+        }
+        if offset > 1 || end < total {
+            out.push_str(&format!("[lines {offset}-{end} of {total}; use offset/limit to read more]"));
+        }
+        Ok(out)
+    }
+
+    /// PDFs come back as page-marked text; `pages` ("3", "2-6") picks the range.
+    fn read_pdf(&self, path: &Path, args: &Value) -> Result<String, String> {
+        let rel = self.rel(path);
+        let pages = crate::pdf::pages(path).map_err(|e| format!("Cannot read \"{rel}\": {e}."))?;
+        let total = pages.len();
+        if total == 0 {
+            return Ok(format!("{rel} is a PDF with no pages."));
+        }
+        let spec = match args.get("pages") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let (from, to) = match spec {
+            Some(s) => crate::pdf::parse_range(&s, total)?,
+            None => (1, crate::pdf::DEFAULT_PAGES.min(total)),
+        };
+        Ok(crate::pdf::render(&rel, &pages, from, to))
+    }
+
+    fn write_file(&self, args: &Value) -> Result<String, String> {
+        let path = self.resolve(require(args, "path")?)?;
+        let content = require(args, "content")?;
+        if path.is_dir() {
+            return Err(format!("\"{}\" is a folder.", self.rel(&path)));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder for \"{}\": {e}", self.rel(&path)))?;
+        }
+        let existed = path.exists();
+        std::fs::write(&path, content).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
+        Ok(format!(
+            "{} {} ({} lines, {}).",
+            if existed { "Overwrote" } else { "Created" },
+            self.rel(&path),
+            content.lines().count(),
+            human_size(content.len() as u64)
+        ))
+    }
+
+    fn edit_file(&self, args: &Value) -> Result<String, String> {
+        let path = self.resolve(require(args, "path")?)?;
+        let old = require(args, "old_text")?;
+        let new = require(args, "new_text")?;
+        if old.is_empty() {
+            return Err("old_text is empty. Use write_file to create a file.".into());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read \"{}\" as UTF-8 text: {e}", self.rel(&path)))?;
+        let mut old_s = old.to_string();
+        let mut new_s = new.to_string();
+        let mut count = text.matches(&old_s).count();
+        // Tolerate LF-vs-CRLF differences.
+        if count == 0 && text.contains("\r\n") && !old.contains("\r\n") {
+            let alt = old.replace('\n', "\r\n");
+            let c = text.matches(&alt).count();
+            if c > 0 {
+                old_s = alt;
+                new_s = new.replace("\r\n", "\n").replace('\n', "\r\n");
+                count = c;
+            }
+        }
+        match count {
+            0 => Err(format!(
+                "old_text was not found in \"{}\". Read the file again and copy the exact text (whitespace matters).",
+                self.rel(&path)
+            )),
+            1 => {
+                let updated = text.replacen(&old_s, &new_s, 1);
+                std::fs::write(&path, &updated).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
+                let line = text[..text.find(&old_s).unwrap_or(0)].matches('\n').count() + 1;
+                Ok(format!("Edited {} at line {line} (-{} / +{} lines).", self.rel(&path), old_s.lines().count(), new_s.lines().count()))
+            }
+            n => Err(format!(
+                "old_text matches {n} places in \"{}\". Include more surrounding lines so it is unique.",
+                self.rel(&path)
+            )),
+        }
+    }
+
+    /// search_files: a regex over the project's text files, like grep. Skips the tool folders of
+    /// [`is_skipped_dir`], binary files and files over 1 MiB; stops at the match cap, the file cap
+    /// or the time limit and says the result is partial.
+    fn search_files(&self, args: &Value) -> Result<String, String> {
+        let pattern = require(args, "pattern")?;
+        if pattern.is_empty() {
+            return Err("pattern is empty".into());
+        }
+        let re = regex::RegexBuilder::new(pattern)
+            .case_insensitive(arg_bool(args, "ignore_case").unwrap_or(false))
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| format!("Invalid regex: {e}. Escape special characters such as ( [ . * with a backslash."))?;
+        let glob = arg_str(args, "glob").map(str::trim).filter(|g| !g.is_empty()).map(glob_regex).transpose()?;
+        let max = arg_u64(args, "max_results").unwrap_or(SEARCH_DEFAULT_RESULTS as u64).clamp(1, SEARCH_MAX_RESULTS as u64) as usize;
+        let start = self.resolve(arg_str(args, "path").unwrap_or("."))?;
+        if !start.exists() {
+            return Err(format!("\"{}\" does not exist.", self.rel(&start)));
+        }
+        let deadline = Instant::now() + SEARCH_TIME_LIMIT;
+        let mut hits: Vec<String> = Vec::new();
+        let mut files = 0usize;
+        let mut partial: Option<String> = None;
+        let walker = walkdir::WalkDir::new(&start)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_dir() && is_skipped_dir(&e.file_name().to_string_lossy())));
+        'walk: for entry in walker {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = self.rel(entry.path());
+            if let Some(g) = &glob {
+                if !(g.is_match(&rel) || g.is_match(&entry.file_name().to_string_lossy())) {
+                    continue;
+                }
+            }
+            files += 1;
+            if files > SEARCH_MAX_FILES {
+                partial = Some(format!("stopped after {SEARCH_MAX_FILES} files"));
+                break;
+            }
+            if Instant::now() > deadline {
+                partial = Some(format!("stopped after {} s", SEARCH_TIME_LIMIT.as_secs()));
+                break;
+            }
+            if entry.metadata().map(|m| m.len() > SEARCH_MAX_FILE_BYTES).unwrap_or(true) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                continue;
+            }
+            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                if re.is_match(line) {
+                    if hits.len() >= max {
+                        partial = Some(format!("showing the first {max} matches"));
+                        break 'walk;
+                    }
+                    hits.push(format!("{rel}:{}: {}", i + 1, truncate_chars(line.trim(), 300)));
+                }
+            }
+        }
+        let mut out = if hits.is_empty() {
+            format!("No matches for /{pattern}/ in {}.", self.rel(&start))
+        } else {
+            hits.join("\n")
+        };
+        if let Some(why) = partial {
+            out.push_str(&format!("\n[partial: {why}; narrow the path or glob, or refine the pattern]"));
+        }
+        Ok(out)
+    }
+
+    /// AGENTS.md (32 KiB) and NOTES.md (8 KiB) from the project root, as a prompt block.
+    fn project_memory(&self) -> String {
+        let load = |name: &str, cap: u64| self.resolve(name).ok().and_then(|p| read_capped(&p, cap));
+        memory_block(load("AGENTS.md", AGENTS_MD_CAP), load("NOTES.md", NOTES_MD_CAP))
     }
 }
 
@@ -3592,6 +3982,124 @@ mod tests {
         let local = proj("local", false);
         assert!(env_violation("run_shell", &json!({"command": "dir"}), &local).is_none());
         assert!(schemas_for(&local, false).iter().any(|t| t["function"]["name"] == "run_shell"));
+    }
+
+    #[test]
+    fn prompt_levels_follow_agent_and_effort() {
+        let plan_step = "write a plan with update_plan";
+        let low = agent_prompt("builtin", "low");
+        assert!(low.contains("search_files") && low.contains("smallest change"), "coding loop");
+        assert!(!low.contains(plan_step) && !low.contains("Research before coding"));
+        assert!(low.contains("Smoke-test") && low.contains("without asking") && low.contains("$LF_OUT"));
+        let intern_low = agent_prompt("mlintern", "low");
+        assert!(!intern_low.contains(plan_step) && intern_low.contains("pre-flight checklist"));
+        for (agent, effort) in [("mlintern", "medium"), ("builtin", "medium"), ("builtin", "ultra"), ("mlintern", "")] {
+            let p = agent_prompt(agent, effort);
+            assert!(p.contains(plan_step) && p.contains("pre-flight checklist") && p.contains("hub_push"), "{agent} {effort}");
+            assert!(!p.contains("You are ML Intern"));
+        }
+        assert!(effort_guidance("low").contains("overrides the planning"));
+    }
+
+    fn temp_fs() -> (PathBuf, Fs) {
+        let dir = std::env::temp_dir().join(format!("lf_search_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules").join("x")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("src").join("train.py"), "import torch\nlr = 0.1\ndef train():\n    lr = 0.2\n").unwrap();
+        std::fs::write(dir.join("README.md"), "set lr in train.py\n").unwrap();
+        std::fs::write(dir.join("node_modules").join("x").join("a.js"), "lr = 1\n").unwrap();
+        std::fs::write(dir.join(".git").join("config"), "lr = 1\n").unwrap();
+        std::fs::write(dir.join("weights.bin"), [b'l', b'r', 0, 1, 2]).unwrap();
+        std::fs::write(dir.join("big.txt"), "lr\n".repeat(SEARCH_MAX_FILE_BYTES as usize)).unwrap();
+        let fs = Fs { root: dir.canonicalize().unwrap(), project_path: dir.display().to_string() };
+        (dir, fs)
+    }
+
+    #[test]
+    fn search_files_skips_and_caps() {
+        let (dir, fs) = temp_fs();
+        let out = fs.run("search_files", &json!({"pattern": r"lr\s*="})).unwrap();
+        assert!(out.contains("src/train.py:2: lr = 0.1"), "{out}");
+        assert!(out.contains("src/train.py:4: lr = 0.2"));
+        assert!(!out.contains("node_modules") && !out.contains(".git") && !out.contains("weights.bin") && !out.contains("big.txt"));
+        assert!(!out.contains("[partial"));
+        let capped = fs.run("search_files", &json!({"pattern": "lr", "max_results": 1})).unwrap();
+        assert_eq!(capped.lines().filter(|l| !l.starts_with("[partial")).count(), 1);
+        assert!(capped.contains("[partial: showing the first 1 matches"));
+        let md = fs.run("search_files", &json!({"pattern": "LR", "ignore_case": true, "glob": "*.md"})).unwrap();
+        assert!(md.starts_with("README.md:1:") && !md.contains("train.py:"), "{md}");
+        let sub = fs.run("search_files", &json!({"pattern": "torch", "path": "src", "glob": "src/**/*.py"})).unwrap();
+        assert!(sub.contains("src/train.py:1:"), "{sub}");
+        assert!(fs.run("search_files", &json!({"pattern": "nothing_here"})).unwrap().starts_with("No matches"));
+        assert!(fs.run("search_files", &json!({"pattern": "("})).unwrap_err().contains("Invalid regex"));
+        assert!(fs.run("search_files", &json!({"pattern": "x", "path": "../"})).is_err());
+        // The other file tools run through the same blocking-safe path.
+        assert!(fs.run("list_files", &json!({})).unwrap().contains("src/"));
+        assert!(fs.run("read_file", &json!({"path": "src/train.py", "limit": 1})).unwrap().contains("import torch"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_rules() {
+        let g = |p: &str| glob_regex(p).unwrap();
+        assert!(g("*.py").is_match("train.py") && !g("*.py").is_match("src/train.py"));
+        assert!(g("src/**/*.py").is_match("src/train.py") && g("src/**/*.py").is_match("src/a/b/c.py"));
+        assert!(g("**/*.yaml").is_match("conf/x.yaml") && g("**/*.yaml").is_match("x.yaml"));
+        assert!(g("data?.csv").is_match("data1.csv") && !g("data?.csv").is_match("data/x.csv"));
+        assert!(g("a+b(1).txt").is_match("a+b(1).txt"));
+    }
+
+    #[test]
+    fn search_files_is_read_only_and_in_plan() {
+        assert!(plan_violation("search_files", &json!({"pattern": "x"})).is_none());
+        assert!(!GATED.contains(&"search_files"));
+        assert!(tool_schemas().iter().any(|t| t["function"]["name"] == "search_files"));
+        assert!(tool_guidance(&proj("local", false)).contains("search_files"));
+    }
+
+    #[test]
+    fn mode_switch_mid_turn_updates_tools_and_tells_the_model() {
+        let names = |v: Vec<Value>| v.iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Nothing changed: no note.
+        assert!(settings_change(Perm::Auto, "medium", &TurnSettings::of("auto", false, "medium", "medium")).is_none());
+        assert!(settings_change(Perm::Auto, "medium", &TurnSettings::of("auto", false, "", "medium")).is_none());
+        // Plan -> Auto: Plan is over, propose_plan goes away.
+        let now = TurnSettings::of("auto", false, "medium", "medium");
+        let note = settings_change(Perm::Plan, "medium", &now).unwrap();
+        assert!(note.contains("Auto") && note.contains("Plan mode is over"), "{note}");
+        assert!(!names(schemas_for_turn(&proj("local", false), now.mode == Perm::Plan, false)).contains(&"propose_plan".to_string()));
+        // Auto -> Plan: read-only, finish with propose_plan, which is now offered.
+        let now = TurnSettings::of("plan", true, "medium", "medium");
+        assert_eq!(now.mode, Perm::Plan);
+        let note = settings_change(Perm::Auto, "medium", &now).unwrap();
+        assert!(note.contains("read-only") && note.contains("propose_plan"), "{note}");
+        assert!(names(schemas_for_turn(&proj("local", false), now.mode == Perm::Plan, false)).contains(&"propose_plan".to_string()));
+        // The AutoResearch switch turns Auto into the research rules.
+        assert!(settings_change(Perm::Auto, "medium", &TurnSettings::of("auto", true, "medium", "medium")).unwrap().contains("AutoResearch"));
+        // Effort: the note names the new step limit.
+        let note = settings_change(Perm::Ask, "low", &TurnSettings::of("ask", false, "high", "low")).unwrap();
+        assert!(note.contains("effort to high") && note.contains("80 tool steps"), "{note}");
+    }
+
+    #[test]
+    fn low_effort_sends_a_lean_tool_list() {
+        let p = proj("local", false);
+        let lean = schemas_for_turn(&p, false, lean_tools("low", false));
+        let names: Vec<&str> = lean.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"search_files") && names.contains(&"edit_file") && !names.contains(&"record_experiment"));
+        assert!(lean.len() < schemas_for(&p, false).len());
+        assert!(!lean_tools("low", true) && !lean_tools("medium", false));
+        assert!(schemas_for_turn(&p, true, true).iter().any(|t| t["function"]["name"] == "propose_plan"));
+    }
+
+    #[test]
+    fn edit_record_wins_over_history_scan() {
+        let id = format!("p-{}", uuid::Uuid::new_v4().simple());
+        note_project_edit(&id, true);
+        assert_eq!(EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().get(&id), Some(&true));
+        note_project_edit(&id, false);
+        assert_eq!(EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().get(&id), Some(&false));
     }
 
     #[test]

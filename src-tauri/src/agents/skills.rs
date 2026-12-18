@@ -407,7 +407,7 @@ pub fn tool_use(st: &AppState, project: &Project, args: &Value) -> Result<String
 
 /// Tools a sub-agent may use. Writing and running ask for approval under the chat's own rules.
 pub const SUB_TOOLS: &[&str] = &[
-    "list_files", "read_file", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset",
+    "list_files", "read_file", "search_files", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset",
     "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell",
 ];
 
@@ -435,14 +435,14 @@ fn builtin_agents() -> Vec<AgentDef> {
         mk(
             "explorer",
             "Reads the project to answer a question about the code (structure, where something happens, how metrics are computed).",
-            &["list_files", "read_file", "run_status", "research_state"],
-            "You explore a code project to answer one question. Read only what you need, then answer precisely with file \
-             paths and line numbers. Do not suggest large rewrites.",
+            &["list_files", "read_file", "search_files", "run_status", "research_state"],
+            "You explore a code project to answer one question. Locate code with search_files, read only the ranges you need, \
+             then answer precisely with file paths and line numbers. Do not suggest large rewrites.",
         ),
         mk(
             "reviewer",
             "Reviews training code before a run: bugs, data leakage, wrong metric, missing seed, settings that waste GPU time.",
-            &["list_files", "read_file", "research_state"],
+            &["list_files", "read_file", "search_files", "research_state"],
             "You review ML training code before it is launched. Check: the eval uses held-out data (no leakage), the metric \
              is computed correctly and printed as ::lf:: JSON lines, seeds are set, batch size and epochs fit the budget, \
              checkpoints are saved to $LF_OUT, the script fails fast on missing columns or files. List concrete problems \
@@ -477,6 +477,16 @@ fn builtin_agents() -> Vec<AgentDef> {
             "You run commands for the main agent. Run what the task needs, one command at a time, never repeat a failed command \
              unchanged, and never delete or overwrite files the task did not name. Report each command, its exit code, the lines \
              of output that matter (errors word for word) and the conclusion.",
+        ),
+        mk(
+            "coder",
+            "Makes code changes across the project and checks them: finds the code, edits it in small steps, runs a quick test. Can run on Pi.",
+            &["list_files", "read_file", "search_files", "edit_file", "write_file", "run_shell"],
+            "You change code for the main agent. Locate before you read: search_files and list_files, then read_file only the line \
+             ranges you need. Make the smallest change that works with edit_file; never rewrite a whole file when a snippet edit does \
+             it. After each change run one quick check (an import, a test, a 1-2 step smoke run) and read the result before the next \
+             change. Never delete files or change what the task did not ask for. Reply with a diff summary: each file:line you \
+             changed and why, and the check you ran with its result.",
         ),
         mk(
             "context-manager",
@@ -790,6 +800,12 @@ pub fn save_agent_role(state: State<'_, SharedState>, name: String, config: Role
     };
     if let Some(r) = &c.runs_on {
         crate::agents::external::known(r)?;
+        let tools = c.tools.clone().or_else(|| agent_defs(st).into_iter().find(|a| a.name == name).map(|a| a.tools)).unwrap_or_default();
+        if let Some(t) = pi_unsupported(r, &tools) {
+            return Err(format!(
+                "Pi has no web or paper tools, so the \"{name}\" agent would lose {t} on Pi. Run it in Labmoss, or remove those tools first."
+            ));
+        }
     }
     if let Some(p) = &c.provider_id {
         crate::llm::get_provider(st, p).map_err(|e| e.to_string())?;
@@ -810,6 +826,15 @@ pub fn save_agent_role(state: State<'_, SharedState>, name: String, config: Role
     }
     db::set_setting(st, ROLES, &roles).map_err(|e| e.to_string())?;
     agent_defs(st).into_iter().find(|a| a.name == name).ok_or_else(|| "saved, but could not read it back".into())
+}
+
+/// The first tool a role needs that Pi does not have (web, papers, Hub), when it is to run on Pi.
+fn pi_unsupported<'a>(runs_on: &str, tools: &'a [String]) -> Option<&'a str> {
+    const NEEDS_LABMOSS: &[&str] = &["web_search", "fetch_url", "search_papers", "get_paper", "hf_search", "find_dataset", "inspect_dataset"];
+    if runs_on != "pi" {
+        return None;
+    }
+    tools.iter().map(String::as_str).find(|t| NEEDS_LABMOSS.contains(t))
 }
 
 #[tauri::command]
@@ -874,9 +899,23 @@ mod tests {
         assert_eq!(access("researcher"), Access::Read);
         assert_eq!(access("writer"), Access::Write);
         assert_eq!(access("command-runner"), Access::Run);
+        assert_eq!(access("coder"), Access::Run);
+        assert_eq!(access("explorer"), Access::Read);
         let on = |cli: &str| AgentDef { runs_on: Some(cli.into()), ..builtin_agents().into_iter().find(|a| a.name == "writer").unwrap() }.access();
         assert_eq!((on("codex"), on("opencode"), on("claude")), (Access::Run, Access::Write, Access::Write));
         assert!(builtin_agents().iter().all(|a| a.tools.iter().all(|t| SUB_TOOLS.contains(&t.as_str()))));
+    }
+
+    #[test]
+    fn code_roles_search_and_coder_fits_pi() {
+        let def = |n: &str| builtin_agents().into_iter().find(|a| a.name == n).unwrap();
+        for n in ["explorer", "reviewer", "coder"] {
+            assert!(def(n).tools.iter().any(|t| t == "search_files"), "{n}");
+        }
+        assert!(SUB_TOOLS.contains(&"search_files"));
+        assert_eq!(pi_unsupported("pi", &def("coder").tools), None);
+        assert_eq!(pi_unsupported("pi", &def("researcher").tools), Some("search_papers"));
+        assert_eq!(pi_unsupported("codex", &def("researcher").tools), None);
     }
 
     #[test]

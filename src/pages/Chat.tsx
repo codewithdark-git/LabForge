@@ -62,6 +62,8 @@ export default function ChatPage() {
   const [msgError, setMsgError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Shown after Run plan paused AutoResearch, so it never comes back on without the user seeing it.
+  const [planNote, setPlanNote] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [stuck, setStuck] = useState(true);
 
@@ -121,6 +123,7 @@ export default function ChatPage() {
     setMsgError(null);
     setTurnError(null);
     setActionError(null);
+    setPlanNote(null);
     stick.current = true;
     setStuck(true);
     if (!chatId) return;
@@ -285,16 +288,21 @@ export default function ChatPage() {
       return;
     }
     void (async () => {
+      setPlanNote(null);
       if (chat.permissionMode === "plan") {
+        // The switch may have been set while in Plan, where it does nothing. Running the plan must not
+        // quietly start the autonomous loop: it stays off, and the note says how to turn it back on.
+        const arWasOn = !!chat.autoresearch;
         try {
           replaceChat(await api.saveChat({
             id: chat.id, projectId: chat.projectId, agent: chat.agent, providerId: chat.providerId ?? null,
-            model: chat.model ?? null, permissionMode: "auto", title: chat.title, effort: chat.effort, autoresearch: !!chat.autoresearch,
+            model: chat.model ?? null, permissionMode: "auto", title: chat.title, effort: chat.effort, autoresearch: false,
           }));
         } catch (e) {
           setActionError(`Could not switch to Auto: ${errText(e)}`);
           return;
         }
+        if (arWasOn) setPlanNote("Running the plan in Auto with AutoResearch off. Turn AutoResearch on from the effort menu to keep iterating after it.");
       }
       await send("Run the plan you proposed above, step by step. Keep the plan checklist current with update_plan.");
     })();
@@ -370,7 +378,10 @@ export default function ChatPage() {
     );
   }
 
-  const examples = chat.agent === "mlintern" ? INTERN_EXAMPLES : EXAMPLES;
+  // One agent does both: code and ML suggestions, interleaved (old ML Intern chats lead with ML).
+  const examples = chat.agent === "mlintern"
+    ? INTERN_EXAMPLES
+    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 6);
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -424,6 +435,7 @@ export default function ChatPage() {
                   <span className="text-fg">Paused.</span> {status.message ? `${status.message}. ` : ""}Nothing runs until you continue.
                 </Notice>
               )}
+              {planNote && <Notice tone="neutral" role="status">{planNote}</Notice>}
               <ErrorNote error={actionError} />
             </div>
           )}
